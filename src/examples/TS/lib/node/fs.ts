@@ -3,7 +3,7 @@
 import {
 	fd_write, fd_read, fd_close, fd_filestat_get,
 	fd_prestat_get, fd_prestat_dir_name, fd_readdir,
-	path_open, path_create_directory,
+	path_open, path_create_directory, path_filestat_get,
 } from 'wasi_snapshot_preview1';
 
 const loadU8	= __asm<[i32], i32>('i32.load8_u');
@@ -166,6 +166,38 @@ export function readFileSync(p: string, encoding: string): string {
 	return result;
 }
 
+// What `statSync` reports. Only the fields this runtime can actually answer from a WASI `filestat`:
+// node's `Stats` carries a dozen more (mode, uid, ...) that WASI does not model, and inventing values
+// for them would be worse than not having them.
+export class Stats {
+	mtimeMs: number;
+	size: number;
+	constructor(mtimeMs: number, size: number) {
+		this.mtimeMs = mtimeMs;
+		this.size = size;
+	}
+}
+
+// `path_filestat_get` rather than open-then-`fd_filestat_get`: node's `statSync` answers for a DIRECTORY
+// too, and opening one needs different rights and oflags than a file (see `readdirSync`). One call covers
+// both. A missing path throws, as node's does -- `tableCache`'s own stamping relies on that.
+export function statSync(p: string): Stats {
+	const pre	= findPreopen(p);
+	const mark	= __allocMark();
+	const pathBuf	= writeBytes(pre.rel);
+	const statBuf	= __alloc(64, 8);
+	// dirflags=1 (follow symlinks), matching `statSync`; `lstatSync` would pass 0.
+	wasiCheck(path_filestat_get(pre.fd, 1, pathBuf, pre.rel.length, statBuf), 'stat', p, mark);
+	// filestat layout: size is the u64 at byte 32, mtim the u64 (nanoseconds) at 48. Little-endian, so
+	// an i32.load at 32 reads the size's low 32 bits -- the same under-4GiB assumption `readFileSync` makes.
+	const size = loadI32(statBuf + 32);
+	// Nanoseconds are far past 32 bits, so this one must be read as i64; `number` narrows it to f64,
+	// which holds a millisecond timestamp exactly for any date this side of year 287396.
+	const mtimeNs: number = loadI64(statBuf + 48);
+	__allocRelease(mark);
+	return new Stats(mtimeNs / 1000000, size);
+}
+
 export function writeFileSync(p: string, data: string): void {
 	const pre = findPreopen(p);
 	const mark = __allocMark();
@@ -249,10 +281,25 @@ export function readdirSync(p: string): string[] {
 	return result;
 }
 
-export function mkdirSync(p: string): void {
-	const pre = findPreopen(p);
+// `{ recursive: true }` creates every missing parent, as node's does. WASI has no recursive form, so each
+// prefix is created in turn; one that already exists is not an error (`path_create_directory`'s result is
+// ignored for the same reason), which is also what makes a partially-existing path work.
+// A plain function, not an arrow inside `mkdirSync`: a closure capturing a host import
+// (`path_create_directory`) does not resolve.
+function createDir(dir: string): void {
+	const pre = findPreopen(dir);
 	const mark = __allocMark();
 	const pathBuf = writeBytes(pre.rel);
-	path_create_directory(pre.fd, pathBuf, pre.rel.length);	// an existing directory is not an error here
+	path_create_directory(pre.fd, pathBuf, pre.rel.length);
 	__allocRelease(mark);
+}
+
+export function mkdirSync(p: string, options?: { recursive?: boolean }): void {
+	// Each '/' marks a parent prefix to create first. A leading '/' gives an empty prefix -- the root,
+	// which never needs creating -- so the scan starts at 1.
+	if (options && options.recursive)
+		for (let i = 1; i < p.length; i++)
+			if (p.charCodeAt(i) === 47)
+				createDir(p.slice(0, i));
+	createDir(p);
 }
