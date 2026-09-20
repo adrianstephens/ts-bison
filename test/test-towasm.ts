@@ -808,19 +808,25 @@ async function main() {
 		export function f(): number { return new Outer(1).n; }
 	`), /tsw/);
 
-	await checkThrows("calling a method on 'this' before every object-typed field is assigned is rejected", () => compile(`
-		class Inner { v: number; constructor() { this.v = 0; } }
-		class Outer {
-			p: Inner; n: number;
-			constructor(x: number) {
-				this.log();
-				this.n = x;
-				this.p = new Inner();
+	{
+		// A method call on `this` needs the OBJECT, which the collect-then-`struct.new` path has not built yet --
+		// so `ctorNeedsEarlyThis` puts this class on the `struct.new_default` path instead (fields stored nullable,
+		// `this` up front). Real TS accepts this exact program, so rejecting it was a limitation, not a rule.
+		const { f } = await compile(`
+			class Inner { v: number; constructor() { this.v = 0; } }
+			class Outer {
+				p: Inner; n: number;
+				constructor(x: number) {
+					this.log();
+					this.n = x;
+					this.p = new Inner();
+				}
+				log(): void {}
 			}
-			log(): void {}
-		}
-		export function f(): number { return new Outer(1).n; }
-	`), /can't be used yet/);
+			export function f(): number { return new Outer(1).n; }
+		`);
+		check("object-typed ctor: a method call on 'this' before every field is assigned builds the object up front", f(), 1);
+	}
 
 	{
 		// `setField`'s own "already constructed" fallback (`ensureCtor`): once every field has been

@@ -222,6 +222,9 @@ class ClassInfo extends W.ClassInfo {
 	declScope?:		Scope;
 	// Built for an unnamed object type, so reached only through that type (`ensureAnonObjectShape`), never matched for another.
 	anonymous		= false;
+	// Its constructor needs `this` before every required field has a value (`ctorNeedsEarlyThis`), so the object is
+	// built up front: the fields are stored nullable and it takes `ensureCtor`'s `struct.new_default` path.
+	earlyThis		= false;
 	// Narrows the base's own recursive member, or every walk of the chain would lose the fields above.
 	declare superClass?:	ClassInfo;
 
@@ -874,6 +877,53 @@ function collectFreeVars(bound: Set<string>, body: Stmt[] | Expr, free: Set<stri
 }
 
 const usesThis = (fn: { body?: Stmt[] }) => walkerB(undefined, (x, process) => x.type === 'this' || process(x)).statements(fn.body ?? []);
+
+// `this` is a real object only once every required field has a value (`ensureCtor`'s `materializeThis`) -- until then the
+// constructor holds them in locals and a direct `this.f` is served from `f`'s own local. What needs the OBJECT is a nested
+// function mentioning `this` (it captures it and runs later), a method or accessor called on it, or `this` used as a value.
+// A data field is deliberately not one: reading one not yet collected stays the error it is today (TS2565 rejects the source).
+// Mirrors `emitCtorStatements`' own order: parameter properties and field initializers, then the body in sequence, a top-level
+// `this.f = v` being the one write that does not need `this` to exist yet.
+function ctorNeedsEarlyThis(decl: TS.Class): boolean {
+	const mentionsThis	= (x: Expr) => walkerB(undefined, (y, process) => y.type === 'this' || process(y)).expression(x);
+	const fields		= decl.body.filter((m): m is JS.Field<Type> => m.type === 'field' && !m.modifiers?.includes('static'));
+	const dataFields	= new Set(fields.flatMap(f => typeof f.key === 'string' ? [f.key] : []));
+	const check			= () => walkerB(undefined, (x, process) =>
+			x.type === 'arrow' || x.type === 'function'		? mentionsThis(x)
+		:	x.type === 'member' && x.object.type === 'this'	? !(typeof x.property === 'string' && dataFields.has(x.property))
+		:	x.type === 'this' || process(x));
+	if (fields.some(f => f.value && check().expression(f.value)))
+		return true;
+	const ctor = decl.body.find((m): m is MethodMember => m.type === 'method' && m.key === 'constructor' && !!m.body);
+	if (!ctor)
+		return false;
+	const remaining = new Set(fields.filter(f => !f.value && typeof f.key === 'string' && !f.modifiers?.includes('optional')).map(f => f.key as string));
+	for (const p of ctor.params) {
+		if (T.isParamProperty(p) && typeof p.key === 'string') {
+			remaining.delete(p.key);
+			dataFields.add(p.key);
+		}
+	}
+	for (const st of ctor.body!) {
+		if (!remaining.size)
+			return false;
+		// Built in the narrowed branch, so the field name and value carry their types out with them.
+		const write = st.type === 'expression' && st.expression.type === 'assign' && !st.expression.operator
+			&& st.expression.target.type === 'member' && st.expression.target.object.type === 'this'
+			&& typeof st.expression.target.property === 'string'
+			? { field: st.expression.target.property, value: st.expression.value }
+			: undefined;
+		if (!write) {
+			if (check().statement(st))
+				return true;
+		} else if (check().expression(write.value)) {
+			return true;
+		} else {
+			remaining.delete(write.field);
+		}
+	}
+	return false;
+}
 
 // Whether a nested function's body names it other than as the callee of a direct self-call: a value use, or any mention
 // inside a closure within it (a capture). Such a body needs its own name bound (`emitClosureLiteral`).
@@ -7945,7 +7995,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		// The checker tracks `optional` as a separate modifier, never folding `value?: T` into `| undefined` (same gap as optional params), so
 		// `wt` alone never says a field can be absent: force nullability, or an omitted boxed `any` (default `0`, not `undefined`) defeats `??=`.
-		if (optional && typeof wt === 'object' && !wt.nullable)
+		if ((optional || info.earlyThis) && typeof wt === 'object' && !wt.nullable)
 			wt = types.nullable(wt);
 		// A scalar-typed optional field needs the same null-boxing an optional *parameter* already gets: without it there is no absent value
 		// distinct from `0`/`false`, so `??=` and `=== undefined` fail (an unassigned `n?: number` reads back as `0`). Only `f64`/`i32` have a box.
@@ -8351,6 +8401,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// name things only that file declares, and `T.lookupMember(thisTsType, ...)` needs the class's own name resolvable -- it isn't in an
 		// importer that only ever wrote `C.Output`.
 		const homeScope = info.declScope ?? libGlobal;
+		// Decided before the first field is added: it changes how every one of them is STORED, and a struct type is fixed once built.
+		info.earlyThis = ctorNeedsEarlyThis(decl);
 		for (const m of decl.body as TS.ClassMember[]) {
 			try {
 				if (m.type === 'field'/* && !hasMod(m, 'static')*/) {
@@ -8490,9 +8542,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// A parameter property (`constructor(public x: number)`) has no `this.x = x` statement in `stmts`: real TS synthesizes it and
 		// runs it *before* any class-level field initializer, even one textually declared above the constructor (verified against
-		// real TS output; `y = this.x + 1` needs `x` assigned first). Only `ensureCtor`'s scalar-only `struct.new_default` path
-		// reaches here; an object-typed field forces the explicit-collection path, which already assigns parameter properties
-		// itself (`ensureCtor`'s own `setField` loop over `params`).
+		// real TS output; `y = this.x + 1` needs `x` assigned first). Only `ensureCtor`'s `struct.new_default` paths reach here
+		// (scalar-only, or an `earlyThis` class); the explicit-collection path already assigns parameter properties itself
+		// (`ensureCtor`'s own `setField` loop over `params`).
 		const emitParamPropertyInits = () => {
 			for (const p of params) {
 				if (T.isParamProperty(p))
@@ -8501,7 +8553,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		};
 		// A class-level field initializer (`tag: number = 99`) isn't in the constructor's `body`; it is synthesized as `this.field = value`
 		// after `super(...)` (if any) and before the rest of this constructor's body, matching real JS/TS order. Only `ensureCtor`'s
-		// scalar-only `struct.new_default` path reaches here; the explicit-collection path's own `initField` already does this.
+		// `struct.new_default` paths reach here; the explicit-collection path's own `initField` already does this.
 		const emitOwnFieldInits = () => {
 			for (const m of cls.decl.body) {
 				if (m.type === 'field' && !m.modifiers?.includes('static') && m.value)
@@ -8611,7 +8663,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				emitStmts(ctor.body!, ctx);
 
 			// Defaultability is a whole-struct-type property, not per-field -- one object-typed field forces the collect-then-`struct.new` path for the whole class.
-			} else if (cls.fields.some(f => typeof f.wtype !== 'string')) {
+			} else if (!cls.earlyThis && cls.fields.some(f => typeof f.wtype !== 'string')) {
 
 				// An optional field is never *required* to be assigned, but it still needs a real value for the single `struct.new` below: seed it with its
 				// own null default up front (`addField` already forced its wtype nullable) and leave it out of `remaining`.
