@@ -2080,6 +2080,24 @@ async function main() {
 	}
 
 	{
+		const { widened, spread } = await compile(`
+			const MAGIC = 'TIS';
+			export function widened(): number {
+				const s: string[] = ['T', 'I'];
+				const bytes: number[] = s.map(c => c.charCodeAt(0));
+				bytes.push(0.5);
+				return bytes.length * 1000 + bytes[1] + bytes[2];
+			}
+			export function spread(): number {
+				const codes: number[] = [...MAGIC].map(c => c.charCodeAt(0));
+				return codes.length * 100 + codes[2] - 80;
+			}
+		`);
+		check("a generic result stored at 'number[]' is a number[] (it takes a non-integer), not the i32[] its callback suggests", widened(), 3073.5);
+		check("[...literal string] spreads its characters", spread(), 300 + 83 - 80);
+	}
+
+	{
 		const { caught } = await compile(`
 			class Stop { constructor(public v: number) {} }
 			export function caught(): number {

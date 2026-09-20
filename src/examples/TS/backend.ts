@@ -285,6 +285,8 @@ class FunctionContext extends W.FunctionContext {
 	// Set by `case 'var_decl'` and `case 'array'`'s per-element loop; always consumed-then-cleared by a `call` (`emitExpr`'s own entry), so it never leaks into an unrelated sub-expression (a call's own arguments, a nested literal).
 	// Deliberately narrow -- not a general "expected type" channel threaded through every expression.
 	contextualReturn?:	Type;
+	// The contextual type of the CALL being compiled, for a generic method's instantiation (`ensureMethod`); every call sets it afresh, so a nested one never reads its parent's.
+	callContext?:		Type;
 
 	// Updated by `emitStmt`'s own entry point, from each statement's own `(stmt as any).scope` checker stamp (`scopeOfStmt`'s comment) -- `scope` itself stays the one static, whole-function scope set at construction.
 	// Consulted only by the two real union-member-dispatch fallbacks (`case 'member'`/`case 'index'`) that need a receiver's real *narrowed* type (`switch (m.type) { case 'm1': m.a ...}`).
@@ -372,6 +374,16 @@ class FunctionContext extends W.FunctionContext {
 	// A `NS.name` read: qualified by a namespace import rather than by a local binding.
 	isNamespaceValue(e: Expr & { type: 'member' }): boolean {
 		return e.object.type === 'identifier' && !this.lookup(e.object.name) && this.scope.namespace(e.object.name)?.decl(e.property)?.type === 'var_decl';
+	}
+
+	withCallContext<R>(callContext: Type | undefined, fn: () => R): R {
+		const saved = this.callContext;
+		this.callContext = callContext;
+		try {
+			return fn();
+		} finally {
+			this.callContext = saved;
+		}
 	}
 
 	withContext<R>(contextual: Type | undefined, fn: () => R): R {
@@ -4948,6 +4960,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const saved = ctx.contextualReturn;
 			return ctx.withContext(undefined, () => emitExpr(e, ctx, want, saved));
 		}
+		if (e.type === 'call' && ctx.callContext !== callContext)
+			return ctx.withCallContext(callContext, () => emitExpr(e, ctx, want, callContext));
 		try { switch (e.type) {
 			case 'literal':
 				switch (typeof e.value) {
@@ -7391,7 +7405,20 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const el	= T.arrayLikeElement(t);
 			return el ? [{ type: 'spread', argument: TS.ArrayType(el) }] : t.type === 'tuple' ? t.elements : [];
 		});
-		return checkerInferTypeArgMap({ params, rest, returnType, typeParams }, argTs, typeArgs, scope, restArgs, typeof expected === 'function' ? expected() : expected);
+		const sig		= { params, rest, returnType, typeParams };
+		const want		= typeof expected === 'function' ? expected() : expected;
+		const map		= checkerInferTypeArgMap(sig, argTs, typeArgs, scope, restArgs, want);
+		// A storage refinement (`i32`, an alias of `number`) is a narrower REPRESENTATION, kept wherever nothing asks otherwise; a context that names the base type itself
+		// (`const b: number[] = xs.map(charCode)`) is what the result is stored as, so it instantiates there rather than needing a conversion from an `Array<i32>`.
+		if (want && returnType && !typeArgs) {
+			const context = checkerInferTypeArgMap({ params: [], returnType, typeParams }, [], undefined, scope, undefined, want);
+			for (const [name, t] of map) {
+				const wanted = context.get(name);
+				if (wanted && (T.isRef(wanted, 'number') || T.isRef(wanted, 'bigint')) && T.isRefOf(t, T.WASM_PSEUDO_TYPES) && T.isAssignable(t, wanted, scope))
+					map.set(name, wanted);
+			}
+		}
+		return map;
 	}
 
 	// A plain `import { foo }` binding in `homeModule` that names a function its declaring module compiles.
@@ -8796,7 +8823,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// substituted (from `ensureClass`), so only `U` remains; a `MethodMember` isn't a `walk` root node, so signature pieces go through `T.substituteType` individually
 		// (as checker.ts's `instantiate` does) and the body through `substituteTypeParams` (a plain `Statement[]`, which `walk` does accept directly).
 		if (decl.typeParams?.length) {
-			const map = inferCallTypeArgs(decl.typeParams, decl.params, args, typeArgs, callerCtx, undefined, undefined, decl.rest);
+			const map = inferCallTypeArgs(decl.typeParams, decl.params, args, typeArgs, callerCtx, callerCtx.callContext, decl.returnType, decl.rest);
 			key		= genericKey(key, decl.typeParams, map, global);
 			decl	= {
 				...decl,
