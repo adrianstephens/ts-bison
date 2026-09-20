@@ -222,6 +222,8 @@ class ClassInfo extends W.ClassInfo {
 	declScope?:		Scope;
 	// Built for an unnamed object type, so reached only through that type (`ensureAnonObjectShape`), never matched for another.
 	anonymous		= false;
+	// One instantiation of a generic class, each its own struct: `instanceof` must test them all.
+	instantiation	= false;
 	// Its constructor needs `this` before every required field has a value (`ctorNeedsEarlyThis`), so the object is
 	// built up front: the fields are stored nullable and it takes `ensureCtor`'s `struct.new_default` path.
 	earlyThis		= false;
@@ -1741,6 +1743,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `ensureAnyIn`'s own cache -- keyed by the property name alone, since its candidate set is exactly
 	// `anyDispatchFuncs`' "every class ever reached" and so depends on nothing else.
 	const anyInFuncs		= new Map<string, FuncInfo>();
+	const instanceTestFuncs	= new Map<string, FuncInfo>();
 	// `ensureAnyField`'s own cache -- same "every class ever reached" candidate set as `anyInFuncs`, so the
 	// field name alone keys it too.
 	const anyFieldFuncs		= new Map<string, FuncInfo>();
@@ -6027,6 +6030,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const leftWtype = wtypeOf(left, ctx);
 						if (!leftWtype || typeof leftWtype === 'string')
 							throw "'instanceof' needs an object-typed left-hand value";
+						// Each instantiation of a generic class is its own struct, and `instanceof C` is true for all of them.
+						if (cls.instantiation) {
+							emitAs(left, ctx, W.REF_ANY_NULLABLE);
+							ctx.emit(I.call(ensureInstanceTest(cls).funcIndex));
+							return 'i32';
+						}
 						emitAs(left, ctx, leftWtype);
 						ctx.emit(I.ref.test(cls.typeIndex));
 						return 'i32';
@@ -8357,7 +8366,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 			// Read off the ORIGINAL declaration -- a generic instantiation replaces `decl` with a
 			// name-substituted copy just below, which `stmtHomeModule` has never seen.
-			const homeModule = stmtHomeModule.get(decl);
+			const homeModule	= stmtHomeModule.get(decl);
+			const generic		= !!decl.typeParams?.length;
 			if (decl.typeParams?.length) {
 				const got = typeArgs?.length ?? 0;
 				if (!typeArgs || typeArgs.length !== decl.typeParams.length) {
@@ -8373,8 +8383,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// `thisTsType` must be a real reference to this class -- the ref itself carries the real name and type arguments, not the mangled composite cache key,
 			// or `this.length`/`this[i]` can't resolve (`T.lookupMember` silently falls back to `any`).
 			info = new ClassInfo(key, -1, decl, TS.RefType(name, typeArgs));
-			info.declScope	= declScope;
-			info.homeModule	= homeModule;
+			info.declScope		= declScope;
+			info.homeModule		= homeModule;
+			info.instantiation	= generic;
 			classes.set(key, info);
 		}
 
@@ -8467,7 +8478,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					else if (!m.modifiers?.includes('static'))
 						// Neither an annotation nor an initializer (`opts;`): the type lives only in the constructor's `this.opts = ...`,
 						// which `classShapes` already infers -- ask the checker for the member rather than re-deriving it from the AST here.
-						addField(info, m.key, m.typeAnnotation ?? (m.value ? checkerTypeOf(m.value, homeScope) : T.lookupMember(info.thisTsType, m.key, homeScope)), !m.value && hasMod(m, 'optional'));
+						addField(info, m.key, m.typeAnnotation ?? (m.value ? checkerTypeOf(m.value, homeScope) : T.lookupMember(info.thisTsType, m.key, homeScope)), !m.value && (hasMod(m, 'optional') || hasMod(m, 'declare')));
 
 				} else if (m.type === 'method') {
 					// A computed name with a static spelling (`[Symbol.iterator]`, via `T.memberKey`) is registered under it:
@@ -9161,6 +9172,32 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `ref.test` over every reachable one, OR-ed. A method or getter counts (JS finds a prototype member too), and so does an OPTIONAL field, for the same reason the
 	// union case above gives. Null fails every test and so answers `false`, which is what `k in undefined` should be (real JS throws; there is no throwing to do here).
 	// Shared function + `lateWorklist` for the same reason `ensureAnyDispatch` needs them: the candidate set is every class ever reached, final only once `worklist` has drained.
+	// `instanceof` a generic class: `ref.test` over every instantiation of it reached, so the function is built late, once that set is final.
+	function ensureInstanceTest(cls: ClassInfo): FuncInfo {
+		const key		= homeKey(cls.homeModule ?? '.', cls.decl.name!);
+		const existing	= instanceTestFuncs.get(key);
+		if (existing)
+			return existing;
+
+		const { funcIndex, typeIndex } = types.func(toParams2([{key: 'recv', wtype: W.REF_ANY_NULLABLE, tsType: T.ANY}]), toResults('i32'));
+		const info: FuncInfo = { params: [W.REF_ANY_NULLABLE], result: 'i32', funcIndex, typeIndex };
+		instanceTestFuncs.set(key, info);
+		funcs.set(`<instanceof>.${key}`, info);
+
+		lateWorklist.push(() => {
+			const dctx		= new FunctionContext(`instanceof_${cls.decl.name}`, new Scope(libGlobal), plainReturn('i32'), undefined);
+			const recv		= dctx.declareLocal('$recv', W.REF_ANY_NULLABLE);
+			const members	= [...classes.values()].filter(c => c.typeIndex !== -1 && c.decl.name === cls.decl.name && c.homeModule === cls.homeModule);
+			members.forEach((c, i) => {
+				dctx.emit(I.local.get(recv.index), I.ref.test(c.typeIndex));
+				if (i)
+					dctx.emit(I.i32.or);
+			});
+			info.body = dctx.toFuncBody(1, toValType);
+		});
+		return info;
+	}
+
 	function ensureAnyIn(name: string): FuncInfo {
 		const existing = anyInFuncs.get(name);
 		if (existing)

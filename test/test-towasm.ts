@@ -2098,6 +2098,24 @@ async function main() {
 	}
 
 	{
+		const { bare } = await compile(`
+			class Pred<T = undefined> {
+				declare readonly _value: T;
+				constructor(public negate: boolean, public n: number) {}
+			}
+			type Sym = string | Pred<any>;
+			export function bare(): number {
+				const xs: Sym[] = ['a', new Pred(true, 5), new Pred<number>(false, 7), new Pred<string>(false, 9)];
+				let k = 0;
+				for (const x of xs)
+					k += x instanceof Pred ? 1 : 10;
+				return k;
+			}
+		`);
+		check("instanceof a bare generic class matches every instantiation of it, whatever its layout; a 'declare' field needs no assignment", bare(), 13);
+	}
+
+	{
 		const { caught } = await compile(`
 			class Stop { constructor(public v: number) {} }
 			export function caught(): number {
