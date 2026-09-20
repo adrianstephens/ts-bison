@@ -3089,14 +3089,17 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 				if (typeof d.name === 'string' && d.init && !stmt.ambient)
 					scope.addValue(d.name, d.typeAnnotation ? T.resolve(scope, d.typeAnnotation)
 						: d.init.type === 'function' || d.init.type === 'arrow' ? { type: 'function', ...T.FixSig(d.init, T.ANY) } : T.ANY);
-				if (err && d.typeAnnotation && d.init) {
+				if (d.typeAnnotation && d.init) {
 					const anno = d.typeAnnotation;
+					// Walked even muted: a callback nested in the initializer takes its contextual parameter types from this walk (an imported module is only ever checked muted).
 					// Widened until `let` assignment narrowing exists (inventory C1): a precise `let` union read later is only its declared type.
 					const init = typeOf(d.init, scope, anno);
-					if (!init)
-						checkExcessProps(d.init, anno, pos, scope, err);
-					else if (!checkFlow(d.init, init, anno, scope, pos, scope, err))
-						err(SEVERITY.ERROR, pos)`Type '${show().type(init)}' is not assignable to type '${show().type(anno)}' in declaration of '${show().bindingTarget(d.name)}'`;
+					if (err) {
+						if (!init)
+							checkExcessProps(d.init, anno, pos, scope, err);
+						else if (!checkFlow(d.init, init, anno, scope, pos, scope, err))
+							err(SEVERITY.ERROR, pos)`Type '${show().type(init)}' is not assignable to type '${show().type(anno)}' in declaration of '${show().bindingTarget(d.name)}'`;
+					}
 				}
 				if (!stmt.ambient)
 					hoistVar(scope, d, stmt.kind !== 'const', undefined, err);
