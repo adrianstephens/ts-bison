@@ -2862,6 +2862,16 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 			}
 		} else if (paramT.type === 'object') {
 			for (const m of paramT.members) {
+				// An index signature (`{ [s: string]: T }`) binds through the argument's OWN index signature of the same key
+				// kind, and only that: inferring from named properties instead would make `Object.values`' generic overload
+				// match a class instance, which is not assignable to an index signature and whose values really are boxed.
+				if (m.type === 'index') {
+					const sameKey	= (x: Type) => typeKey(resolveOwn(x, scope)) === typeKey(resolveOwn(m.paramType, scope));
+					const idx		= collectMembers(a, scope).find((p): p is IndexMember => p.type === 'index' && sameKey(p.paramType));
+					if (idx)
+						recurse(m.typeAnnotation, idx.typeAnnotation, depth - 1);
+					continue;
+				}
 				const key = (m.type === 'property' || m.type === 'method') ? memberKey(m.key) : undefined;
 				if (key === undefined)
 					continue;

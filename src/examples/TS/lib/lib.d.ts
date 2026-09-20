@@ -178,8 +178,12 @@ interface Object {
 	propertyIsEnumerable(v: PropertyKey): boolean;
 }
 declare var Object: {
-	entries<T>(x: T): [string, any][];
-	values<T>(x: T): any[];
+	// TS's own overloads (lib.es2017.object): the generic one preserves the value type, which needs
+	// inference through an index signature (`inferTypeArgs`' own `index` case).
+	entries<T>(o: { [s: string]: T } | ArrayLike<T>): [string, T][];
+	entries(o: {}): [string, any][];
+	values<T>(o: { [s: string]: T } | ArrayLike<T>): T[];
+	values(o: {}): any[];
 	keys<T>(x: T): string[];
 	is<A, B>(a: A, b: B): boolean;
 	// TS's own overloads (lib.es2015.core): the result carries every source's members.
