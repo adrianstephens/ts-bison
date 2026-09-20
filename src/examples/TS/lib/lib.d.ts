@@ -508,6 +508,19 @@ declare type Float64Array = TypedArray<f64>;
 declare type BigInt64Array = TypedArray<i64>;
 declare type BigUint64Array = TypedArray<u64>;
 
+// node's `Buffer`, implemented for real by `lib/buffer.ts` -- the same class-merges-with-its-own-ambient-
+// interface pairing `TypedArray` uses, so `lib/node/*.ts` (which sees only what is declared here) can name it.
+interface Buffer extends TypedArray<u8> {
+	// Spelled here because the ambient `TypedArray` deliberately leaves its own commented out; a `Buffer`
+	// really is indexed by number, and `lib/buffer.ts` inherits the class's real `[i: i32]: number`.
+	[i: number]: number;
+	toString(encoding?: string, start?: number, end?: number): string;
+}
+declare var Buffer: {
+	new (length: number): Buffer;
+	from(array: number[]): Buffer;
+};
+
 // The values `new Uint8Array(...)` resolves against, as TS's `Uint8ArrayConstructor`: the constructors `lib/typedarray.ts` implements.
 interface TypedArrayConstructor<A> {
 	new (length: number): A;

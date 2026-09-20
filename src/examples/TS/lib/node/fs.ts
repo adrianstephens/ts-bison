@@ -133,9 +133,13 @@ function findPreopen(p: string): Preopen {
 	return new Preopen(bestFd, rel.length === 0 ? '.' : rel);
 }
 
-// `encoding` is accepted for signature compatibility but ignored: every string in this runtime is the
-// same byte-per-codeunit representation `console.ts` documents, so there's no second encoding to pick.
-export function readFileSync(p: string, encoding: string): string {
+// No encoding hands back a `Buffer`, an encoding a `string` -- node's own pair. The `encoding` VALUE is
+// ignored: every string in this runtime is the same byte-per-codeunit representation `console.ts`
+// documents, so there is no second encoding to pick. (`Buffer.toString` is stricter, because there a
+// caller really can ask for one this runtime cannot give.)
+export function readFileSync(p: string): Buffer;
+export function readFileSync(p: string, encoding: string): string;
+export function readFileSync(p: string, encoding?: string): string | Buffer {
 	const pre = findPreopen(p);
 	const mark = __allocMark();
 
@@ -160,7 +164,14 @@ export function readFileSync(p: string, encoding: string): string {
 	wasiCheck(fd_read(fileFd, iov, 1, nreadPtr), 'read', p, mark);
 	wasiCheck(fd_close(fileFd), 'close', p, mark);
 
-	// Release only after the bytes are copied into a GC string -- `dataBuf` is a raw pointer, `result` isn't.
+	// Release only after the bytes are copied into a GC value -- `dataBuf` is a raw pointer, neither result is.
+	if (encoding === undefined) {
+		const buf = new Buffer(size);
+		for (let i = 0; i < size; i++)
+			buf[i] = loadU8(dataBuf + i);
+		__allocRelease(mark);
+		return buf;
+	}
 	const result = readBytes(dataBuf, size);
 	__allocRelease(mark);
 	return result;
@@ -198,7 +209,18 @@ export function statSync(p: string): Stats {
 	return new Stats(mtimeNs / 1000000, size);
 }
 
-export function writeFileSync(p: string, data: string): void {
+// Takes a `Buffer` rather than indexing the `string | Buffer` union in place: the union has no single
+// physical shape, so the narrowed branch is not itself indexable.
+function bufferBytes(b: Buffer): i32 {
+	const ptr = __alloc(b.length, 1);
+	for (let i = 0; i < b.length; i++)
+		storeU8(ptr + i, b[i]);
+	return ptr;
+}
+
+export function writeFileSync(p: string, data: string): void;
+export function writeFileSync(p: string, data: Buffer): void;
+export function writeFileSync(p: string, data: string | Buffer): void {
 	const pre = findPreopen(p);
 	const mark = __allocMark();
 
@@ -209,10 +231,13 @@ export function writeFileSync(p: string, data: string): void {
 	wasiCheck(path_open(pre.fd, 1, pathBuf, pre.rel.length, 9, RIGHTS_WRITE, RIGHTS_WRITE, 0, fdOut), 'open', p, mark);
 	const fileFd = loadI32(fdOut);
 
-	const dataBuf = writeBytes(data);
+	// A `Buffer` is copied out by `bufferBytes`; a string goes through `writeBytes`, which does the same for
+	// its own one-byte-per-code-unit representation.
+	const len = data.length;
+	const dataBuf = typeof data === 'string' ? writeBytes(data) : bufferBytes(data);
 	const iov = __alloc(8, 4);
 	storeI32(iov, dataBuf);
-	storeI32(iov + 4, data.length);
+	storeI32(iov + 4, len);
 	const nwrittenPtr = __alloc(4, 4);
 	wasiCheck(fd_write(fileFd, iov, 1, nwrittenPtr), 'write', p, mark);
 	wasiCheck(fd_close(fileFd), 'close', p, mark);
