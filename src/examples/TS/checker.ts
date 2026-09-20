@@ -1411,7 +1411,10 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 		const bareRef = typeAnnotation?.type === 'ref' && !typeAnnotation.typeArgs;
 		scope.addValue(d.name, bareRef && !d.init && !stopAtPseudoType ? T.stampScope(typeAnnotation, scope)
 			: bareRef && typeAnnotation.declScope ? T.resolve(typeAnnotation.declScope as Scope, typeAnnotation, undefined, stopAtPseudoType)
-			: typeAnnotation ? T.resolve(scope, typeAnnotation, undefined, stopAtPseudoType)
+			// Stamped before resolving: `resolve` is shallow, so a ref NESTED in the annotation (`Type[]`, `Box<Type>`,
+			// `Record<K, Type>`) survives into the result and would otherwise be re-resolved in whatever scope reads the
+			// value -- silently binding to a same-named type in an IMPORTING module. Only a bare ref was stamped before.
+			: typeAnnotation ? T.resolve(scope, T.stampScope(typeAnnotation, scope), undefined, stopAtPseudoType)
 			: isEmptyArrayLiteral(d.init) ? AUTO_ARRAY
 			: d.init ? T.widenNullish(typeOf(d.init, scope, widen, undefined, undefined, err), scope) : T.ANY);
 		// TS 4.4 aliased conditions: a `const`'s initializer stays true for its whole lifetime, so narrowing the const
