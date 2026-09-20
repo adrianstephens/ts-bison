@@ -786,7 +786,8 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 	// is replaced outright when the guard holds. `name` may be a dotted path key.
 	function narrowTo(scope: Scope, name: string, target: Type, sense: boolean, t = scope.value(name)): Scope {
 		const r = t && T.resolveOwn(t, scope);
-		if (!r || T.isAny(r))
+		// A guard narrows `unknown`, and `any` too unless it names `Object`/`Function`; an `any` target says nothing to narrow to.
+		if (!r || (T.isAny(r) && (!sense || T.isAny(target) || (T.isRef(r, 'any') && (T.isRef(target, 'Object') || T.isRef(target, 'Function'))))))
 			return scope;
 		// Already strictly narrower than the guard (`C extends A` guarded by `x is A`): TS's getNarrowedType keeps it.
 		// A NULLISH member is never "narrower": `undefined` is assignable to everything under non-strict rules, and a guard's
@@ -1100,7 +1101,8 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 					const key = T.pathKey(test.left);
 					if (key) {
 						const cur = scope.value(key) ?? typeOf(test.left, scope, false);
-						return test.right.type === 'identifier' && scope.type(test.right.name)
+						const shadow = test.right.type === 'identifier' && scope.value(test.right.name);
+						return test.right.type === 'identifier' && scope.type(test.right.name) && !(shadow && T.isAny(shadow))
 							? narrowTo(scope, key, TS.RefType(test.right.name), sense, cur)
 							// unknown class: trust the guard, stop tracking the binding
 							: sense ? narrowTo(scope, key, T.ANY, sense, cur) : scope;

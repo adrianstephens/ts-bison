@@ -2080,6 +2080,20 @@ async function main() {
 	}
 
 	{
+		const { narrowed } = await compile(`
+			function has(left: unknown, right: unknown): boolean {
+				if (Array.isArray(left))
+					return left.some(v => v === right);
+				return left === right;
+			}
+			export function narrowed(): number {
+				return (has([1, 2], 2) ? 1 : 0) + (has([1, 2], 3) ? 10 : 0) + (has(5, 5) ? 100 : 0);
+			}
+		`);
+		check("a guard narrows 'unknown', so a callback on the narrowed array is typed", narrowed(), 101);
+	}
+
+	{
 		// An object literal's method is a closure stored in its function-typed field. Its parameters were read as the
 		// enclosing function's free variables ("unresolved identifier"), and its locals as the enclosing closure's own.
 		const { captures, declaredTarget, shadowing, usesThis } = await compile(`
