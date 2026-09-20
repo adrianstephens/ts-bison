@@ -3012,8 +3012,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	function namespaceOwner(name: string, ctx: FunctionContext) {
 		// A self-referential call site (`X.method()`) can match either name a class goes by: a generic
 		// instantiation's `name` is the composite cache key while `decl.name` stays plain `Array`; a typed-array alias's `decl.name` stays canonical `Uint8Array` while `name` is the real alias, e.g. `Int32Array`.
-		return builtinTypeOwner(name) ?? (ctx.owner && (ctx.owner.decl.name === name || ctx.owner.name === name) ? ctx.owner : undefined)
-			?? ensureClass(name, staticTypeArgsFor(name));
+		// Up the SUPERCLASS chain too: an inherited body (a base constructor inlined into a subclass's, say)
+		// names its own declaring class, which is a base of the one being compiled -- and that base's
+		// INSTANTIATION is what its `$T` asm is keyed to. `class B extends TypedArray<u8>` compiling the base's
+		// `TypedArray.elemSize()` otherwise reached the uninstantiated generic, whose `$T` has no argument to
+		// switch on and silently picked `f64`: an i32 then boxed into an f64 slot, rejected only by the runtime.
+		const self = (c: ClassInfo | undefined): ClassInfo | undefined =>
+			!c ? undefined : c.decl.name === name || c.name === name ? c : self(c.superClass);
+		return builtinTypeOwner(name) ?? self(ctx.owner) ?? ensureClass(name, staticTypeArgsFor(name));
 	}
 
 	// Field access stays `classOf`-only (arrays/scalars have no fields), but method-call dispatch is
@@ -8507,7 +8513,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			});
 		}
 
-		const inlineMethods = new Map<string, Builtin<Inline>>();
+		// Seeded from the base's, as `info.fields` already is: an `__asm` method is not in `methodDecls`, so a
+		// subclass that does not inherit these has no `__get`/`__set` at all (`isPositional` answers no, and an
+		// indexed read falls off the bounded path). The base's are keyed to the BASE's `$T` defines, which is
+		// exactly what an inherited body must run with.
+		const inlineMethods = new Map<string, Builtin<Inline>>(info.superClass?.inlineMethods);
 		for (const i of inlineDecls) {
 			try {
 				inlineMethods.set(i.key, makeAsm(i.value, { typeOf, typeIndexOf: w => typeof w === 'object' && 'arr' in w ? types.array(w.arr) : undefined }, defines, i.typeParams));

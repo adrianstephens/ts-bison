@@ -1611,9 +1611,13 @@ function isIndexKey(prop: string): boolean {
 export function indexSignatureOf(t: Type, scope: Scope, depth = 6): Type | undefined {
 	if (depth < 0)
 		return undefined;
-	const r = resolveOwn(t, scope);
-	if (r.type === 'object')
-		return indexMembers(r.members).find(m => isNumberLike(m.paramType, scope))?.typeAnnotation;
+	const numeric	= (members: TS.TypeMember[]) => indexMembers(members).find(m => isNumberLike(m.paramType, scope))?.typeAnnotation;
+	const r			= resolveOwn(t, scope);
+	if (r.type === 'object') {
+		const own = numeric(r.members);
+		if (own)
+			return own;
+	}
 	if (r.type === 'intersection') {
 		// Last part first, as every producer of an intersection here puts the more concrete declaration
 		// last: `NodeListOf<T>`'s `[index: number]: T` must beat the `Node` it inherits from `NodeList`.
@@ -1623,7 +1627,10 @@ export function indexSignatureOf(t: Type, scope: Scope, depth = 6): Type | undef
 				return found;
 		}
 	}
-	return undefined;
+	// A class INHERITS its base's index signature (`class Buffer extends TypedArray<u8>`), which neither the
+	// type's own shape nor the intersection walk above surfaces. Last, so a more concrete own/part declaration
+	// still wins; `collectMembers` is what follows the heritage.
+	return numeric(collectMembers(t, scope));
 }
 
 // The index signature among `members` that covers key `prop`: a numeric one only a numeric-looking key (it is the more
