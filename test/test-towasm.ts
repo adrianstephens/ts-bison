@@ -2082,7 +2082,7 @@ async function main() {
 	{
 		// An object literal's method is a closure stored in its function-typed field. Its parameters were read as the
 		// enclosing function's free variables ("unresolved identifier"), and its locals as the enclosing closure's own.
-		const { captures, declaredTarget, shadowing } = await compile(`
+		const { captures, declaredTarget, shadowing, usesThis } = await compile(`
 			export function captures(): number {
 				const shape = (members: number[] = [], byKey = new Map<string, number>()) => ({ members, byKey,
 					push(m: number) {
@@ -2106,8 +2106,15 @@ async function main() {
 				const f = () => { const o = { g(m: number) { const x = 100; return x + m; } }; return o.g(1) + x; };
 				return f();
 			}
+			interface Counter { n: number; bump(by: number): number; twice(): number }
+			export function usesThis(): number {
+				const c: Counter = { n: 1, bump(by: number) { this.n += by; return this.n; }, twice() { const f = () => this.bump(this.n); return f(); } };
+				const d = { k: 10, get() { return this.k * 2; } };
+				return c.bump(2) * 1000 + c.twice() * 10 + d.get();
+			}
 		`);
 		check('object literal method: captures the enclosing locals', captures(), 124);
+		check("object literal method: 'this' is the literal itself, also through a nested arrow", usesThis(), 3000 + 60 + 20);
 		check('object literal method: a declared target, writing a captured local', declaredTarget(), 2042);
 		check("object literal method: its locals don't bind the enclosing closure's names", shadowing(), 106);
 	}

@@ -4370,6 +4370,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		ctx: FunctionContext,
 		allowSelfCall: boolean,
 		want?: W.Type,
+		thisHolder?: { holder: W.Local; tsType: Type },
 	): W.Type {
 		if (hasMod(e, 'async'))
 			throw 'an async arrow/function expression is not supported';
@@ -4471,14 +4472,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const free = new Set<string>();
 		collectClosureFreeVars(new Set(), e, e.name, free);
 
-		if (e.type !== 'arrow' && free.has('this'))
+		if (e.type !== 'arrow' && free.has('this') && !thisHolder)
 			throw "'this' inside a function expression is not supported -- only an arrow function's lexical 'this' is";
 
 		for (const name of free) {
 			// `undefined`/`NaN`/`Infinity` are always-valid identifiers `case 'identifier'` handles directly (`isNullLiteral` for
 			// `undefined` specifically), not real bindings `collectFreeVars` should have marked for capture/resolution -- treating
 			// them as free vars made any nested closure using one (e.g. `extra !== undefined`) throw here unconditionally.
-			if (name === 'undefined' || name === 'NaN' || name === 'Infinity')
+			if (name === 'undefined' || name === 'NaN' || name === 'Infinity' || (name === 'this' && thisHolder))
 				continue;
 			// Module-scoped, so `resolvesGlobally` can never see them; the read site substitutes a constant.
 			if ((name === '__dirname' || name === '__filename') && moduleFilename(ctx.homeModule))
@@ -4491,7 +4492,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// resolvable free name (a top-level function, or a real wasm global) needs no capture slot either: the
 		// body's own `case 'identifier'` fallback reaches it regardless of this closure's lexical nesting.
 		const envBase		= types.envBase();
-		const capturedNames = [...free].filter(name => ctx.resolvesName(name));
+		const isHeld		= (name: string) => name === 'this' && !!thisHolder;
+		const capturedNames = [...free].filter(name => isHeld(name) || ctx.resolvesName(name));
 		const fields		= capturedNames.length ? new Map<string, { index: number; wtype: W.Type; holderInner?: W.Type }>() : undefined;
 		let envTypeIndex	= envBase;
 		if (fields) {
@@ -4499,8 +4501,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// write through it -- from wherever its own var_decl actually runs -- stays visible to this capture; `holderInner` lets
 			// every READ unbox back to the logical value (`case 'identifier'`'s own read path).
 			envTypeIndex = types.add({ final: true, supertypes: [envBase], type: { kind: 'struct', fields: capturedNames.map((name, i) => {
-				const wt = ctx.rawWtype(name)!;
-				const holderInner = ctx.closureEnv?.fields.get(name)?.holderInner ?? ctx.lookup(name)?.holderInner;
+				const wt = isHeld(name) ? thisHolder!.holder.wtype : ctx.rawWtype(name)!;
+				const holderInner = isHeld(name) ? thisHolder!.holder.holderInner : ctx.closureEnv?.fields.get(name)?.holderInner ?? ctx.lookup(name)?.holderInner;
 				fields.set(name, { index: i, wtype: wt, holderInner });
 				return { type: toValType(wt), mut: true };
 			}) } });
@@ -4552,7 +4554,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				fnCtx.emit(I.local.set(fnCtx.declareValue(e.name!, closureWtype(sig), selfType).index));
 			}
 			for (const name of capturedNames) {
-				const tsType = ctx.scope.value(name);
+				const tsType = isHeld(name) ? thisHolder!.tsType : ctx.scope.value(name);
 				if (tsType)
 					fnCtx.declareCaptured(name, tsType);
 			}
@@ -4577,7 +4579,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// capture-of-a-capture (an ordinary, non-holder name) resolves identically either way.
 		ctx.emit(I.ref.func(funcIndex));
 		for (const name of capturedNames) {
-			if (name === 'this')
+			if (isHeld(name))
+				ctx.emit(I.local.get(thisHolder!.holder.index));
+			else if (name === 'this' && !ctx.closureEnv?.fields.get(name)?.holderInner)
 				emitExpr({ type: 'this' }, ctx);
 			else
 				ctx.rawSlot(name);
@@ -5595,8 +5599,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						throw `object literal for '${owner.name}' can only have plain 'key: value' properties, methods or a spread (no accessors or computed keys)`;
 					if (!owner.fieldIndex.has(p.key))
 						throw `object literal for '${owner.name}' has unknown property '${p.key}'`;
-					if (src.method && usesThis(src.method))
-						throw `object literal for '${owner.name}': a method that uses \`this\` is not supported -- its \`this\` is the receiver, which a closure cannot bind`;
 					addSource(p.key, src);
 				}
 				// "Certain" means the source always yields a value: an explicit `k: v`, a spread of a field that isn't optional, or -- for a union spread -- a field every
@@ -5649,11 +5651,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// A spread copies VALUES: JS reads each property through [[Get]] into a plain data property, so an accessor's getter never carries over -- the key's own
 				// read (`emitFieldRead`) already called it, and the copy's slot stays empty.
 				const copiesGetter = (f: { name: string }) => f.name.startsWith('#get:') || f.name.startsWith('#set:');
+				// A method that uses `this` captures a holder the finished object is stored into, since the closure is built before the struct it belongs to.
+				const thisHolder = [...sources.values()].some(c => c.some(s => s.method && usesThis(s.method)))
+					? { holder: declareHolder(ctx, `#this$${ctx.tempCounter++}`, owner.thisWtype!, owner.thisTsType!), tsType: owner.thisTsType! }
+					: undefined;
 				const emitOne	= (src: FieldSource, f: { name: string; wtype: W.Type }) => {
 					if (!src.expr && !src.method && copiesGetter(f))
 						return void ctx.emitDefaultValue(f.wtype, types, toValType);
 					if (src.method) {
-						coerceTop(emitClosureLiteral(src.method, ctx, false, f.wtype), ctx, f.wtype);
+						coerceTop(emitClosureLiteral(src.method, ctx, false, f.wtype, usesThis(src.method) ? thisHolder : undefined), ctx, f.wtype);
 					} else if (src.expr) {
 						// The field's declared type is the value's context: a nested literal picks its union member from it.
 						ctx.withContext(owner.fieldDeclaredType(f.name, global), () => emitAs(src.expr!, ctx, f.wtype));
@@ -5690,6 +5696,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					}
 				}
 				ctx.emit(I.struct.new(owner.typeIndex));
+				if (thisHolder) {
+					const self = ctx.declareLocal(`$self$${ctx.tempCounter++}`, owner.thisWtype!);
+					ctx.emit(I.local.set(self.index), I.local.get(thisHolder.holder.index), I.local.get(self.index), I.struct.set((thisHolder.holder.wtype as { typeIndex: number }).typeIndex, 0), I.local.get(self.index));
+				}
 				return owner.thisWtype!;
 			}
 
