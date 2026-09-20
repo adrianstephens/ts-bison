@@ -6698,8 +6698,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							}
 						}
 						// `arr?.[i]` short-circuits to `undefined` like any `?.`, but this bypasses `checkerTypeOf`, so the optional flag has to be
-						// reattached here too -- same as `case 'member'`'s own `e.optional` handling.
-						if (tsType && d.init.optional)
+						// reattached here too -- same as `case 'member'`'s own `e.optional` handling. A read the program TESTS for
+						// absence (the checker's `markAbsenceTests`) reads `T | undefined` for the same reason, and is reattached alike.
+						if (tsType && (d.init.optional || (d.init as { testedForAbsence?: boolean }).testedForAbsence))
 							tsType = T.combineTypes([tsType, T.UNDEFINED]);
 					}
 					if (!tsType && methodOwner) {

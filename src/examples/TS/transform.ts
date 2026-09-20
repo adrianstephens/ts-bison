@@ -3,7 +3,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import { Module, Location, Identifier, Literal, Binary, Conditional, Assign, Await, Member, ExprStmt, hasMod, dropMod, If, While } from '../common';
 import { walker, walkerB, calcUnary, calcBinary } from './walker';
-import { SEVERITY, Err, checkBlock, checkStmt1, exportScope, typeOf, typeOf1, inferReturn } from './checker';
+import { SEVERITY, Err, checkBlock, checkStmt1, exportScope, markAbsenceTests, typeOf, typeOf1, inferReturn } from './checker';
 import { LoadedModule, ModuleLoader } from './module-loader';
 
 type Expr			= JS.Expr;
@@ -658,6 +658,7 @@ export function TStypeCheck(ast: Module<Stmt>, global: Scope): Diagnostic[] {
 	const diagnostics: Diagnostic[] = [];
 	// The expressions a statement holds report through the same `err` as the statement itself, top level included.
 	const err = makeDiagnostic(d => diagnostics.push(d));
+	markAbsenceTests(ast.body);
 	checkBlock(ast.body, global, typeOf1(err), checkStmt1(err));
 	pushDepthExhaustionGap(depthExhaustion, diagnostics);
 	ast.scope = global;
@@ -716,8 +717,10 @@ export async function loadLib(loader: ModuleLoader, libs: string[]): Promise<T.S
 	const global	= T.makeGlobal();
 	for (const spec of libs!) {
 		const lib = await loader.get(spec, '.');
-		if (lib)
+		if (lib) {
+			markAbsenceTests(lib.program.body);
 			checkBlock(lib.program.body, global);
+		}
 	}
 	return global;
 }
@@ -838,6 +841,7 @@ export async function TStypeCheckAsync(program: Module<Stmt>, loader: ModuleLoad
 	const depthExhaustion = new Map<string, number>();
 	global.hitDepthLimit = fn => depthExhaustion.set(fn, (depthExhaustion.get(fn) ?? 0) + 1);
 	const err = makeDiagnostic(d => diagnostics.push(d));
+	markAbsenceTests(program.body);
 	checkBlock(program.body, entryScope, typeOf1(err), checkStmt1(err));
 	pushDepthExhaustionGap(depthExhaustion, diagnostics);
 	program.scope = entryScope;
@@ -1030,6 +1034,7 @@ export function TStoDecl(program: Module<Stmt>, opts?: Partial<typeof OutputOpti
 	// ---- Shared checking/resolution machinery, needed by the strip helpers below --------------------
 
 	const global	= importScope ? new Scope(importScope) : T.makeGlobal();
+	markAbsenceTests(program.body);
 	checkBlock(program.body, global);
 
 	// A class whose heritage is a call expression (e.g. `bin.Class(spec)`) can't keep that expression in a

@@ -2028,12 +2028,15 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// `chained`, not a bare `e.optional` -- see `case 'member'`'s own comment on `isOptionalChainLink`;
 				// same "a chain continuation isn't itself `?.` but still short-circuits" reasoning applies here.
 				const chained = isOptionalChainLink(e);
+				// A read the program tests for absence answers `T | undefined`, exactly as an optional chain does --
+				// see `markAbsenceTests`. Separate from `chained`, which is about the OBJECT being nullish.
+				const absent = chained || !!(e as { testedForAbsence?: boolean }).testedForAbsence;
 				// Checked by name on the *unresolved* type, same reason `case 'member'`'s own `TYPED_ARRAY_RANGES`
 				// check above is -- `T.resolve` below expands a typed-array alias into `TypedArray<T>`'s merged
 				// (real class + ambient interface) shape, an intersection it never flattens, so a resolved check
 				// would never match.
 				if (T.isRefOf(rawObjT, TYPED_ARRAY_RANGES) && !rawObjT.typeArgs)
-					return T.optional(T.rangeToType(TYPED_ARRAY_RANGES.get(rawObjT.name)!), chained);
+					return T.optional(T.rangeToType(TYPED_ARRAY_RANGES.get(rawObjT.name)!), absent);
 				// Same reasoning as `case 'member'`'s own `T.nonNullable` use just above: `?.` (direct or
 				// chained) only ever indexes the non-nullish part of `objT` -- left as the full (possibly
 				// nullish) union, none of the branches below (`'array'`/`'tuple'`/index-signature/named-key)
@@ -2042,34 +2045,34 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// `resolveMembers`: every branch below reads a STRUCTURE off `objT` -- an element type, a
 				// tuple, an index signature, a named key -- so this is one of the few places a named class
 				// has to give up its nominal identity (`Array<T>` spelled out, chief among them).
-				const objT = T.resolveMembers(T.nonNullable(rawObjT, scope, chained), scope);
+				const objT = T.resolveMembers(T.nonNullable(rawObjT, scope, absent), scope);
 				recurse(e.index);
 				if (objT.type === 'array')
-					return T.optional(objT.element, chained);
+					return T.optional(objT.element, absent);
 				// A union of tuples and arrays reads each member's position (TS's getIndexedAccessType): a member too short there, or
 				// optional there, reads `undefined` (js-parser.ts `CallSig`'s `args[1]` over `CallSigParams<T>`).
 				if (objT.type === 'union' && T.isLiteral(e.index, 'number')) {
 					const i			= e.index.value;
 					const members	= T.unionMembers(objT, scope).map(m => T.resolveOwn(m, scope));
 					if (members.every(m => m.type === 'tuple' || m.type === 'array'))
-						return T.optional(T.combineTypes(members.map(m => m.type === 'array' ? m.element : T.tupleReadType(m, i, scope) ?? T.UNDEFINED)), chained);
+						return T.optional(T.combineTypes(members.map(m => m.type === 'array' ? m.element : T.tupleReadType(m, i, scope) ?? T.UNDEFINED)), absent);
 				}
 				// A literal index reads that property of each member: a tuple's position, an interface's `0:` key.
 				const atKey = objT.type !== 'tuple' && T.isLiteral(e.index, 'number') && T.lookupMember(objT, String(e.index.value), scope);
 				if (atKey)
-					return T.optional(atKey, chained);
+					return T.optional(atKey, absent);
 				const arrayUnion = T.literalString(e.index) === undefined && T.arrayUnionAsArray(objT, scope);
 				if (arrayUnion)
-					return T.optional(arrayUnion.element, chained);
+					return T.optional(arrayUnion.element, absent);
 				// A tuple indexed by a COMPUTED number reads any of its positions, as TS's `T[number]` does -- towasm's own desugared
 				// `for...of` indexes its source by a loop variable, and got `any` for every element of a tuple.
 				if (objT.type === 'tuple' && !T.isLiteral(e.index, 'number') && T.isNumberLike(recurse(e.index), scope))
-					return T.optional(T.combineTypes(objT.elements.map((_, i) => T.tupleReadType(objT, i, scope) ?? T.UNDEFINED)), chained);
+					return T.optional(T.combineTypes(objT.elements.map((_, i) => T.tupleReadType(objT, i, scope) ?? T.UNDEFINED)), absent);
 				if (objT.type === 'tuple' && T.isLiteral(e.index, 'number')) {
 					const t = T.tupleReadType(objT, e.index.value, scope);
 					if (err && !t)
 						err(SEVERITY.ERROR, pos)`Tuple type '${show().type(objT)}' has no element at index ${e.index.value}`;
-					return t ? T.optional(t, chained) : T.ANY;
+					return t ? T.optional(t, absent) : T.ANY;
 				}
 				// A declared `[i: number]: T` index signature (real lib.d.ts typed arrays once `TStypeCheckAsync`
 				// loads one, `Record<number, T>`-shaped types, etc) -- `indexSignatureOf` also searches every
@@ -2081,7 +2084,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				if (T.literalString(e.index) === undefined) {
 					const idxT = T.indexSignatureOf(objT, scope);
 					if (idxT)
-						return T.optional(idxT, chained);
+						return T.optional(idxT, absent);
 				}
 				const literalKey = T.literalString(e.index);
 				if (literalKey !== undefined) {
@@ -2090,7 +2093,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						err(SEVERITY.ERROR, pos)`Property '${literalKey}' does not exist on type '${show().type(objT)}'`;
 					if (!t)
 						return T.ANY;
-					return T.optional(t, chained || T.memberOptional(objT, literalKey, scope));
+					return T.optional(t, absent || T.memberOptional(objT, literalKey, scope));
 				}
 				return T.ANY;
 			}
@@ -2964,6 +2967,47 @@ export function checkHoisted(stmts: Stmt[], scope: Scope) {
 	const check = checkStmt1();
 	for (const s of stmts)
 		check(s, scope, typeOf1(), check);
+}
+
+// An index read is possibly-absent exactly when the program TESTS it: `a[i]` is typed `T` -- by TS and by
+// this checker alike -- yet JS really does answer `undefined` past the end, so the test is the only evidence
+// there is. A marked read then types as `T | undefined` (`case 'index'`), which is what makes the test
+// answerable, gives the local it is bound to a nullable slot, and lets codegen emit the BOUNDED read.
+//
+// Run once per module, before checking: the read is checked (and emitted) at its own declaration, long
+// before the test that gives it meaning -- `const byte = buf[i]; if (byte === undefined)`, tableCache's own
+// reader. Matched by NAME rather than by binding, because marking a read that is never actually out of range
+// only costs it a bounds check, while missing one answers the test wrongly; the imprecise direction is safe.
+export function markAbsenceTests(stmts: Stmt[]): void {
+	const reads = new Map<string, TS.Expr[]>();
+	const tested = new Set<string>();
+	walkerB(
+		(st, process) => {
+			if (st.type === 'var_decl')
+				for (const d of st.declarations)
+					if (typeof d.name === 'string' && d.init?.type === 'index')
+						reads.set(d.name, [...reads.get(d.name) ?? [], d.init]);
+			return process(st);
+		},
+		(e, process) => {
+			if (e.type === 'binary' && (e.operator === '===' || e.operator === '!==' || e.operator === '==' || e.operator === '!=')) {
+				for (const [a, b] of [[e.left, e.right], [e.right, e.left]] as const) {
+					if (T.isNullLiteral(b)) {
+						if (a.type === 'index')
+							(a as { testedForAbsence?: boolean }).testedForAbsence = true;
+						else if (a.type === 'identifier')
+							tested.add(a.name);
+					}
+				}
+			}
+			return process(e);
+		}
+	).statements(stmts);
+	// EVERY same-named read, since the match is by name: two functions may each bind `byte` to a read of
+	// their own, and only one of them being tested does not make the other's unchecked read correct.
+	for (const name of tested)
+		for (const read of reads.get(name) ?? [])
+			(read as { testedForAbsence?: boolean }).testedForAbsence = true;
 }
 
 export function checkBlock(stmts: Stmt[], scope: Scope, typeOf = typeOf1(), checkStmt: checkStmt = checkStmt1()) {
