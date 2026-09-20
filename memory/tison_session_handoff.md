@@ -54,38 +54,43 @@ tests for absence reads `T | undefined` · `1431987` declaration merging never l
 - **`git status` before reading a survey delta.** One run overlapped the user's own `lib/array.ts` edit (a
   lib file the compiler under test loads), and its `Array.from` improvement was theirs, not the fix's.
 
-**Closed 2026-09-20 (`3583588`, `be1456b`): `this` in an object-literal method.** The closure captures a
-HOLDER (`declareHolder`, passed to `emitClosureLiteral` as `thisHolder`) that the finished struct is stored into
-after `struct.new`; and `collectFreeVars` no longer reports a literal method's `this` as the ENCLOSING closure's
-free variable (that leak was the survey's real `unresolved identifier 'this'`: an isolated probe of `makeParser`
-passed while the survey's failed, because the literal sat inside an arrow). Survey still 269/403 -- serial row.
+**Survey 2026-09-20 (HEAD `38fae48`): 271/403, nothing regressed, 56 declarations MOVED** (269 before). Every
+row the previous handoff listed as next is closed: `this` in a literal method (`3583588`, `be1456b`), a guard
+narrows `unknown`/`any` (`82d91ae`), a muted check walks an annotated initializer so imported modules get
+callback annotations (`5d60b7e`), a closure's `catch (e)` (`9efc125`), `[...'literal']` is `string[]`
+(`40e0895`), a generic method instantiates at the context's `number` rather than a storage refinement `i32`
+(`a88f640`), a closure is rooted at its module's scope (`a2965a1`), `declare` fields + `instanceof` a generic
+class via `ensureInstanceTest` (`035089c`), `markAbsenceTests` on imported modules + `instanceof` resolves in
+its own module (`38fae48`).
 
-**Next row (found by probing, survey not re-run since): `lalr.ts:968`** -- `options.merge ?? ((left, right) => ...)`:
-"function type parameter 'left': '<no annotation>' has no representation, in '(left,right) => any'". An
-unannotated arrow's parameters get no contextual type when it is the right operand of `??` (the declared
-type is `MergeValues`, via an optional property). Probe: `FULL=1 npx ts-node -T tison/assistant/probe-one-decl.ts
-tison/src/examples/TS/backend.ts rawElemKind` from the workspace root (8s).
+**Rules these produced:** (1) **Keep the narrower representation** -- `Array<i32>` is as good as `Array<number>`
+until a non-integer is stored (user's call). Inference does NOT widen `i32` to `number`; only an explicit
+`number`/`bigint` CONTEXT does, in `inferCallTypeArgs`. A copy at `coerceTop` was rejected: there is no notion
+of a FRESH array, so it would be unsound for an aliased source. An existing `Array<i32>` flowing into an `f64`
+slot is still the loud "cannot convert" (the fix is a per-binding analysis, not built). (2) **An imported module
+is only ever checked MUTED** (`checkHoisted`), so anything the codegen needs from a checker walk must not be
+gated on `err`. (3) **Generic instantiations are separate structs** (`Pred<number>` vs `Pred<any>`), so
+`instanceof` a generic class is a late `ref.test` over all of them.
 
-**Rows after it:** ts-parser's `Array<any>` -> `{...}` (23, the representation decision below), js-parser
-`Terminal<any>` -> `Terminal<string>` (13), `extends` a non-plain superclass (5), peg's
-`Generator<any>` -> `Generator<NonTerminal>` (3). checker.ts 58/58 and whole-file (3042 funcs), type-core
-124/124, type-utils 21/21, printer 18/18.
+**Next row, and the whole story: `Array<any>` -> `{...}` (50 decls, + 24 `Attribute`).** NOT a bug and NOT
+"just a representation decision": `typeOf`'s `case 'intersection'` erases an array's extra properties
+(`arrayPartOf`, backend.ts ~2243), a leftover from raw-array days. `WithTextPos<any[]>` = `any[] & {pos}` is the
+`$` of every rule action. Tried on paper, not built: lay it out as a struct SUBTYPE of `Array<T>` with a `pos`
+field. Blockers found: `linkSupertype` needs a non-final base and `Array` structs are final (`everExtended`);
+`ensureIntersectionShape` only takes bases in `shapeEntries` (interface/alias shapes, not `class`es), though the
+`interface X extends Class` path (`ensureClassRef`) has no such limit; and the PRODUCERS: `Object.assign(new
+Array(n), {pos})` (lalr.ts:792) MUTATES an existing base instance, which wasm cannot turn into a subtype, so
+it needs the compiler to see the fresh `new Array(n)` target and allocate the subtype directly;
+`Object.defineProperty` (stampPos) is unsupported too. Then `String.match` -> `RegExpMatchArray`.
 
-**The ts-parser 23-decl row is NOT a bug -- it is a representation decision.** `$` is
-`WithTextPos<A> = A & {pos}` and `typeOf`'s intersection case deliberately ERASES an array's extra
-properties, so it meets `stampPos($: {pos: Location})` as a bare array. Open shapes would make it compile
-and then hold no `pos` at runtime, and `Object.assign(new Array(n), {pos})` (lalr.ts:792) and
-`Object.defineProperty` (stampPos) are both unsupported anyway. Doing it properly means giving
-array-with-extra-properties a real layout (a struct over the `Array` class struct, the way
-`ensureIntersectionShape` already lays an intersection over a named base) -- and then every producer of such
-a value (`String.match` -> `RegExpMatchArray`) must build that subtype.
+**Rows after it:** js-parser `Terminal<any>` -> `Terminal<string>` (13), `extends` a non-plain superclass (5),
+peg's `Generator<any>` -> `Generator<NonTerminal>` (3), wasm.ts `EnumValue<EnumType>` (3), rest-parameter tuple
+typing (3, `Arguments of type '[...any[]]' ... '...args: [number, number]'`).
 
-**Open, unfixed, found here:** tison has no definite-assignment diagnostic (TS2564/TS2565), so an unassigned
-field read is caught only incidentally by codegen, and only on the collect-then-`struct.new` path. A closure
-capturing a HOST IMPORT does not resolve ("unresolved identifier 'path_create_directory'") -- use a
-module-level function instead. `Buffer.toString` supports 'latin1'/'binary' only and THROWS otherwise,
-node's 'utf8' default included; utf8 needs a real decoder. The whole `lib/node/fs.ts` shim is COMPILE-tested
-only: the test harness shims `fd_write` alone, so nothing there has ever been run.
+**Open, unfixed, found here:** tison has no definite-assignment diagnostic (TS2564/TS2565). A closure capturing a
+HOST IMPORT does not resolve. `Buffer.toString` supports only 'latin1'/'binary'. `lib/node/fs.ts` is
+COMPILE-tested only. GAP +1 on `classWithProtectedProperty` since `5d60b7e` (return inference reads a member of
+a class still being resolved; an honest note, no error).
 
 ## Architecture — SETTLED, do not re-propose
 
@@ -196,7 +201,7 @@ While relocating code, run only the fast set: `npx tsc -b src/examples`, `test-t
 ## Tree state
 
 **Never trust this line — the user edits and commits concurrently; re-check `git status`.** At the time of
-writing: HEAD `be1456b`; the user's own uncommitted `lib/array.ts` (`Array.from` overloads) and
+writing: HEAD `38fae48`; the user's own uncommitted `lib/array.ts` (`Array.from` overloads) and
 `test/test-vsdg.ts` (the broken `nested 1/-0` case removed), both passing every gate.
 
 ## Keeping this current
