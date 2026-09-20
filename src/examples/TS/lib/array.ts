@@ -47,17 +47,9 @@ export class Array<T> extends ArrayBase {
 	__get(i: i32): T			{ return this.data[i]; }
 	__set(i: i32, v: T): void	{ this.data[i] = v; }
 
-	// '$ret', not '$this': a static has no 'this', and this one's T is the METHOD's own -- '$this' named
-	// the enclosing class's array type, so 'map<U>' over a ref array allocated 'arr:ref' where 'U[]' is
-	// 'arr:f64'. '$ret' is the index of this asm's own declared return type, per call site.
-	private static _alloc<T>(n: i32): RawArray<T> { return new RawArray<T>(n); }
-	// A real `Array<T>` of `n` elements, for every method whose RESULT is an array (a mutator wants bare
-	// storage instead, to adopt). `_raw` is just the storage property of one, for the bulk copies below.
-	private static _make<T>(n: i32): T[] { return new Array<T>(n) as unknown as T[]; }
+	private static _make<T>(n: i32): T[]		{ return new Array<T>(n) as unknown as T[]; }
 	private static _raw<T>(a: T[]): RawArray<T> { return (a as unknown as Array<T>).data; }
-	private static _copy<T>(dst: RawArray<T>, dstStart: i32, src: RawArray<T>, srcStart: i32, len: i32): void {
-		dst.copyFrom(dstStart, src, srcStart, len);
-	}
+
 	// `for (const k in x)` over anything read by position enumerates its INDICES, as strings. towasm desugars it into a `for...of`
 	// over this, given `x.length`, so the conversion happens in typed lib code rather than in an unstamped synthesized AST.
 	static _indexKeys(n: number): string[] {
@@ -69,9 +61,40 @@ export class Array<T> extends ArrayBase {
 	static isArray(x: any): x is any[] {
 		return x instanceof ArrayBase;
 	}
-	private static _fill<T>(dst: RawArray<T>, start: i32, val: T, len: i32): void {
-		dst.fillWith(start, val, len);
+	// @ts-expect-error - tison extension: multiple implementations
+	static from<T>(arrayLike: ArrayLike<T>): T[] {
+		const n = arrayLike.length;
+		const r = Array._make<T>(n);
+		for (let i = 0; i < n; i++)
+			r[i] = arrayLike[i];
+		return r;
 	}
+	// @ts-expect-error - tison extension: multiple implementations
+	static from<T, U>(arrayLike: ArrayLike<T>, mapfn: (v: T, k: number) => U, thisArg?: any): U[] {
+		const n = arrayLike.length;
+		const r = Array._make<U>(n);
+		for (let i = 0; i < n; i++)
+			r[i] = mapfn(arrayLike[i], i);
+		return r;
+	}
+	// @ts-expect-error - tison extension: multiple implementations
+	static from<T>(iterable: Iterable<T>): T[] {
+		const result: T[] = [];
+		for (const e of iterable)
+			result.push(e);
+		return result;
+	}
+	// @ts-expect-error - tison extension: multiple implementations
+	static from<T, U>(iterable: Iterable<T>, mapfn: (v: T, k: number) => U, thisArg?: any): U[] {
+		const result: U[] = [];
+		for (const e of iterable)
+			result.push(mapfn(e, result.length));
+		return result;
+	}
+	static of<T>(...items: T[]): T[] {
+		return Array.from<T>(items);
+	}
+
 
 	// @ts-expect-error - tison extension: multiple constructor implementations
 	constructor(n: number) {
@@ -87,8 +110,8 @@ export class Array<T> extends ArrayBase {
 
 	grow(n: i32): i32 {
 		const len = this.length;
-		const result: RawArray<T> = Array._alloc<T>(len + n);
-		Array._copy(result, 0, this.data, 0, len);
+		const result: RawArray<T> = new RawArray<T>(len + n);
+		result.copyFrom(0, this.data, 0, len);
 		this.data = result;
 		return len;
 	}
@@ -103,8 +126,8 @@ export class Array<T> extends ArrayBase {
 		const len = this.length;
 		if (len) {
 			const last = this[len - 1];
-			const result: RawArray<T> = Array._alloc<T>(len - 1);
-			Array._copy(result, 0, this.data, 0, len - 1);
+			const result = new RawArray<T>(len - 1);
+			result.copyFrom(0, this.data, 0, len - 1);
 			this.data = result;
 			return last;
 		}
@@ -113,9 +136,9 @@ export class Array<T> extends ArrayBase {
 	push(...items: T[]): i32 {
 		const len = this.length;
 		const n = items.length;
-		const result: RawArray<T> = Array._alloc<T>(len + n);
-		Array._copy(result, 0, this.data, 0, len);
-		Array._copy(result, len, (items as unknown as Array<T>).data, 0, n);
+		const result = new RawArray<T>(len + n);
+		result.copyFrom(0, this.data, 0, len);
+		result.copyFrom(len, (items as unknown as Array<T>).data, 0, n);
 		this.data = result;
 		return len + n;
 	}
@@ -123,8 +146,8 @@ export class Array<T> extends ArrayBase {
 		const len = this.length;
 		if (len) {
 			const first = this[0];
-			const result: RawArray<T> = Array._alloc<T>(len - 1);
-			Array._copy(result, 0, this.data, 1, len - 1);
+			const result = new RawArray<T>(len - 1);
+			result.copyFrom(0, this.data, 1, len - 1);
 			this.data = result;
 			return first;
 		}
@@ -133,19 +156,19 @@ export class Array<T> extends ArrayBase {
 	unshift(...items: T[]): i32 {
 		const len = this.length;
 		const n = items.length;
-		const result: RawArray<T> = Array._alloc<T>(len + n);
-		Array._copy(result, 0, (items as unknown as Array<T>).data, 0, n);
-		Array._copy(result, n, this.data, 0, len);
+		const result = new RawArray<T>(len + n);
+		result.copyFrom(0, (items as unknown as Array<T>).data, 0, n);
+		result.copyFrom(n, this.data, 0, len);
 		this.data = result;
 		return len + n;
 	}
     splice(start: i32, deleteCount: i32 = 0, ...items: T[]): T[] {
 		const len = this.length;
 		const n = items.length;
-		const result: RawArray<T> = Array._alloc<T>(len - deleteCount + n);
-		Array._copy(result, 0, this.data, 0, start);
-		Array._copy(result, start, (items as unknown as Array<T>).data, 0, n);
-		Array._copy(result, start + n - deleteCount, this.data, start + deleteCount, len - start - deleteCount);
+		const result = new RawArray<T>(len - deleteCount + n);
+		result.copyFrom(0, this.data, 0, start);
+		result.copyFrom(start, (items as unknown as Array<T>).data, 0, n);
+		result.copyFrom(start + n - deleteCount, this.data, start + deleteCount, len - start - deleteCount);
 		this.data = result;
 		return this as unknown as T[];
 	}
@@ -195,20 +218,20 @@ export class Array<T> extends ArrayBase {
 		const rlen = to > from ? to - from : 0;
 		start	= from;
 		const result: T[] = Array._make<T>(rlen);
-		Array._copy(Array._raw(result), 0, this.data, start, rlen);
+		Array._raw(result).copyFrom(0, this.data, start, rlen);
 		return result;
 	}
 	concat(b: T[]): T[] {
 		const result: T[] = Array._make<T>(this.length + b.length);
-		Array._copy(Array._raw(result), 0, this.data, 0, this.length);
-		Array._copy(Array._raw(result), this.length, Array._raw(b), 0, b.length);
+		Array._raw(result).copyFrom(0, this.data, 0, this.length);
+		Array._raw(result).copyFrom(this.length, Array._raw(b), 0, b.length);
 		return result;
 	}
 	fill(x: T, start: i32 = 0, end: i32 = 0x7fffffff): T[] {
 		const len = this.length;
 		start	= start < 0 ? start + len : start;
 		end		= end < 0 ? end + len : end > len ? len : end;
-		Array._fill(this.data, start, x, end - start);
+		this.data.fillWith(start, x, end - start);
 		return this as any;
 	}
 
@@ -223,7 +246,7 @@ export class Array<T> extends ArrayBase {
 		if (end < 0)
 			end += len;
 		const me = this.data;
-		Array._copy(me, target, me, start, end - start);
+		me.copyFrom(target, me, start, end - start);
 		return this as unknown as T[];
 	}
 	every(callback: (value: T, index: number, array: this) => unknown, thisArg?: any): boolean {
@@ -245,7 +268,7 @@ export class Array<T> extends ArrayBase {
 				scratch[n++] = this[i];
 		}
 		const result: T[] = Array._make<T>(n);
-		Array._copy(Array._raw(result), 0, Array._raw(scratch), 0, n);
+		Array._raw(result).copyFrom(0, Array._raw(scratch), 0, n);
 		return result;
 	}
 	find(callback: (value: T, index: number, array: this) => unknown, thisArg?: any): T | undefined {
@@ -379,8 +402,8 @@ export class Array<T> extends ArrayBase {
 				result[k++] = compareFn(left[i], right[j]) <= 0 ? left[i++] : right[j++];
 
 			// Append remaining items
-			Array._copy(Array._raw(result), k, Array._raw(left), i, left.length - i );
-			Array._copy(Array._raw(result), k + left.length - i, Array._raw(right), j, right.length - j);
+			Array._raw(result).copyFrom(k, Array._raw(left), i, left.length - i );
+			Array._raw(result).copyFrom(k + left.length - i, Array._raw(right), j, right.length - j);
 			return result;
 		}
 

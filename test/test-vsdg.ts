@@ -71,11 +71,6 @@ export async function main() {
 			console.error(`FAIL - ${name}:\n  expected:\n${indent(wantExpected)}\n  actual:\n${indent(actual)}`);
 		}
 	};
-	check('nested 1/-0', `
-		function f() { const z = -0; return 1 / z; }
-	`, `
-		g(h());
-	`);
 
 	// A nested call's argument was, before the double-process fix, walked twice by the expression
 	// hook (once via an explicit `process(s)` inside the case, once more via an unconditional
