@@ -54,11 +54,17 @@ tests for absence reads `T | undefined` · `1431987` declaration merging never l
 - **`git status` before reading a survey delta.** One run overlapped the user's own `lib/array.ts` edit (a
   lib file the compiler under test loads), and its `Array.from` improvement was theirs, not the fix's.
 
-**Next row: `this` inside an OBJECT-LITERAL METHOD** (51 decls, real site `lalr.ts:953`'s `makeLexer`).
-The compiler says so honestly: "a method that uses `this` is not supported -- its `this` is the receiver,
-which a closure cannot bind". A literal's method compiles as a CLOSURE, which has no receiver to bind.
-`{n, get2() { return 2; }}` and `{n, getN: () => 7}` both work; only `this` is missing. The fix is to build
-such a literal as a real shape with real METHODS (`ensureAnonObjectShape` already builds the struct).
+**Closed 2026-09-20 (`3583588`, `be1456b`): `this` in an object-literal method.** The closure captures a
+HOLDER (`declareHolder`, passed to `emitClosureLiteral` as `thisHolder`) that the finished struct is stored into
+after `struct.new`; and `collectFreeVars` no longer reports a literal method's `this` as the ENCLOSING closure's
+free variable (that leak was the survey's real `unresolved identifier 'this'`: an isolated probe of `makeParser`
+passed while the survey's failed, because the literal sat inside an arrow). Survey still 269/403 -- serial row.
+
+**Next row (found by probing, survey not re-run since): `lalr.ts:968`** -- `options.merge ?? ((left, right) => ...)`:
+"function type parameter 'left': '<no annotation>' has no representation, in '(left,right) => any'". An
+unannotated arrow's parameters get no contextual type when it is the right operand of `??` (the declared
+type is `MergeValues`, via an optional property). Probe: `FULL=1 npx ts-node -T tison/assistant/probe-one-decl.ts
+tison/src/examples/TS/backend.ts rawElemKind` from the workspace root (8s).
 
 **Rows after it:** ts-parser's `Array<any>` -> `{...}` (23, the representation decision below), js-parser
 `Terminal<any>` -> `Terminal<string>` (13), `extends` a non-plain superclass (5), peg's
@@ -190,7 +196,7 @@ While relocating code, run only the fast set: `npx tsc -b src/examples`, `test-t
 ## Tree state
 
 **Never trust this line — the user edits and commits concurrently; re-check `git status`.** At the time of
-writing: HEAD `0a3d4a7`; the user's own uncommitted `lib/array.ts` (`Array.from` overloads) and
+writing: HEAD `be1456b`; the user's own uncommitted `lib/array.ts` (`Array.from` overloads) and
 `test/test-vsdg.ts` (the broken `nested 1/-0` case removed), both passing every gate.
 
 ## Keeping this current
