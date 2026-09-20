@@ -279,7 +279,7 @@ class FunctionContext extends W.FunctionContext {
 
 	// A one-shot hint for the *very next* expression about to be compiled: the enclosing declaration's own real TS type (a var_decl's `Expr[]`, or one array literal element's own `Expr`).
 	// Used only to contextually infer a generic call's own type param (`inferCallTypeArgs` feeds it to the checker's `inferTypeArgMap`, the `expected` vs `sig.returnType` step).
-	// Set by `case 'var_decl'` and `case 'array'`'s per-element loop; always consumed-then-cleared by `case 'call'`, so it never leaks into an unrelated sub-expression (a call's own arguments, a nested literal).
+	// Set by `case 'var_decl'` and `case 'array'`'s per-element loop; always consumed-then-cleared by a `call` (`emitExpr`'s own entry), so it never leaks into an unrelated sub-expression (a call's own arguments, a nested literal).
 	// Deliberately narrow -- not a general "expected type" channel threaded through every expression.
 	contextualReturn?:	Type;
 
@@ -4870,7 +4870,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 	// `want`, when passed, is a hint only -- lets a literal pick its physical representation directly instead
 	// of `coerceTop` immediately converting it back. The returned `WasmType` is always the actual physical type left on the stack.
-	function emitExpr(e: Expr, ctx: FunctionContext, want?: W.Type): W.Type {
+	function emitExpr(e: Expr, ctx: FunctionContext, want?: W.Type, callContext?: Type): W.Type {
+		// A call consumes the hint for its own type-argument inference (`callContext`) and it is cleared for everything the call
+		// compiles: a callee and its arguments are unrelated expressions, and a literal among them would read it as its own
+		// target. Only the identifier-callee path had cleared it, so `Object.keys(spec.rules ?? {})` leaked into the `{}`.
+		if (e.type === 'call' && ctx.contextualReturn !== undefined) {
+			const saved = ctx.contextualReturn;
+			return ctx.withContext(undefined, () => emitExpr(e, ctx, want, saved));
+		}
 		try { switch (e.type) {
 			case 'literal':
 				switch (typeof e.value) {
@@ -6275,12 +6282,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							return sig.result;
 						}
 					}
-					// Consumed here, for this call's own type-argument inference, and cleared while it compiles so it can't leak into its arguments
-					// (see `contextualReturn`'s own comment); restored after, as the rest of the enclosing expression is still in it.
-					if (!isModuleValue(e.callee.name, ctx) && !ctx.resolvesName(e.callee.name)) {
-						const contextualReturn = ctx.contextualReturn, name = e.callee.name;
-						return ctx.withContext(undefined, () => emitCall(name, e.arguments, ctx, e.typeArgs, contextualReturn ?? (() => checkerTypeOf(e, ctx.scope))));
-					}
+					// `callContext` is the hint this call consumed on the way in, for its own type-argument inference.
+					if (!isModuleValue(e.callee.name, ctx) && !ctx.resolvesName(e.callee.name))
+						return emitCall(e.callee.name, e.arguments, ctx, e.typeArgs, callContext ?? (() => checkerTypeOf(e, ctx.scope)));
 				}
 
 				// `obj?.method(...)` -- the `?.` sits on the `member` callee (a chain further out continues one, e.g.
