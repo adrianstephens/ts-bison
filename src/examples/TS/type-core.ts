@@ -3118,7 +3118,12 @@ export class Scope {
 	// returns `bigint`. Overwriting dropped the call signature entirely.
 	mergeValue(name: string, type: Type) {
 		const prev = this.values.get(name);
-		this.values.set(name, prev ? TS.IntersectionType([type, prev]) : type);
+		// An `any` is a PLACEHOLDER, not a declaration, and intersecting with one collapses the whole value to
+		// `any`: `hoist`'s `case 'import'` writes one for every imported name not yet a value, and the lib is a
+		// single concatenated block in FILE order, so `buffer.ts`'s `import { TypedArray }` preceded
+		// `typedarray.ts`'s own `class TypedArray` and annihilated its statics when they finally merged.
+		// Declaration merging must never lose a real declaration to a placeholder, whichever side carries it.
+		this.values.set(name, !prev || isAny(prev) ? type : isAny(type) ? prev : TS.IntersectionType([type, prev]));
 	}
 	addType(name: string, type: Type, typeParams?: TS.TypeParam[])	{ this.types.set(name, {type, typeParams}); }
 	// See `TypeEntry.isTypeParam`'s own comment -- `constraint` is only an upper-bound approximation, not
