@@ -786,6 +786,7 @@ export async function TStypeCheckAsync(program: Module<Stmt>, loader: ModuleLoad
 		const importScope = new Scope(global);
 		const cached = resolveImports(src, importScope, src.program.body, src.canonical).then(async imports => {
 			let tainted = imports.some(clean => !clean);
+			markAbsenceTests(src.program.body);
 			const { scope, inner, alias } = exportScope(src.program.body, importScope, src.program.filename);
 			// The module RECORD carries its full internal scope -- towasm resolves names declared in the
 			// module it is compiling through this, and it is the only place that scope survives.

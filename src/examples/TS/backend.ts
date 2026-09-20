@@ -6024,7 +6024,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					case 'instanceof': {
 						if (right.type !== 'identifier')
 							throw "'instanceof' is only supported against a plain class name";
-						const cls = ensureClass(right.name);
+						const cls = ensureClass(right.name, undefined, ctx.scope);
 						if (!cls)
 							throw `'instanceof' against unknown class '${right.name}'`;
 						const leftWtype = wtypeOf(left, ctx);
