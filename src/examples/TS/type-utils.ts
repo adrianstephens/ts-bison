@@ -517,6 +517,6 @@ export function iterationTypes(t: Type, scope: Scope, async = false, depth = 6, 
 	const found = protocol('[Symbol.iterator]');
 	if (found)
 		return found;
-	const direct = arrayLikeElement(r) ?? (r.type === 'tuple' ? combineTypes(elementTypes(r, scope)) : isString(r) ? STRING : undefined);
+	const direct = arrayLikeElement(r) ?? (r.type === 'tuple' ? combineTypes(elementTypes(r, scope)) : isString(r) || isLiteral(r, 'string') ? STRING : undefined);
 	return direct && { yield: direct, return: UNDEFINED, next: UNDEFINED };
 }
