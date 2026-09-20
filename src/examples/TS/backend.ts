@@ -862,12 +862,17 @@ function collectFreeVars(bound: Set<string>, body: Stmt[] | Expr, free: Set<stri
 				for (const p of e.properties) {
 					if (p.type !== 'spread' && typeof p.key !== 'string')
 						collectFreeVars(bound, p.key.computed, free);
-					if (p.type === 'spread')
+					if (p.type === 'spread') {
 						collectFreeVars(bound, p.operand, free);
-					else if (p.type !== 'field')
-						collectClosureFreeVars(bound, p, undefined, free);
-					else if (p.value)
+					} else if (p.type !== 'field') {
+						// A method's `this` is the literal's, not the enclosing closure's.
+						const own = new Set<string>();
+						collectClosureFreeVars(bound, p, undefined, own);
+						own.delete('this');
+						own.forEach(n => free.add(n));
+					} else if (p.value) {
 						collectFreeVars(bound, p.value, free);
+					}
 				}
 				return false;
 			}
