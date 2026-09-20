@@ -11,86 +11,69 @@ metadata:
 for the accumulated history of a specific row). This file is live state and nothing else: **rewrite it
 wholesale, do not append.** It drifted to 223 lines by appending; that is the failure mode.
 
-## Latest: 2026-09-20 -- HEAD `c8c8fbc` (checker work, step 2 of the open-shape plan)
+## Latest: 2026-09-20 -- HEAD `e37929d` (the core.ts blocker chain, three commits)
 
-**The open-shape plan is DONE** (`fa0e437`, `2695dea`, `7dd17a4`): the checker stamps every flow it accepts on the value's
-own node (`checkFlow` -> `FlowSlot`, nine sites) and towasm's pass reads those stamps, so WHICH SITES are flows is now
-complete by construction. Returns, yields, field initializers, parameter defaults, spreads, generic-call arguments and
-union slots were all invisible before. What only towasm knows it still contributes: a named function's parameter is no
-slot; a rest argument fills an array ELEMENT (`FlowSlot.element`); and every OVERLOAD candidate's parameter is noted,
-because codegen resolves its own overload (`new Set([x])` fits `readonly T[]` and `Iterable<T>` alike).
+**`core.ts`'s `GrammarBuilder` constructor compiles (211 funcs).** It gated the survey's biggest row, and the
+row was SERIAL: each fix moved the same 52 declarations to the next cause, with `compiled` flat at 269/403
+throughout. Read that as the intended result, not a stall -- `MOVED` is the metric.
 
-**Codegen rules that came out of it:** `interface LP extends P` is laid out OVER `P`'s struct, so such a value opens
-nothing (only an interface's own `extends` part -- a class that merely satisfies the slot, `Array` for `Iterable`, must
-still open it). A union member held as `any` is the arm no `ref.test` picked (the `else`; two open members are
-indistinguishable), and an OPEN spread operand's keys are read BY NAME -- never off a synthesized struct, which
-miscompiled as an "illegal cast" until `7dd17a4`.
+- `44d02c2` **a call clears the contextual hint for everything it compiles.** `contextualReturn`'s own comment
+  promised "consumed-then-cleared by `case 'call'`", but only the IDENTIFIER-callee path cleared it, so
+  `Object.keys(spec.rules ?? {})` leaked the enclosing declaration's type into the `{}` and `matchObjectShape`
+  refused to build an anonymous shape "with a context present". `emitExpr` now consumes it on the way into a
+  `call` and passes it on as `callContext`. Killed the 52-decl "object literal needs a known target type" row.
+- `437fd9e` **a constructor that needs the object builds it up front.** One object-typed field makes the whole
+  struct non-defaultable, so fields are collected into locals and `this` only exists at `materializeThis`.
+  `ctorNeedsEarlyThis` (decided BEFORE the first `addField`, since a struct type is fixed once built) puts such
+  a class on the `struct.new_default` path with fields stored nullable, exactly as an OPTIONAL field already is.
+- `e37929d` **a type parameter infers through an index signature.** `inferTypeArgs`' object case skipped any
+  member with no `key`, so `{ [s: string]: T }` never bound `T`; the lib had been written around it
+  (`values<T>(x: T): any[]`) and now carries TS's real overloads.
 
-**Step 2 and its fallout, all committed** (`fa0e437`..`c8c8fbc`), corpus A/B +25 errors ALL verified true positives
-with tsc 6.0.3, -11 false positives, corpus gate 838 = baseline throughout:
-- `fa0e437` rest/spread arguments checked as one tuple; overload choice reads them too.
-- `864c5f1` declarations merge whatever order they are hoisted in (namespace blocks checked in the MERGED scope,
-  function+namespace values, annotation-only refs resolved lazily). Fixed 24 pre-existing false positives.
-- `70f0a53` TS's covariant/contravariant preference + arrays inferred by element; `ed85749` a generic source
-  signature is instantiated in the target's context.
-- `ba05b5d` destructuring parameters typed from their PATTERN; `ad475ae` a script's `interface` augments the
-  global one every declaration sees (`Scope.recordTypes()` undoes it between corpus files / checker cases);
-  `c843304` ``tag<T>`...` `` parses as a tagged template.
-- `c8c8fbc` **inventory C4's methods**: assignability compares method members. Call/index signatures still skipped.
+**Traps these three cost real time on, worth knowing:**
+- **`ctorNeedsEarlyThis`'s trigger is deliberately narrow.** What needs the OBJECT is a nested function
+  mentioning `this`, a method/accessor called on it, or `this` as a value. A DATA field read is NOT one --
+  it is served from that field's own local, and reading one not yet collected must stay the error it is
+  (tsc rejects such source, TS2565). A blunter rule flipped lib's `RegExp` too, and made tison silently
+  compile `this.n += x` (invalid TS) to `1` where JS gives `NaN`.
+- **Inferring an index signature from the source's named properties is WRONG.** It makes `Object.values`'
+  generic overload match a class instance, which is not assignable to an index signature -- `Object.values(a)`
+  with `a: Animal` typed `number[]` while the intrinsic produces `Array<any>`. Caught by test-towasm's
+  `subclassThroughBase`. `Object.values({a: 1, b: 2})` stays `any[]`; TS's implicit index signature for object
+  literal types is a separate feature.
+- **test-towasm had two `checkThrows` pinning this limitation.** One (`this.log()` before every field is
+  assigned) pinned LEGAL TS -- tsc accepts it -- and is now a positive test that runs and checks the value.
+  The sibling compound-assignment case is invalid TS and still throws. Check a `checkThrows` against real tsc
+  (`assistant/tsc-type-at.ts`, or `tsc --noEmit --strict` on the snippet) before assuming it encodes a rule.
 
-**Survey 269/403 at `7dd17a4`**; ts-parser.ts's 23 declarations now sit on the `Array<any>` -> `{...}` conversion row
-(the grammar's `$` values array intersected with `pos`), shared with js-parser -- the next thing to look at, with
-backend.ts's own 52-declaration "object literal needs a known target" row. Earlier: **survey 268/403 at `0b8c5a7`** (snapshot `tison@374a86e`), per file identical to before the checker work: checker.ts 58/58
-and whole-file (3085 funcs), type-core 124/124, type-utils 21/21, printer 18/18. Rows left: object literal needs a known
-target, ts-parser's `{...}` -> `Rest<any>` (23), js-parser `Array<any>` -> `{...}` (11), `Array.from` (11).
+**Survey at `e37929d`: 269/403**, snapshot `tison@374a86e`, nothing regressed across all three. Rows now:
+`unresolved identifier 'fs'` (51, backend.ts -- a node import, a new KIND of blocker), ts-parser's
+`Array<any>` -> `{...}` (23), js-parser `Terminal<any>` -> `Terminal<string>` (13), `Array.from` on the
+constructor type (11), backend's `Type` vs `W.Type` (7). checker.ts 58/58 and whole-file (3050 funcs),
+type-core 124/124, type-utils 21/21, printer 18/18. peg.ts left the big row entirely.
 
-**`af96da0` cost 133 declarations and only the SURVEY saw it** (difftest, the suites and the corpus gate were all green):
-`holdsLayout` compared raw `layoutSketch` values, which answer `noteTypes`'s question. Fixed in `0b8c5a7` by sketching
-each side as a SLOT. **Run a survey before landing anything that changes which code reaches codegen.**
+**The ts-parser 23-decl row is NOT a bug to fix -- it is a representation decision.** `$` is
+`WithTextPos<A> = A & {pos}` and `typeOf`'s intersection case deliberately ERASES an array's extra properties,
+so it meets `stampPos($: {pos: Location})` as a bare array. Open shapes would make it compile and then hold no
+`pos` at runtime, and `Object.assign(new Array(n), {pos})` (lalr.ts:792) and `Object.defineProperty` (stampPos)
+are both unsupported anyway. Doing it properly means giving array-with-extra-properties a real layout (a struct
+over the `Array` class struct, the way `ensureIntersectionShape` already lays an intersection over a named base)
+-- and then every producer of such a value (`String.match` -> `RegExpMatchArray`) must build that subtype.
 
-**Fixed since** (`64c4565`, `29df413`): a destructuring parameter's function infers its return (the lazy inference checked
-the FIXED signature, whose patterns are flattened to `_`); an intersection drops a repeated part. Both neutral on the
-survey, +1 true positive on the corpus.
+**Open, unfixed, found here:** tison has no definite-assignment diagnostic (TS2564/TS2565), so an unassigned
+field read is caught only incidentally by codegen, and only on the collect-then-`struct.new` path.
 
-**Known gaps, deliberately left:** a script's non-interface declarations are still local, so a second script does not see
-them (corpus fidelity only -- every file tison compiles of its own is a module); `@ts-ignore`/`@ts-expect-error` are not
-implemented (2 corpus false positives, and the lexer would have to keep comments); inventory C4's call/index members are
-still unchecked; variadic tuple-to-tuple assignability still skips spread elements.
+**`test/test-vsdg.ts` fails at HEAD and has since `ed2d662`** -- the case `nested 1/-0` pairs the source
+`function f() { const z = -0; return 1 / z; }` with the expected output `g(h());`, which belongs to the
+nested-call case below it. Looks like a copy/paste slip. `vsdg-check.sh` gates on exit code, so it is RED.
+Left alone: it is the user's test.
 
-**Environment trap (2026-09-20):** probes failing with `Cannot find module '@isopodlabs/binary'` mean the workspace links
-were pruned (an `npm install` at the packages root drops what its package.json does not declare). Restore with
-`ln -s ../../binary` and `ln -s ../../binary-libs binary_libs` in `packages/node_modules/@isopodlabs/`. A survey run
-while they are missing crashes most workers and its numbers are meaningless -- check the report for WORKER CRASHED.
-
-**Instruments:** `assistant/probe-fulllib.ts <file>` checks a file under lib.esnext.full exactly as test-checker does;
-`assistant/tsc-type-at.ts <file> <line> <text>` prints tsc's own type, and its RESOLVED SIGNATURE for a call.
-Probe traps: literal types compare leniently (probe with `number`/`string`, never `'yes'`); in zsh `echo ====` aborts.
-
-## Earlier -- the towasm literal work, `a01d942`..`9c94144` (2026-09-19)
-
-**Survey 268/404 at `fd5df24`, nothing regressed; checker.ts 58/58 and whole-file (3073 funcs).** The rules that
-came out of it, worth knowing before editing codegen nearby:
-- **A literal's struct holds every key it PROVIDES**, spreads included (`matchObjectShape`, `spreadOwner`);
-  `spreadKeys` reads the operand's TYPE (`T.collectMembers` per union member), never a struct's field list.
-- **Who READS a literal decides its struct.** With a context, the context (`matchContextualUnionMember`: one shape
-  decides even `{}`; a member's required keys must be supplied). With none (`any` is none), the literal's own type --
-  ambiguity builds the anonymous shape. A spread operand's reader is the spread copy, so it is emitted in its OWN
-  type's context (`emitSpreadOperand`). An arrow's INFERRED return yields to the caller's context; `as const` is none.
-- **A type is laid out as a declared class only where every member keeps its layout** (`holdsLayout`); `Partial<X>` is
-  no `X`; spreading an absent value supplies nothing.
-- **`resolve` never caches a result produced under a depth bail** (`depthBails`). Depth 10 is shallow: core.ts's
-  `ElemValue` chain costs one level per `extends` arm. The circular bail is still cached (stack-dependent too).
-
-**Survey rows left** (at `fd5df24`): object literal needs a known target (52: backend.ts 51, peg 1), ts-parser's
-`cannot convert {key:string} to Rest<any>` (24), `Array.from` on the constructor type (11), js-parser
-`Array<any>` -> `{...}` (11), backend's `Type` vs `W.Type` (7+). **Re-run the survey: it predates all checker work
-since `fd5df24`.**
-
-**Option 1 (precision) hit its limit at ts-parser.ts:469** -- `{ ...$[2], typeParams }` is correctly a `FunctionType`,
-but `$[2].rest` is an anonymous `{key}` struct where `FunctionType.rest` is a `Rest`: a real width-subtyping flow,
-which only option 2 (open shapes) handles. That is what the open-shape plan above is for. The user's call: keep types
-MORE precise than tsc where it buys codegen (the rest-element union is marked OPTIMISATION in type-core, droppable
-once option 2 exists), and accept less optimal code where the source is too vague for tsc to be precise either.
+**Instrument notes:** `assistant/checker-type.ts` gained `nullish` (each `a ?? b`: whole/left/right) and
+`local <name>` (a local's initializer, plus each array element/spread operand) -- both were what actually
+located these bugs. To debug while a survey is running, copy `src` to `assistant/dbgsrc` and point a
+`sed`-rewritten probe at it; editing `src` mid-survey corrupts the run. When instrumenting a `throw`, put the
+diagnostic INSIDE the thrown string -- inserting a statement before it silently turns a brace-less `if` body
+into an unconditional throw (cost one confusing round).
 
 ## Architecture — SETTLED, do not re-propose
 
@@ -179,12 +162,14 @@ order/state-dependent, so a single-run `REGRESSED` line is noise — never read 
 the last full run's per-declaration results. Its TARGETS list was repointed at `ed2d662` (it had been
 naming three files that no longer exist).
 
-At 2026-09-18 (`148f0b4`): type-utils.ts compiles **152/164** declarations (69 at session start), walker.ts 3/4,
-no declaration regressed. Rows left, biggest first: unresolved identifier `m` (54, checker.ts), object literal needs
-a known target type (24, ts-parser/peg), `Map<string,{...}>` constructor overload (23, backend.ts), `Array.from` on
-the constructor type (11), js-parser `Array<any>` -> `{...}` (11). `probe-one-decl.ts` takes `FULL=1` for positions.
+Current numbers live in the Latest section above. `probe-one-decl.ts` takes `FULL=1` for positions.
 
-**Open, found this session:** a spread of a generic `N` types as `{[key: string]: any}` where TS keeps `N`;
+**A row's 52 declarations are usually ONE blocker in a shared dependency, not 52 problems.** All three
+2026-09-20 fixes were in `core.ts`, attributed by the survey to backend.ts (which imports it) -- so probe the
+cheapest file on the row, not the biggest. `peg.ts` reproduced the whole chain in seconds; backend.ts took ~8
+minutes per probe. `probe-decl.ts` prints a POSITION for the throw, which is what identifies the real file.
+
+**Open, found earlier:** a spread of a generic `N` types as `{[key: string]: any}` where TS keeps `N`;
 `xs.nope` on a `readonly T[]` is not reported; the checker writes no contextual annotation for a callback in an
 annotated const inside an IMPORTED module's function (codegen now copes); backend's `resolveOverload` still picks
 an overload with the un-narrowed scope.
@@ -199,7 +184,7 @@ While relocating code, run only the fast set: `npx tsc -b src/examples`, `test-t
 ## Tree state
 
 **Never trust this line — the user edits and commits concurrently; re-check `git status`.** At the time of
-writing: HEAD `c8c8fbc`; the user's own uncommitted `Tuple` export in ts-parser.ts.
+writing: HEAD `e37929d`, tree clean.
 
 ## Keeping this current
 
