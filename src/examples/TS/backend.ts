@@ -821,6 +821,11 @@ function ownBoundNames(names: string[], body: Stmt[] | Expr, selfName?: string):
 				for (const d of s.declarations)
 					T.bindingNames(d.name).forEach(n => bound.add(n));
 			}
+			if (s.type === 'try') {
+				for (const h of s.handlers)
+					if (h.param)
+						T.bindingNames(h.param).forEach(n => bound.add(n));
+			}
 			return process(s);
 		},
 		// An object literal reaches statements only through its methods' bodies, each a closure boundary.

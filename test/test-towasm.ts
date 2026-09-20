@@ -2080,6 +2080,27 @@ async function main() {
 	}
 
 	{
+		const { caught } = await compile(`
+			class Stop { constructor(public v: number) {} }
+			export function caught(): number {
+				const run = (n: number) => {
+					try {
+						if (n > 1)
+							throw new Stop(n);
+						return 0;
+					} catch (e) {
+						if (e instanceof Stop)
+							return e.v;
+						throw e;
+					}
+				};
+				return run(5) + run(1);
+			}
+		`);
+		check("a closure's catch parameter is its own, not a free variable", caught(), 5);
+	}
+
+	{
 		const { narrowed } = await compile(`
 			function has(left: unknown, right: unknown): boolean {
 				if (Array.isArray(left))
