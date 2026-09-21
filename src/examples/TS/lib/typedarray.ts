@@ -437,7 +437,7 @@ const f64BitsHi = __asm<[f64], i32>(`
 	i64.shr_u
 	i32.wrap_i64
 `);
-const f64FromBits = __asm<[i32, i32], f64>(`
+export const f64FromBits = __asm<[i32, i32], f64>(`
 	(local $lo i32)
 	(local $hi i32)
 	local.set $hi

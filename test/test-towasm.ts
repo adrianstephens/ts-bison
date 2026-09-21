@@ -4238,6 +4238,21 @@ async function main() {
 	}
 
 	{
+		// `Buffer.readDoubleBE` (tableCache.ts's own stamp read). A `Buffer`'s bytes are wasm-GC storage, so the double is
+		// assembled from them rather than read through `DataView`, which views linear memory.
+		const { pi, atOffset } = await compile(`
+			export function pi(): number {
+				return Buffer.from([0x40, 0x09, 0x21, 0xfb, 0x54, 0x44, 0x2d, 0x18]).readDoubleBE(0);
+			}
+			export function atOffset(): number {
+				return Buffer.from([0, 0xc0, 0x5e, 0xdc, 0, 0, 0, 0, 0]).readDoubleBE(1);
+			}
+		`);
+		check('Buffer.readDoubleBE reads a big-endian double', pi(), 3.141592653589793);
+		check('Buffer.readDoubleBE honours its offset', atOffset(), -123.4375);
+	}
+
+	{
 		// A function passed as a VALUE is called with whatever the slot's signature sends, and it gets no instance of its own
 		// (`structuralParams` retypes struct parameters only), so its own parameter shape has to open. The array-backed case is
 		// every parser's `makeRule(stampPos)`: `WithPos<any[]>` erases to the array, so a `{pos}` parameter is not laid out over it.
