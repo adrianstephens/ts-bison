@@ -251,7 +251,7 @@ export function printer(opts1: Options = {}) {
 					: e.value === null ? 'None'
 					: typeof e.value === 'boolean' ? (e.value ? 'True' : 'False')
 					: typeof e.value === 'string' ? pyStr(e.value)
-					: String(e.value);
+					: e.raw ?? String(e.value);
 			case 'imaginary':		return String(e.value) + 'j';
 			case 'ellipsis':		return '...';
 			case 'unary':			return e.operator === '!' ? 'not ' + expression(e.operand, NOT) : e.operator + expression(e.operand, UNARY);

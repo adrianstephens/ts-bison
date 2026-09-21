@@ -203,5 +203,18 @@ test('no trailing newline', 'def f():\n    if x:\n        return 1');
 
 test('tab indentation', 'if x:\n\treturn 1\nelse:\n\treturn 2\n');
 
+// `1.0` and `1` share a value, so only the spelling kept in `raw` tells a float from an int.
+{
+	const printed = out.module(parse('a = 1.0\nb = 1\nc = 2.5e3\nd = 1_0.5'));
+	const ok = printed === 'a = 1.0\nb = 1\nc = 2.5e3\nd = 10.5';
+	console.log(`${ok ? '\u2713' : '\u2717'} float literals keep their spelling`);
+	if (ok)
+		pass++;
+	else {
+		console.error(printed);
+		fail++;
+	}
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exitCode = fail ? 1 : 0;

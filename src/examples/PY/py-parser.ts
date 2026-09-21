@@ -315,7 +315,8 @@ function compare(left: Expr, op: compareOps, right: Expr): Compare {
 		: { type: 'compare', left, ops: [op], comparators: [right] };
 }
 
-// Numbers -> `Literal<number|bigint>` (or `Imaginary` for a `j` suffix); strings -> `Literal<string>`
+// Numbers -> `Literal<number|bigint>` (or `Imaginary` for a `j` suffix); a float keeps its spelling in `raw`, since
+// `1.0` and `1` share a value; strings -> `Literal<string>`
 // carrying the concatenated *raw* inner text (escapes not processed -- same shortcut c-parser.ts takes).
 function pyNumber(raw: string): Literal<number | bigint> | Imaginary {
 	const t = raw.replace(/_/g, '');
@@ -328,7 +329,7 @@ function pyNumber(raw: string): Literal<number | bigint> | Imaginary {
 	if (/^0[bB]/.test(t))
 		return Literal(bigOrNum(parseInt(t.slice(2), 2), t));
 	if (/[.eE]/.test(t))
-		return Literal(parseFloat(t));
+		return Literal(parseFloat(t), t);
 	return Literal(bigOrNum(parseInt(t, 10), t));
 }
 const bigOrNum = (n: number, lit: string): number | bigint => Number.isSafeInteger(n) ? n : BigInt(lit);

@@ -51,8 +51,8 @@ export function getPos(node: unknown): Location | undefined {
 // `fresh`: a literal TYPE produced by a literal expression, which widens where TS widens one (a `let`, an array element);
 // a literal named in a type annotation is regular and never widens. `frozen` (`as const`) never widens either.
 // `raw`: the literal's own source spelling. Set by C++, where a suffix IS the literal's type (`1u`, `1.0f`) and
-// the decimal expansion of a value is not always what the source said (`1L`); unset by js/py, whose spelling is
-// always derivable from `value` alone.
+// the decimal expansion of a value is not always what the source said (`1L`). Set by py for a float literal, whose `.`
+// or exponent is what makes it a `float`: `1.0` and `1` are both `value: 1`. Unset by js, whose spelling is derivable.
 export interface Literal<T> { type: 'literal'; value: T; raw?: string; frozen?: boolean; fresh?: boolean }
 export function  Literal<T>(value: T, raw?: string): Literal<T> { return raw === undefined ? { type: 'literal', value } : { type: 'literal', value, raw }; }
 
