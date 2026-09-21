@@ -11,75 +11,91 @@ metadata:
 for the accumulated history of a specific row). This file is live state and nothing else: **rewrite it
 wholesale, do not append.** It drifted to 223 lines by appending; that is the failure mode.
 
-## Latest: 2026-09-21 -- HEAD `3c33374` (three commits: the array-intersection row, opened)
+## Latest: 2026-09-21 -- HEAD `3465685` (ten commits: the array-intersection row and everything behind it)
 
-**Survey 271/403, snapshot `tison@374a86e`, nothing regressed. The flat total did not move; the CAUSE
-TABLE did -- 87 declarations came off the three top rows.** Read the delta, never the total.
+**Survey 272/403, snapshot `tison@374a86e`, nothing regressed across any of the ten.** The flat total barely
+moves; the CAUSE TABLE is the measurement. Six successive top rows were cleared: `Array<any>` -> `{...}` (50),
+`Array<any>` -> `Attribute<any>` (24), `Terminal<any>` -> `Terminal<string>` (13), "an object literal needs a
+known target type" (74), `readDoubleBE` (51), `interface_decl` (55), `Set` type arguments (52).
 
-GONE: `Array<any>` -> `{...}` (50), `Array<any>` -> `Attribute<any>` (24), `Terminal<any>` ->
-`Terminal<string>` (13). The last was a free rider -- the same blocker, a different pair of structs.
+`b48798c` Object.assign · `903815e` a function value's parameter shape opens · `3c33374` an argument's flow
+slot is stamped on a MUTED walk · `d05bb9d` a spread operand of type `any` · `36bf55a` an absent spread key
+over a slot with no zero · `4007841` a literal spreading a value stored as `any` · `6e75276` Buffer.readDoubleBE
+· `bd980b3` a generic class called without `new` · `2024628` a function-local interface/type alias ·
+`3465685` a `new`'s contextual union picks the instantiation that names something.
 
-`b48798c` `Object.assign` attaches its sources' keys to the target · `903815e` a function value's own
-parameter shape opens for the layouts its callers send · `3c33374` an argument's flow slot is stamped on a
-muted walk too.
+**What the array-intersection row actually was -- the previous plan was WRONG, do not revive it.** "Lay it out
+as a struct SUBTYPE of `Array<T>`" was never needed and was not built. Two halves instead:
+- PRODUCER: `typeOf`'s `arrayPartOf` erasure is fine so long as the extras are EXPANDO slots on `Array`.
+  `Object.assign(new Array(n), {pos})` (lalr.ts:792) puts them there -- it had no emitter at all, and now
+  compiles to the writes it performs, so accessors/`#ext`/coercions stay the assignment path's.
+- CONSUMER: not a conversion. Two unrelated structs never convert; the slot ERASES TO `any` (`openShapes`)
+  and reads the field dynamically. Three gaps blocked that: `collectOpenShapes` excluded every argument of a
+  named function ("compiled per argument layout" -- true only of STRUCT params); `noteTypes` compared two
+  function types by RETURN type only (a parameter is contravariant, so the sides swap); `overSlot` treated any
+  intersection containing the slot's shape as laid out over it, which an ARRAY-backed one never is.
 
-**What this row actually was** (the previous handoff's "lay it out as a struct SUBTYPE of `Array<T>`" plan
-was NOT needed and was not built -- do not revive it):
-- `typeOf`'s `arrayPartOf` erasure of an array-backed intersection is FINE, so long as the extras exist as
-  EXPANDO slots on `Array`. `Object.assign(new Array(n), {pos})` (lalr.ts:792) is what puts them there:
-  it had no emitter at all, and now compiles to the writes it performs -- the target through a local, an
-  ordinary `t.k = v` per source key, then the local -- so accessors/`#ext`/coercions stay the assignment
-  path's. A source whose keys are only known at run time still throws (no key walk exists).
-- The CONSUMER side is `openShapes`, not a conversion. Two unrelated structs never convert; the slot
-  ERASES TO `any` and reads the field dynamically. Three separate gaps kept that from happening:
-  `collectOpenShapes` excluded every argument of a named function ("compiled per argument layout" -- true
-  only of STRUCT params, `structuralParams` never retypes a closure one); `noteTypes` compared two
-  function types by RETURN type only (a parameter is contravariant, so the two swap sides); and `overSlot`
-  treated any intersection containing the slot's shape as laid out over it, which an ARRAY-backed one
-  never is. It was also asking `arrayPartOf` about the unresolved alias ref, which never answers -- ask
-  `v` (the resolved shape).
+**Opening a shape has a COST, and it made the next row.** Once `ClassDecl<any>` opened, `{...decl.default,
+decorators: $[0]}` had no shape to build and became the 74-declaration row. That is the trade, not a
+regression -- but expect a new row after any change that opens shapes.
 
-**The rules these produced:**
-- **A checker stamp the codegen reads must never be gated on `err`.** `stampFlow` for a call's arguments
-  sat inside `if (err && ...)`, so no cross-module argument ever carried its slot -- and an imported module
-  is only ever checked MUTED. This is the SECOND time (`5d60b7e` was the first). When a fix works in a
-  single-file repro and the real code fails identically, suspect this before anything else.
-- **`{...}` in a cause row is `T.typeKey`'s rendering, not the dynamic-object type.** The per-file JSON
-  carries the real message (`ref:{pos:Location}`); the aggregated table truncates. Read the JSON.
-- **The `assistant/` instruments are NOT under source control** (`.gitignore:3`). A difftest case is a
-  local probe; a regression test that must survive goes in `test/`. `compileMulti` in test-towasm.ts is
+## Rules and traps this session produced
+
+- **A checker stamp the codegen reads must NEVER be gated on `err`.** `stampFlow` for a call's arguments sat
+  inside `if (err && ...)`, so no cross-module argument carried its slot -- an imported module is only ever
+  checked MUTED. SECOND time (`5d60b7e` was first). **When a single-file repro passes but the real code fails
+  identically, suspect this before anything else.** It cost most of a day's worth of wrong turns here.
+- **`process` is SHADOWED inside `walkerB`'s callbacks** (the parameter is named `process`), so
+  `process.env.DBG...` throws `TypeError`, the walk dies, and it reads exactly like "this code path never
+  runs". Capture `const DBG = !!process.env.X` OUTSIDE the callback. Two wrong conclusions came from this.
+- **Instrument the REAL failing probe; do not chase a repro.** Four successive repros of the `Set` row compiled
+  fine. Printing `want`/`checkerT`/`ctx.contextualReturn` at the actual failure named the bug in one run.
+- **Probe the cheapest file that fails, and read the survey for ASYMMETRY.** `ts-parser make` reproduces
+  lalr.ts's blockers in seconds where backend.ts takes ~8 minutes. lalr.ts as ENTRY did not fail while things
+  importing it did -- that asymmetry is what identified the muted-walk cause.
+- **`assistant/` is gitignored** (`.gitignore:3`; `git ls-files assistant/` is empty). A difftest case is a
+  local probe only. A regression test that must survive goes in `test/`; `compileMulti` in test-towasm.ts is
   the cross-module harness.
+- **Value-check every fix against real node**, not just "it compiles". Doing that caught a semantic bug in a
+  fix of my own before it landed: `{a: 1, ...src}` must take `a` FROM the spread, and the cloner was letting
+  the written key win unconditionally.
+- **`{...}` in a survey cause row is `T.typeKey`'s rendering, not the dynamic-object type.** The per-file JSON
+  under `assistant/selfhost-survey/` carries the real message; the aggregated table truncates.
 
-**Debugging trap that cost the most time here:** inside `walkerB`'s callbacks the parameter is named
-`process`, so **`process.env.DBG...` throws `TypeError` and the walk dies silently** -- which reads
-exactly like "this code path is never reached". Capture `const DBG = !!process.env.X` OUTSIDE the
-callback. Two separate wrong conclusions came from this before it was spotted.
+## The work queue (survey at `3465685`)
 
-**The work queue now (survey at `3c33374`):**
-1. **51, backend.ts -- `an object literal needs a known target type`.** Not yet probed.
-2. **23, ts-parser.ts -- `a spread operand needs a known object type, got 'any'`.** ANALYSED, not built:
-   ts-parser.ts:833 `{type: 'class_decl', name: $[2], ...$[3], ...}`, where `$[3]` is `any` because `$` is
-   `WithTextPos<any[]>`. The mechanism is half there -- `readSpread`'s `dynamic` branch already reads keys
-   by name through `ensureAnyField`. An `any` operand needs its key set taken from the TARGET owner's own
-   fields (skip `#`-prefixed slots), `nullable: true` (`{...undefined}` supplies nothing in JS), and
-   `certain` false for all of them -- note `[].every(...)` is vacuously TRUE, so the empty-shape-list case
-   must be excluded explicitly or every key is wrongly called certain.
+1. **52, backend.ts + ts-parser.ts -- `'$spread$from$N' is indexed but is not an array ... (its type: 'any')`.**
+   lalr.ts:248, the same line the `Set` row was on: `[...firstOfRest, ...itemLA]` spreading a `Set` whose
+   operand wtype is `any`. Reproduce with `probe-decl.ts <snapshot>/src/examples/TS/ts-parser.ts make`.
+2. **22, ts-parser.ts -- `cannot convert ref:Literal<number>@../common to ref:Literal<any>@./js-parser`**
+   (js-parser:642, `parseNumber`). Two instantiations of one generic interface across two modules.
 3. **13, js-parser.ts -- `object literal for 'LALRParser<any,any>' can only have plain 'key: value'
-   properties, methods or a spread (no accessors or computed keys)`.** Not yet probed.
+   properties, methods or a spread (no accessors or computed keys)`.**
+4. Then: `extends` a non-plain superclass (5), rest-parameter tuple typing (3), wasm-codegen's `wasm.Instr`
+   return type (3), peg's `Generator<any>` (3), wasm.ts `EnumValue<EnumType>` (3).
 
-**Rows after those:** `extends` a non-plain superclass (5), rest-parameter tuple typing (3), `interface_decl`
-as a statement (3), wasm-codegen's `wasm.Instr` return type (3), peg's `Generator<any>` -> `Generator<NonTerminal>`
-(3), wasm.ts `EnumValue<EnumType>` (3).
+## Open, found this session, NOT fixed
 
-**Open, unfixed, found here:** a member access through an array-backed intersection (`v.pos = 7` where
-`v: number[] & {pos}`) is still `unknown field 'pos'` -- `noteType` maps a bare `array`/`tuple` to `Array`
-but not an intersection over one, so it picks a structural shape key no struct is ever built for. The
-repro is `assistant/repro/expando2.ts`. Fix: resolve the member, and where `arrayPartOf` answers, make the
-carrier `Array` (same line that already handles `array`/`tuple`).
+- **An array boxed into `any` with no element context cannot be narrowed back.**
+  `const b: number[] = (():any => [7,8])()` traps ("illegal cast"): the literal takes `arr:ref` storage and the
+  slot wants `arr:f64`. Traps at HEAD, nothing to do with spreads. Ref-element arrays are one class and work,
+  which is why the parsers are unaffected. This is [[tison-type-vs-representation]]'s many-to-one problem.
+- **A dynamic object in an `any` slot traps on every field read.** `{[k:string]: V}` IS
+  `ensureClass('Map', ...)` -- physically the same struct as a user's `Map` -- so `ensureAnyField` cannot tell
+  them apart and has no arm for it. Fixing it by adding a `Map` arm would make `(realMap as any).foo` answer
+  `map.get('foo')`, a silent divergence; the clean fix is a distinct struct for dynamic objects, a
+  representation change. Repro: a `{[k:string]:any}` returned as `any`, then `x.a`.
+- **The checker types `new Set([...a, ...b])` as `Set<any>`** where tsc says `Set<Terminal>`. `3465685` makes
+  the contextual union supply the answer instead, so this is MASKED, not repaired.
+- **A member access through an array-backed intersection is still `unknown field`.** `v.pos = 7` where
+  `v: number[] & {pos: number}`: `noteType` maps a bare `array`/`tuple` to `Array` but not an intersection over
+  one, so it picks a structural shape key no struct is ever built for. Fix: where `arrayPartOf` answers on the
+  RESOLVED member, make the carrier `Array`, on the line that already handles `array`/`tuple`. Whole repro:
+  `type WithPos<T> = T & {pos: number}; const v = [1,2] as unknown as WithPos<number[]>; v.pos = 7;`
 
-**Still open from before:** tison has no definite-assignment diagnostic (TS2564/TS2565). A closure capturing
-a HOST IMPORT does not resolve. `Buffer.toString` supports only 'latin1'/'binary'. `lib/node/fs.ts` is
-COMPILE-tested only. GAP +1 on `classWithProtectedProperty` since `5d60b7e`.
+**Still open from before:** no definite-assignment diagnostic (TS2564/TS2565). A closure capturing a HOST
+IMPORT does not resolve. `Buffer.toString` supports only 'latin1'/'binary'. `lib/node/fs.ts` is COMPILE-tested
+only. GAP +1 on `classWithProtectedProperty` since `5d60b7e`.
 
 ## Architecture — SETTLED, do not re-propose
 
@@ -190,8 +206,9 @@ While relocating code, run only the fast set: `npx tsc -b src/examples`, `test-t
 ## Tree state
 
 **Never trust this line — the user edits and commits concurrently; re-check `git status`.** At the time of
-writing: HEAD `3c33374`, clean tree, every gate green (difftest 2197/2204 · 0 disagree, corpus 838 =
-baseline, lib-decls 5 = baseline, vsdg 3 dialects, cpp-backend).
+writing: HEAD `3465685`, clean tree, every gate green (difftest 2198/2205 · 0 disagree, corpus 838 =
+baseline, lib-decls 5 = baseline, vsdg 3 dialects, cpp-backend). The full set was run before each of the
+ten commits, and each fix was A/B-verified in place and value-checked against real node.
 
 ## Keeping this current
 
