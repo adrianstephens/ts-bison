@@ -4616,6 +4616,19 @@ async function main() {
 	}
 
 	{
+		// A method called through `any` for its effect alone converted its result to `void` and failed: `m.set(k, v)` returns the map.
+		const { voidCallThroughAny } = await compile(`
+			export function voidCallThroughAny(): number {
+				const m: any = new Map<string, number>();
+				m.set('a', 4);
+				m.set('b', 5);
+				return m.size;
+			}
+		`);
+		check("a method called through 'any' as a statement drops its result", voidCallThroughAny(), 2);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.

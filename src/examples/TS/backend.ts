@@ -9646,6 +9646,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					missing(j);
 				}
 			});
+			// A `void` call discards whatever the callee returns, as JS does (`m.set(k, v);` returns the map).
+			const dropOrCoerce = (result: W.Type) => want === 'void' && result !== 'void' ? dctx.emit(I.drop) : coerceTop(result, dctx, want);
 			const arms: { heapType: number; call: () => void }[] = [
 				...methods.map(c => ({ heapType: c.heapType, call: () => {
 					if (c.isBoxedScalar)
@@ -9658,7 +9660,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						emitAs(d, dctx, c.funcInfo.params[j]);
 					});
 					dctx.emit(I.call(c.funcInfo.funcIndex));
-					coerceTop(c.funcInfo.result, dctx, want);
+					dropOrCoerce(c.funcInfo.result);
 				} })),
 				...held.map(({ cls, idx, wt, sig }) => ({ heapType: cls.typeIndex, call: () => {
 					const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
@@ -9668,10 +9670,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					dctx.emit(I.local.tee(closure), I.struct.get(structTypeIndex, 1));
 					pushArgs(sig.params, j => emitAs(Identifier('undefined'), dctx, sig.params[j]));
 					dctx.emit(I.local.get(closure), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-					if (want === 'void' && sig.result !== 'void')
-						dctx.emit(I.drop);
-					else
-						coerceTop(sig.result, dctx, want);
+					dropOrCoerce(sig.result);
 				} })),
 			];
 
