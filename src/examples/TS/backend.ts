@@ -3069,6 +3069,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// value(s) against each member's declared literal type -- the same tiebreak
 	// `matchObjectShape`/`matchObjectShapeByType` use, before structural-only guessing. Requires one literal-valued
 	// property and exactly one matching member; ambiguity falls through to `matchObjectShape`'s own (unaffected) existing behavior.
+	// A literal whose CONTEXT is an index-signature type is the dynamic object `typeOf` routes one to (`Map<string, V>`). Read through
+	// the context, not `want`: an optional parameter's `Record<...> | undefined` boxes to `any`, which names no shape at all.
+	function contextualDynamicOwner(ctx: FunctionContext): ClassInfo | undefined {
+		const target	= ctx.contextualReturn && T.nonNullable(ctx.contextualReturn, ctx.typeScope);
+		const value		= target && indexSignatureValueType(T.resolve(global, target));
+		return value ? ensureClass('Map', [TS.RefType('string'), value]) : undefined;
+	}
+
 	function matchContextualUnionMember(e: JS.ObjectExpr<Type>, ctx: FunctionContext): ClassInfo | undefined {
 		if (!ctx.contextualReturn)
 			return undefined;
@@ -5699,6 +5707,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					return emitExpr(split, ctx, want);
 				const declared = (typeof want === 'object' && 'ref' in want ? ensureClass(want.ref) : undefined)
 					?? matchContextualUnionMember(e, ctx)
+					?? contextualDynamicOwner(ctx)
 					?? spreadOwner(e, ctx)
 					?? matchObjectShape(e, ctx, false);
 				if (!declared) {
