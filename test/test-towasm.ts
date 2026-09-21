@@ -4767,6 +4767,17 @@ async function main() {
 	}
 
 	{
+		// A SILENT miscompile: the base's field local was declared inside the `super(...)` call's scope, whose close freed its slot, and the
+		// subclass's next field took it -- `n` was built from `extra`'s value. Collected field locals are pinned, as `this` is.
+		const { superFieldSlot } = await compile(`
+			class A { n: number; p?: A; constructor(n: number) { this.n = n; } twice(): number { return this.n * 2; } }
+			class B extends A { extra: number; constructor(n: number) { super(n); this.extra = 5; } }
+			export function superFieldSlot(): number { const b = new B(4); return b.twice() + b.extra * 100; }
+		`);
+		check("a base constructor's field keeps its own local", superFieldSlot(), 508);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.

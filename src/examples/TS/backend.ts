@@ -9012,7 +9012,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					}
 					const wtype = cls.fields[cls.fieldIndex.get(field)!].wtype;
 					// An optional field already holds its seeded default, and a field may be assigned twice before `this` exists: one local.
-					const local = values.get(field) ?? ctx.declareLocal(`$field$${field}`, wtype);
+					// PINNED, as `this` is: a base class's field lands inside the `super(...)` call's scope, whose close would free its slot for the next field.
+					const local = values.get(field) ?? ctx.declareLocal(`$field$${field}`, wtype, true);
 					emitAs(value, ctx, wtype);
 					ctx.emit(I.local.set(local.index));
 					values.set(field, local);
