@@ -5,7 +5,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import * as W from '../wasm-codegen';
 import { Literal, Identifier, Binary, Assign, Conditional, Member, hasMod, Module as CModule } from '../common';
-import { checkHoisted, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf } from './checker';
+import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf } from './checker';
 import { Walker, walker, walkerB } from './walker';
 import { makeAsm as makeAsm0 } from '../wasm-codegen';
 import { foldConstants, BuildStateMachine, collectHoistedLocals, StateMachine, SuspendBoundary } from './transform';
@@ -1681,7 +1681,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	for (const m of modules?.values() ?? []) {
 		if (m.scope && !checkedModules.has(m)) {
 			checkedModules.add(m);
-			checkHoisted(m.body, m.scope as Scope);
+			checkImported(m.body, m.scope as Scope);
 		}
 	}
 	// The entry's scope comes from its own `Program`, an imported module's from `makeScope` (see `compileFunc`);

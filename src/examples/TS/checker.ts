@@ -2968,12 +2968,16 @@ export const checkStmt1 = (err?: Err): checkStmt => (s, scope, typeOf, self) => 
 	checkStmt(s, scope, typeOf, self, err);
 };
 
-// A muted, stamping check of statements already HOISTED into `scope` -- an imported module, which `exportScope` only hoists.
-export function checkHoisted(stmts: Stmt[], scope: Scope) {
-	const check = checkStmt1();
+// A muted, stamping check of statements already HOISTED into `scope`: a generic instance's re-check, which must leave its
+// template methods unstamped (`noStamp`) as an entry file's instances are.
+export function checkHoisted(stmts: Stmt[], scope: Scope, err?: Err) {
+	const check = checkStmt1(err);
 	for (const s of stmts)
-		check(s, scope, typeOf1(), check);
+		check(s, scope, typeOf1(err), check);
 }
+// An imported module, which `exportScope` only hoists: checked as an entry file is, reports discarded. A walk without `err` is a
+// QUERY, and skips side effects codegen reads (flow stamps, assignment narrowings).
+export const checkImported = (stmts: Stmt[], scope: Scope) => checkHoisted(stmts, scope, () => () => {});
 
 // An index read is possibly-absent exactly when the program TESTS it: `a[i]` is typed `T` -- by TS and by
 // this checker alike -- yet JS really does answer `undefined` past the end, so the test is the only evidence

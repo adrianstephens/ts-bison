@@ -4543,6 +4543,29 @@ async function main() {
 	}
 
 	{
+		// An imported module was checked muted, and a muted walk skipped what only a reporting one did: `x = v` never
+		// narrowed `x`, so `x[0]` off a `T[] | undefined` was `any` and its spread had no length (lalr.ts's `lalrLA`).
+		const { importedAssignNarrows } = await compileMulti({
+			lib: `
+				export function sizes(on: boolean): number {
+					let sets: Set<number>[] | undefined;
+					if (on) {
+						sets = [new Set([1, 2])];
+						const s = sets[0];
+						return new Set([...s, ...[2, 3]]).size;
+					}
+					return 0;
+				}
+			`,
+			main: `
+				import { sizes } from './lib';
+				export function importedAssignNarrows(): number { return sizes(true) * 10 + sizes(false); }
+			`,
+		}, 'main');
+		check("an imported module's assignment narrows the variable it writes", importedAssignNarrows(), 30);
+	}
+
+	{
 		// Every parser's `makeRule(stampPos)`, which lives in an IMPORTED module -- and an imported module is only ever checked
 		// MUTED, so the argument's flow into the parameter has to be stamped on a muted walk too. Without the stamp the slot
 		// never opens and the function value reaches codegen as `Array<any>` against an unrelated `{pos}` struct.
