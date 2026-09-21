@@ -4543,6 +4543,30 @@ async function main() {
 	}
 
 	{
+		// The same, with common's `Member` ALSO exported as a function: the export view copied the type entry twice, and the second copy
+		// was merged into a NEW entry, so the namespace's `Member` no longer identified its module and took the importer's bare key.
+		const { sameNameWithFunction } = await compileMulti({
+			common: `
+				export interface Member<E> { type: 'member'; object: E; property: string }
+				export function Member<E>(object: E, property: string): Member<E> { return { type: 'member', object, property }; }
+			`,
+			main: `
+				import * as Common from './common';
+				export interface Lit { type: 'literal'; value: number }
+				export interface Member<T> extends Common.Member<T> { optional?: boolean }
+				function mk(object: Lit, property: string, optional?: boolean): Member<Lit> { return { type: 'member', object, property, optional }; }
+				export function sameNameWithFunction(): number {
+					const lit: Lit = { type: 'literal', value: 7 };
+					const c = Common.Member(lit, 'abc');
+					const m = mk(lit, 'pq', true);
+					return c.property.length + m.property.length * 10 + (m.optional ? 100 : 0) + m.object.value * 1000;
+				}
+			`,
+		}, 'main');
+		check("a namespace's interface exported beside a same-named function keeps its module", sameNameWithFunction(), 7123);
+	}
+
+	{
 		// A class and another module's same-named interface (core.ts's `Predicate` class, ts-parser.ts's `Predicate` interface):
 		// the class sat under the bare key, which only a SHAPE was guarded against, so the interface's literal was built as the class.
 		const { classThenInterface } = await compileMulti({

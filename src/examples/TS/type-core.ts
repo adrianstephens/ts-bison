@@ -3169,10 +3169,12 @@ export class Scope {
 			this.mergeTypeEntry(name, {type, typeParams});
 	}
 
+	// The same entry again is no merge -- `export interface X` beside `export function X` copies it twice -- and a joined copy
+	// would lose the entry's identity, which says which module declared it.
 	private mergeTypeEntry(name: string, te: TypeEntry) {
 		const prev = this.types.get(name);
 		this.noteType(name);
-		this.types.set(name, prev ? { typeParams: prev.typeParams ?? te.typeParams, type: joinTypes([prev.type, te.type]) } : te);
+		this.types.set(name, prev && prev !== te ? { typeParams: prev.typeParams ?? te.typeParams, type: joinTypes([prev.type, te.type]) } : te);
 	}
 
 	private ownerOfType(name: string): Scope | undefined {
