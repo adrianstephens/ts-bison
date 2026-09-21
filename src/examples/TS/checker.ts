@@ -3146,9 +3146,11 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 				}
 				if (stmt.test)
 					typeOf(stmt.test, inner);
+				const body = stmt.test ? narrow(stmt.test, inner, true) : inner;
+				checkStmt(stmt.body, body, typeOf, checkStmt);
+				// The update runs after the body, the test holding; its own narrowing is for the next iteration, not the body's stamp.
 				if (stmt.update)
-					typeOf(stmt.update, inner);
-				checkStmt(stmt.body, stmt.test ? narrow(stmt.test, inner, true) : inner, typeOf, checkStmt);
+					typeOf(stmt.update, new Scope(body));
 
 			} else {
 				const elemT = stmt.kind === 'in' ? (typeOf(stmt.right, inner), T.STRING) : iterationOrReport(typeOf(stmt.right, inner), inner, getPos(stmt.right)!, err, stmt.kind === 'of await').yield;

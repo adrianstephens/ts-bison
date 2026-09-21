@@ -4566,6 +4566,29 @@ async function main() {
 	}
 
 	{
+		// A `for`'s update was typed BEFORE its body and without the test's narrowing: `s.parent` off `S | undefined` was `any`,
+		// and that narrowing reached the body, so `s.m?.keys() ?? []` had no element type (type-core.ts's `narrowedNames`).
+		const { forUpdateAfterBody } = await compile(`
+			class S {
+				m?: Map<string, number>;
+				constructor(public parent?: S) {}
+			}
+			export function forUpdateAfterBody(): number {
+				const a = new S();
+				a.m = new Map([['ab', 1]]);
+				const b = new S(a);
+				b.m = new Map([['xyz', 1]]);
+				let n = 0;
+				for (let s: S | undefined = b; s; s = s.parent)
+					for (const k of s.m?.keys() ?? [])
+						n += k.length;
+				return n;
+			}
+		`);
+		check("a 'for' update is typed after the body, under the test", forUpdateAfterBody(), 5);
+	}
+
+	{
 		// Every parser's `makeRule(stampPos)`, which lives in an IMPORTED module -- and an imported module is only ever checked
 		// MUTED, so the argument's flow into the parameter has to be stamped on a muted walk too. Without the stamp the slot
 		// never opens and the function value reaches codegen as `Array<any>` against an unrelated `{pos}` struct.
