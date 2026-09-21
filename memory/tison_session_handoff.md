@@ -4,93 +4,82 @@ description: LIVE cold-start state for the wasm-backend work — where things st
 metadata:
   node_type: memory
   type: project
-  modified: 2026-09-20
+  modified: 2026-09-21
 ---
 
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only
 for the accumulated history of a specific row). This file is live state and nothing else: **rewrite it
 wholesale, do not append.** It drifted to 223 lines by appending; that is the failure mode.
 
-## Latest: 2026-09-20 -- HEAD `0a3d4a7` (seven commits: the core.ts chain, then Buffer)
+## Latest: 2026-09-21 -- HEAD `3c33374` (three commits: the array-intersection row, opened)
 
-**Survey 269/403, snapshot `tison@374a86e`, nothing regressed across any of the seven.** The row was SERIAL
-throughout: each fix moved the same ~52 declarations to the next cause while `compiled` stayed flat. Read
-`MOVED` as the result; `compiled` only moves when a file's LAST blocker goes.
+**Survey 271/403, snapshot `tison@374a86e`, nothing regressed. The flat total did not move; the CAUSE
+TABLE did -- 87 declarations came off the three top rows.** Read the delta, never the total.
 
-`44d02c2` a call clears the contextual hint for everything it compiles · `437fd9e` a constructor that needs
-the object builds it up front · `e37929d` a type parameter infers through an index signature ·
-`f97f3a1` a nested type in an annotation keeps its declaring scope · `eee16d2` an index read the program
-tests for absence reads `T | undefined` · `1431987` declaration merging never loses a declaration to an
-`any` placeholder · `fc0acda` a subclass inherits its base's asm methods, index signature and `$T` ·
-`0a3d4a7` node's `Buffer` + the `fs` overloads (`statSync`/`mkdirSync` recursive landed in `7b71331`).
+GONE: `Array<any>` -> `{...}` (50), `Array<any>` -> `Attribute<any>` (24), `Terminal<any>` ->
+`Terminal<string>` (13). The last was a free rider -- the same blocker, a different pair of structs.
 
-**The rules these produced, worth knowing before working nearby:**
-- **`ctorNeedsEarlyThis`'s trigger is deliberately narrow.** What needs the OBJECT is a nested function
-  mentioning `this`, a method/accessor called on it, or `this` as a value. A DATA field read is NOT one --
-  it is served from that field's own local, and reading one not yet collected must stay the error it is
-  (tsc rejects it, TS2565). A blunter rule flipped lib's `RegExp` and made tison silently compile
-  `this.n += x` (invalid TS) to `1` where JS gives `NaN`.
-- **An index read is possibly-absent only where the program TESTS it** (`markAbsenceTests`, checker). It is a
-  TYPE fact, not a codegen mark: the read is emitted at its declaration, long before the test. Matched by
-  NAME and every same-named read is marked -- over-marking costs a bounds check, missing one answers wrongly.
-- **Inferring an index signature from a source's named properties is WRONG** -- it makes `Object.values`'
-  generic overload match a class instance. Only the argument's OWN index signature.
-- **An `any` is a placeholder, not a declaration.** `hoist`'s `case 'import'` writes one for every imported
-  name not yet a value, and the lib is ONE concatenated block in FILE order (`LIB_FILES` sorts), so
-  `buffer.ts`'s `import { TypedArray }` preceded `typedarray.ts`'s class and `X & any` annihilated it.
+`b48798c` `Object.assign` attaches its sources' keys to the target · `903815e` a function value's own
+parameter shape opens for the layouts its callers send · `3c33374` an argument's flow slot is stamped on a
+muted walk too.
 
-**Debugging lessons that cost real time here:**
-- **A row's ~52 declarations are ONE blocker in a shared dependency.** Every one of these was in `core.ts`,
-  `tableCache.ts` or `lalr.ts`, attributed by the survey to backend.ts (which imports them). Probe the
-  CHEAPEST file on the row: `peg.ts` reproduced the whole chain in seconds, backend.ts takes ~8 minutes.
-  `probe-decl.ts` prints the throw's POSITION, which is what names the real file.
-- **Falsify before fixing.** The `Buffer`/`TypedArray` bug took four dead hypotheses (instantiation path,
-  scope stamps, `resolveCache`/`lookupMemberCache`, `lookupMember`'s depth limit) each killed by an explicit
-  A/B. What located it was the control I nearly skipped: a PLAIN class before `typedarray.ts` is fine, one
-  WITH AN IMPORT breaks -- which ruled out `extends` entirely. Renaming the lib file to sort later "fixed"
-  it and would have been a pure workaround.
-- **Check a `checkThrows` against real tsc before trusting it.** test-towasm had two pinning this area; one
-  pinned LEGAL TS (tsc accepts it) and is now a positive test that runs and checks the value.
-- **`git status` before reading a survey delta.** One run overlapped the user's own `lib/array.ts` edit (a
-  lib file the compiler under test loads), and its `Array.from` improvement was theirs, not the fix's.
+**What this row actually was** (the previous handoff's "lay it out as a struct SUBTYPE of `Array<T>`" plan
+was NOT needed and was not built -- do not revive it):
+- `typeOf`'s `arrayPartOf` erasure of an array-backed intersection is FINE, so long as the extras exist as
+  EXPANDO slots on `Array`. `Object.assign(new Array(n), {pos})` (lalr.ts:792) is what puts them there:
+  it had no emitter at all, and now compiles to the writes it performs -- the target through a local, an
+  ordinary `t.k = v` per source key, then the local -- so accessors/`#ext`/coercions stay the assignment
+  path's. A source whose keys are only known at run time still throws (no key walk exists).
+- The CONSUMER side is `openShapes`, not a conversion. Two unrelated structs never convert; the slot
+  ERASES TO `any` and reads the field dynamically. Three separate gaps kept that from happening:
+  `collectOpenShapes` excluded every argument of a named function ("compiled per argument layout" -- true
+  only of STRUCT params, `structuralParams` never retypes a closure one); `noteTypes` compared two
+  function types by RETURN type only (a parameter is contravariant, so the two swap sides); and `overSlot`
+  treated any intersection containing the slot's shape as laid out over it, which an ARRAY-backed one
+  never is. It was also asking `arrayPartOf` about the unresolved alias ref, which never answers -- ask
+  `v` (the resolved shape).
 
-**Survey 2026-09-20 (HEAD `38fae48`): 271/403, nothing regressed, 56 declarations MOVED** (269 before). Every
-row the previous handoff listed as next is closed: `this` in a literal method (`3583588`, `be1456b`), a guard
-narrows `unknown`/`any` (`82d91ae`), a muted check walks an annotated initializer so imported modules get
-callback annotations (`5d60b7e`), a closure's `catch (e)` (`9efc125`), `[...'literal']` is `string[]`
-(`40e0895`), a generic method instantiates at the context's `number` rather than a storage refinement `i32`
-(`a88f640`), a closure is rooted at its module's scope (`a2965a1`), `declare` fields + `instanceof` a generic
-class via `ensureInstanceTest` (`035089c`), `markAbsenceTests` on imported modules + `instanceof` resolves in
-its own module (`38fae48`).
+**The rules these produced:**
+- **A checker stamp the codegen reads must never be gated on `err`.** `stampFlow` for a call's arguments
+  sat inside `if (err && ...)`, so no cross-module argument ever carried its slot -- and an imported module
+  is only ever checked MUTED. This is the SECOND time (`5d60b7e` was the first). When a fix works in a
+  single-file repro and the real code fails identically, suspect this before anything else.
+- **`{...}` in a cause row is `T.typeKey`'s rendering, not the dynamic-object type.** The per-file JSON
+  carries the real message (`ref:{pos:Location}`); the aggregated table truncates. Read the JSON.
+- **The `assistant/` instruments are NOT under source control** (`.gitignore:3`). A difftest case is a
+  local probe; a regression test that must survive goes in `test/`. `compileMulti` in test-towasm.ts is
+  the cross-module harness.
 
-**Rules these produced:** (1) **Keep the narrower representation** -- `Array<i32>` is as good as `Array<number>`
-until a non-integer is stored (user's call). Inference does NOT widen `i32` to `number`; only an explicit
-`number`/`bigint` CONTEXT does, in `inferCallTypeArgs`. A copy at `coerceTop` was rejected: there is no notion
-of a FRESH array, so it would be unsound for an aliased source. An existing `Array<i32>` flowing into an `f64`
-slot is still the loud "cannot convert" (the fix is a per-binding analysis, not built). (2) **An imported module
-is only ever checked MUTED** (`checkHoisted`), so anything the codegen needs from a checker walk must not be
-gated on `err`. (3) **Generic instantiations are separate structs** (`Pred<number>` vs `Pred<any>`), so
-`instanceof` a generic class is a late `ref.test` over all of them.
+**Debugging trap that cost the most time here:** inside `walkerB`'s callbacks the parameter is named
+`process`, so **`process.env.DBG...` throws `TypeError` and the walk dies silently** -- which reads
+exactly like "this code path is never reached". Capture `const DBG = !!process.env.X` OUTSIDE the
+callback. Two separate wrong conclusions came from this before it was spotted.
 
-**Next row, and the whole story: `Array<any>` -> `{...}` (50 decls, + 24 `Attribute`).** NOT a bug and NOT
-"just a representation decision": `typeOf`'s `case 'intersection'` erases an array's extra properties
-(`arrayPartOf`, backend.ts ~2243), a leftover from raw-array days. `WithTextPos<any[]>` = `any[] & {pos}` is the
-`$` of every rule action. Tried on paper, not built: lay it out as a struct SUBTYPE of `Array<T>` with a `pos`
-field. Blockers found: `linkSupertype` needs a non-final base and `Array` structs are final (`everExtended`);
-`ensureIntersectionShape` only takes bases in `shapeEntries` (interface/alias shapes, not `class`es), though the
-`interface X extends Class` path (`ensureClassRef`) has no such limit; and the PRODUCERS: `Object.assign(new
-Array(n), {pos})` (lalr.ts:792) MUTATES an existing base instance, which wasm cannot turn into a subtype, so
-it needs the compiler to see the fresh `new Array(n)` target and allocate the subtype directly;
-`Object.defineProperty` (stampPos) is unsupported too. Then `String.match` -> `RegExpMatchArray`.
+**The work queue now (survey at `3c33374`):**
+1. **51, backend.ts -- `an object literal needs a known target type`.** Not yet probed.
+2. **23, ts-parser.ts -- `a spread operand needs a known object type, got 'any'`.** ANALYSED, not built:
+   ts-parser.ts:833 `{type: 'class_decl', name: $[2], ...$[3], ...}`, where `$[3]` is `any` because `$` is
+   `WithTextPos<any[]>`. The mechanism is half there -- `readSpread`'s `dynamic` branch already reads keys
+   by name through `ensureAnyField`. An `any` operand needs its key set taken from the TARGET owner's own
+   fields (skip `#`-prefixed slots), `nullable: true` (`{...undefined}` supplies nothing in JS), and
+   `certain` false for all of them -- note `[].every(...)` is vacuously TRUE, so the empty-shape-list case
+   must be excluded explicitly or every key is wrongly called certain.
+3. **13, js-parser.ts -- `object literal for 'LALRParser<any,any>' can only have plain 'key: value'
+   properties, methods or a spread (no accessors or computed keys)`.** Not yet probed.
 
-**Rows after it:** js-parser `Terminal<any>` -> `Terminal<string>` (13), `extends` a non-plain superclass (5),
-peg's `Generator<any>` -> `Generator<NonTerminal>` (3), wasm.ts `EnumValue<EnumType>` (3), rest-parameter tuple
-typing (3, `Arguments of type '[...any[]]' ... '...args: [number, number]'`).
+**Rows after those:** `extends` a non-plain superclass (5), rest-parameter tuple typing (3), `interface_decl`
+as a statement (3), wasm-codegen's `wasm.Instr` return type (3), peg's `Generator<any>` -> `Generator<NonTerminal>`
+(3), wasm.ts `EnumValue<EnumType>` (3).
 
-**Open, unfixed, found here:** tison has no definite-assignment diagnostic (TS2564/TS2565). A closure capturing a
-HOST IMPORT does not resolve. `Buffer.toString` supports only 'latin1'/'binary'. `lib/node/fs.ts` is
-COMPILE-tested only. GAP +1 on `classWithProtectedProperty` since `5d60b7e` (return inference reads a member of
-a class still being resolved; an honest note, no error).
+**Open, unfixed, found here:** a member access through an array-backed intersection (`v.pos = 7` where
+`v: number[] & {pos}`) is still `unknown field 'pos'` -- `noteType` maps a bare `array`/`tuple` to `Array`
+but not an intersection over one, so it picks a structural shape key no struct is ever built for. The
+repro is `assistant/repro/expando2.ts`. Fix: resolve the member, and where `arrayPartOf` answers, make the
+carrier `Array` (same line that already handles `array`/`tuple`).
+
+**Still open from before:** tison has no definite-assignment diagnostic (TS2564/TS2565). A closure capturing
+a HOST IMPORT does not resolve. `Buffer.toString` supports only 'latin1'/'binary'. `lib/node/fs.ts` is
+COMPILE-tested only. GAP +1 on `classWithProtectedProperty` since `5d60b7e`.
 
 ## Architecture — SETTLED, do not re-propose
 
@@ -201,8 +190,8 @@ While relocating code, run only the fast set: `npx tsc -b src/examples`, `test-t
 ## Tree state
 
 **Never trust this line — the user edits and commits concurrently; re-check `git status`.** At the time of
-writing: HEAD `38fae48`; the user's own uncommitted `lib/array.ts` (`Array.from` overloads) and
-`test/test-vsdg.ts` (the broken `nested 1/-0` case removed), both passing every gate.
+writing: HEAD `3c33374`, clean tree, every gate green (difftest 2197/2204 · 0 disagree, corpus 838 =
+baseline, lib-decls 5 = baseline, vsdg 3 dialects, cpp-backend).
 
 ## Keeping this current
 
