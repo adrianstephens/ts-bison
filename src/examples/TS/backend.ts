@@ -1423,7 +1423,13 @@ function ownsLayout(t: Type, scope: Scope): boolean {
 
 // The tag is read UNRESOLVED on purpose: `T.resolve` collapses every `TypedArray` tag alike to plain `number`.
 function layoutArgKey(t: Type, scope: Scope): string {
-	return t.type === 'ref' && !t.typeArgs && T.WASM_PSEUDO_TYPES.has(t.name) ? t.name : T.typeKey(resolveParts(t, scope));
+	if (t.type === 'ref' && !t.typeArgs && T.WASM_PSEUDO_TYPES.has(t.name))
+		return t.name;
+	// A structural shape keys by its members in sorted order: `E & {id}` and a literal's `{id, ...E's}` are one type and one layout.
+	const r		= resolveParts(t, scope);
+	const shape	= r.type === 'object' || r.type === 'intersection' ? T.resolveObjectType(r, scope) : undefined;
+	const byKey	= (m: TS.TypeMember) => T.typeKey({ type: 'object', members: [m] });
+	return T.typeKey(shape ? { ...shape, members: [...shape.members].sort((a, b) => byKey(a).localeCompare(byKey(b))) } : r);
 }
 // One struct per LAYOUT (`ownsLayout`): `Box<number>`'s `T[]` is a real `number[]`, while every reference argument
 // erases to its constraint -- wasm fields are invariant, so separate `R<C>`/`R<{x}>` could never convert.

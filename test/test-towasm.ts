@@ -4645,6 +4645,27 @@ async function main() {
 	}
 
 	{
+		// Two instantiations were keyed by their argument's PRINTED type, so `Map<string, StackFrame>` (`StackEntry & {...}`) and the
+		// `Map` inferred from a literal with the same members (`{id, ...}`) were two classes that could not convert (lalr.ts's `active`).
+		const { sameShapeInstances } = await compile(`
+			interface StackEntry { state: number; value: unknown; }
+			export function sameShapeInstances(): number {
+				interface StackFrame extends StackEntry { id: number; parent: StackFrame | null; ctx: any }
+				let ids = 0;
+				const makeFrame = (parent: StackFrame | null, state: number, value: unknown, ctx: any) => ({ id: ids++, parent, state, value, ctx });
+				const first = makeFrame(null, 1, 'a', 0);
+				let active = new Map([['k', first]]);
+				const top: StackFrame = makeFrame(first, 2, 'b', 0);
+				active = new Map<string, StackFrame>();
+				active.set('t', top);
+				const f = active.get('t')!;
+				return f.state * 10 + (f.parent?.state ?? 0) + f.id * 100;
+			}
+		`);
+		check('instantiations over one shape spelled two ways are one class', sameShapeInstances(), 121);
+	}
+
+	{
 		// Every parser's `makeRule(stampPos)`, which lives in an IMPORTED module -- and an imported module is only ever checked
 		// MUTED, so the argument's flow into the parameter has to be stamped on a muted walk too. Without the stamp the slot
 		// never opens and the function value reaches codegen as `Array<any>` against an unrelated `{pos}` struct.
