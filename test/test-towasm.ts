@@ -4839,6 +4839,25 @@ async function main() {
 	}
 
 	{
+		// The lib declared neither `ReturnType` nor `Parameters`, so an annotation naming one resolved nowhere and had no
+		// representation (backend.ts's `let fixed: ReturnType<typeof settle> | undefined`, and a `Parameters<...>[1]` parameter).
+		// `Parameters` also needed `infer` in a REST position to bind, which matched only return types before.
+		const { utilityTypes } = await compile(`
+			function take(a: number, b: string): number { return a + b.length; }
+			function settle(n: number) { return { sig: n, typeIndex: n * 2 }; }
+			export function utilityTypes(): number {
+				const args: Parameters<typeof take> = [4, 'xy'];
+				const one: Parameters<typeof take>[1] = 'abc';
+				const r: ReturnType<typeof take> = take(args[0], args[1]);
+				let fixed: ReturnType<typeof settle> | undefined;
+				fixed ??= settle(3);
+				return r + one.length * 10 + fixed.typeIndex * 100;
+			}
+		`);
+		check("'ReturnType' and 'Parameters' of a function", utilityTypes(), 636);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.

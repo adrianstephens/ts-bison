@@ -621,4 +621,6 @@ type NonNullable<T> = T & {};
 type Pick<T, K extends keyof T> = { [P in K]: T[P]; };
 type Omit<T, K extends keyof any> = Pick<T, Exclude<keyof T, K>>;
 type Readonly<T> = { readonly [P in keyof T]: T[P]; };
+type Parameters<T extends (...args: any) => any> = T extends (...args: infer P) => any ? P : never;
+type ReturnType<T extends (...args: any) => any> = T extends (...args: any) => infer R ? R : any;
 

@@ -2530,8 +2530,19 @@ function matchInfer(pattern: Type, actual: Type, scope: Scope, out: Map<string, 
 		// picking whichever signature fits.
 		if (a.type === 'intersection')
 			return a.types.some(m => matchInfer(pattern, m, scope, out, depth - 1) === true) || undefined;
-		return a.type !== pattern.type ? false
-			: pattern.returnType && a.returnType ? matchInfer(pattern.returnType, a.returnType, scope, out, depth - 1)
+		if (a.type !== pattern.type)
+			return false;
+		// `(...args: infer P) => R` binds `P` to the actual's whole parameter list as a tuple (`Parameters<T>`), an optional
+		// parameter as an optional element and its own rest as a spread -- the shape a call site writes.
+		const restInfer = pattern.rest?.typeAnnotation;
+		if (restInfer?.type === 'infer' && !pattern.params.length) {
+			const elements: TS.TupleElement[] = a.params.map(p => hasMod(p, 'optional') ? { type: 'optional', element: p.typeAnnotation ?? ANY } : p.typeAnnotation ?? ANY);
+			if (a.rest?.typeAnnotation)
+				elements.push({ type: 'spread', argument: a.rest.typeAnnotation });
+			if (matchInfer(restInfer, TS.Tuple(elements), scope, out, depth - 1) === false)
+				return false;
+		}
+		return pattern.returnType && a.returnType ? matchInfer(pattern.returnType, a.returnType, scope, out, depth - 1)
 			: undefined;
 	}
 
