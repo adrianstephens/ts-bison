@@ -4124,6 +4124,37 @@ async function main() {
 	}
 
 	{
+		// `Object.assign` is `defineProperty`'s other spelling (lalr.ts's `Object.assign(new Array(n), {pos})`): every source key
+		// is written onto the TARGET, which is then the value -- a key the target's shape does not declare becomes its own expando
+		// slot, so an `Array` carrying extras still meets a plain `{pos}` parameter.
+		const { assignArrayExpando, assignIdentity, assignMerge } = await compile(`
+			interface Loc { line: number; col: number }
+			interface P { x: number; y: number }
+			function readPos(o: { pos: Loc }): number { return o.pos.line * 100 + o.pos.col; }
+			export function assignArrayExpando(): number {
+				const vals = Object.assign(new Array<number>(2), { pos: { line: 7, col: 3 } });
+				vals[0] = 10;
+				vals[1] = 20;
+				return readPos(vals) + vals[0] + vals[1] + vals.length;
+			}
+			export function assignIdentity(): number {
+				const a: number[] = [1, 2];
+				const b = Object.assign(a, { tag: 5 });
+				b[0] = 9;
+				return a[0] * 10 + b.tag;
+			}
+			export function assignMerge(): number {
+				const p: P = { x: 1, y: 2 };
+				const q = Object.assign(p, { x: 10 }, { y: 20 });
+				return q.x + q.y;
+			}
+		`);
+		check('assign: a new key on an array is a real slot a {pos} parameter reads', assignArrayExpando(), 735);
+		check('assign: the result IS the target, not a copy', assignIdentity(), 95);
+		check('assign: several sources write in order', assignMerge(), 30);
+	}
+
+	{
 		// `Object.is` is SameValue: `===` except that NaN equals itself and +0 differs from -0 -- decided at run time, since an
 		// operand is often a boxed union value (printer.ts's `Object.is(expr.value, -0)`).
 		const { objectIs } = await compile(`

@@ -1194,13 +1194,24 @@ function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Type>, Ty
 // this is the one and only place that shape is recognized.
 // A call to one of `Object`'s compiler intrinsics (lib.d.ts's `declare var Object`): compiled by its own emitter, never
 // through `Object` as a value, which has no runtime shape to build an owner from.
-const OBJECT_INTRINSICS = new Set(['entries', 'keys', 'values', 'defineProperty', 'is']);
+const OBJECT_INTRINSICS = new Set(['entries', 'keys', 'values', 'defineProperty', 'assign', 'is']);
 function objectIntrinsic(e: Expr): string | undefined {
 	return e.type === 'call' && e.callee.type === 'member' && e.callee.object.type === 'identifier' && e.callee.object.name === 'Object'
 		&& OBJECT_INTRINSICS.has(e.callee.property) ? e.callee.property : undefined;
 }
 function isDefinePropertyCall(e: Expr): e is JS.Call<Type> & { callee: JS.Member<Type> } {
 	return objectIntrinsic(e) === 'defineProperty';
+}
+
+// `Object.assign(target, {k: v}, ...)` -- `Object.defineProperty`'s other spelling, attaching several keys at once, and
+// recognized the same structural way. Only sources that WRITE THEIR KEYS OUT: what a source holds at run time names no
+// slot, and a struct has no key walk to copy one with.
+function objectAssignCall(e: Expr): { target: Expr; writes: { key: string; value: Expr }[] } | undefined {
+	if (objectIntrinsic(e) !== 'assign' || e.type !== 'call' || !e.arguments[0])
+		return undefined;
+	const props: (JS.ObjectProperty<Type> | undefined)[] = e.arguments.slice(1).flatMap(s => s.type === 'object' ? [...s.properties] : [undefined]);
+	const writes = props.flatMap(p => p?.type === 'field' && typeof p.key === 'string' && p.value ? [{ key: p.key, value: p.value }] : []);
+	return writes.length === props.length ? { target: e.arguments[0], writes } : undefined;
 }
 
 // Whole-body presence check only, run before a generic function's substituted body compiles: decides conservatively
@@ -4059,6 +4070,31 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return owner.thisWtype!;
 	}
 
+	// `Object.assign(target, {k: v}, ...)` (`objectAssignCall`) IS the writes it performs, so it compiles as exactly those:
+	// the target through a local, then an ordinary `t.k = v` per source key, then the local. Written out rather than emitted
+	// here so accessors, expando slots, `#ext` and every coercion stay the assignment path's own, in one place.
+	function emitObjectAssign(e: JS.Call<Type>, ctx: FunctionContext): W.Type {
+		const call = objectAssignCall(e);
+		if (!call)
+			throw "'Object.assign' needs a target and sources that write their keys out (`{k: v}`) -- a source whose keys are only known at run time is not supported";
+		const target	= call.target;
+		const tsType	= ctx.narrowedTypeOf(target);
+		const wtype		= typeOf(tsType);
+		if (!wtype || typeof wtype === 'string' || !('ref' in wtype))
+			throw `'Object.assign': '${T.typeKey(tsType)}' is not an object to assign onto`;
+		const name	= `$assign$${ctx.tempCounter++}`;
+		const local	= ctx.declareValue(name, wtype, tsType);
+		emitAs(target, ctx, wtype);
+		ctx.emit(I.local.set(local.index));
+		for (const w of call.writes) {
+			const slot: Expr = Member(Identifier(name), w.key);
+			if (emitExpr(Assign(slot, w.value), ctx, 'void') !== 'void')
+				ctx.emit(I.drop);
+		}
+		ctx.emit(I.local.get(local.index));
+		return wtype;
+	}
+
 	// Two questions: whether the current value needs reading at all (`'none'`, only a plain `=` skips it),
 	// and whether it needs preserving for `.old` (`'keep'`, only postfix `++`/`--`) or just combining once (`'discard'`, every compound op and prefix `++`/`--`) -- `'discard'` skips the extra scratch `'keep'` needs.
 	function emitAssignTarget(target: Expr, ctx: FunctionContext, old: 'none' | 'discard' | 'keep'): AssignTarget {
@@ -6477,6 +6513,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const intrinsic = objectIntrinsic(e);
 						if (intrinsic === 'defineProperty')
 							return emitObjectDefineProperty(e.arguments, ctx);
+						if (intrinsic === 'assign')
+							return emitObjectAssign(e, ctx);
 						// SameValue, decided at run time by typed lib code: an operand is often a boxed union value.
 						if (intrinsic === 'is')
 							return emitCall('__towasm_same_value', e.arguments, ctx);
@@ -9899,6 +9937,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const desc = e.arguments[2];
 						note(e.arguments[0], e.arguments[1]?.type === 'literal' && typeof e.arguments[1].value === 'string' ? e.arguments[1].value : undefined, scope,
 							desc?.type === 'object' && desc.properties.some(q => (q.type === 'field' || q.type === 'method') && (q.key === 'get' || q.key === 'set')));
+					} else {
+						const assign = objectAssignCall(e);
+						for (const w of assign?.writes ?? [])
+							note(assign!.target, w.key, scope);
 					}
 					return process(e);
 				}).statements(m.body);
@@ -10012,6 +10054,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const key = e.arguments[1];
 						if (isDefinePropertyCall(e) && e.arguments[0] && key?.type === 'literal' && typeof key.value === 'string' && untyped(e.arguments[0], scope))
 							seeds.push({ s: site(e.arguments[0]), key: key.value });
+						const assign = objectAssignCall(e);
+						if (assign && untyped(assign.target, scope))
+							for (const w of assign.writes)
+								seeds.push({ s: site(assign.target), key: w.key });
 					} else if (e.type === 'assign') {
 						if (e.target.type === 'identifier')
 							assigns.push({ target: site(e.target), value: site(e.value) });
