@@ -4401,6 +4401,29 @@ async function main() {
 	}
 
 	{
+		// Every parser's `makeRule(stampPos)`, which lives in an IMPORTED module -- and an imported module is only ever checked
+		// MUTED, so the argument's flow into the parameter has to be stamped on a muted walk too. Without the stamp the slot
+		// never opens and the function value reaches codegen as `Array<any>` against an unrelated `{pos}` struct.
+		const { functionValueParamOpens } = await compileMulti({
+			stamper: `
+				export interface Loc { line: number; col: number }
+				export type WithPos<T> = T & { pos: Loc };
+				export function stampLine($: { pos: Loc }): number { return $.pos.line; }
+				export function makeRule(f: (values: WithPos<any[]>) => number) { return (values: WithPos<any[]>) => f(values); }
+				export const rule = makeRule(stampLine);
+			`,
+			main: `
+				import { rule, type WithPos } from './stamper';
+				export function functionValueParamOpens(): number {
+					const vals: WithPos<any[]> = Object.assign(new Array<any>(2), { pos: { line: 4, col: 9 } });
+					return rule(vals) * 10 + vals.length;
+				}
+			`,
+		}, 'main');
+		check('a function value in an imported module opens its parameter shape', functionValueParamOpens(), 42);
+	}
+
+	{
 		// An inferred type argument names things in the CALLER's scope but is substituted into the callee's alias and resolved in
 		// the callee's, where `S` means nothing: `Fields<S.Pt>` stayed an opaque mapped type (walker.ts's `NodeMap<TS.TypeParam>`).
 		// `run`'s argument is a NARROWED union, so its instance is `S.Pt`, not `S.Pt | string`, whose keys are those of `string`.

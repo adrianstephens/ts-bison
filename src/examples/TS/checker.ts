@@ -2363,15 +2363,19 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					}
 					// Checkable while no spread lands on a fixed parameter: the rest parameter then takes every argument past them as ONE
 					// tuple, a spread of unknown length as a spread element (`[A, ...X[]]`), which is how TS checks it.
-					if (err && (firstSpread < 0 || firstSpread >= params.length)) {
+					// Not gated on `err`: the flow STAMP is codegen data (`collectOpenShapes` reads it), and an imported module is
+					// only ever checked MUTED, so gating it there left every cross-module argument unstamped. Only the
+					// DIAGNOSTICS below are `err`'s. The spread condition stays: a spread landing on a fixed parameter shifts
+					// the argument-to-parameter correspondence this relies on.
+					if (firstSpread < 0 || firstSpread >= params.length) {
 						argTs.forEach((t, i) => {
 							const p = params[i];
 							if (t && p && p.typeAnnotation) {
 								stampFlow(e.arguments[i], p.typeAnnotation, declScope);
 								// an optional parameter also accepts undefined
-								if (!checkAssignable(t, hasMod(p, 'optional') ? TS.UnionType([p.typeAnnotation, T.UNDEFINED]) : p.typeAnnotation, scope, pos, declScope, err))
+								if (err && !checkAssignable(t, hasMod(p, 'optional') ? TS.UnionType([p.typeAnnotation, T.UNDEFINED]) : p.typeAnnotation, scope, pos, declScope, err))
 									err(SEVERITY.ERROR, pos)`Argument of type '${show().type(t)}' is not assignable to parameter '${show().bindingTarget(p.key)}: ${show().type(p.typeAnnotation)}' in '${show().expression(e)}'`;
-								else
+								else if (err)
 									checkExcessProps(e.arguments[i], p.typeAnnotation, pos, declScope, err);
 							}
 						});
@@ -2380,7 +2384,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						if (restEl)
 							e.arguments.forEach((a, i) => i >= params.length && a.type !== 'spread' && stampFlow(a, restEl, declScope, true));
 						const restT: Type = { type: 'tuple', elements: restArgs };
-						if (rest?.typeAnnotation && restArgs.length && restKnown && !checkAssignable(restT, rest.typeAnnotation, scope, pos, declScope, err))
+						if (err && rest?.typeAnnotation && restArgs.length && restKnown && !checkAssignable(restT, rest.typeAnnotation, scope, pos, declScope, err))
 							err(SEVERITY.ERROR, pos)`Arguments of type '${show().type(restT)}' are not assignable to rest parameter '...${show().bindingTarget(rest.key)}: ${show().type(rest.typeAnnotation)}' in '${show().expression(e)}'`;
 					}
 
