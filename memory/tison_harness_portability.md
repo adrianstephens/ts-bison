@@ -41,8 +41,11 @@ script that delegates does not contain):
 
 - `npm run examples` MUST precede `test-towasm.ts` — the suite reads `dist/`, so a stale build silently
   tests old code.
-- `selfhost-survey.sh` takes ~10 minutes: run it in the background as one job, and never with an A/B toggle
-  left in a surveyed file (`backend.ts` is itself a target). It prints its own warning when the tree is dirty.
+- `selfhost-survey.sh` is ~2 CPU-hours of probes (2026-09-21), run as parallel slices: ~33 min wall. Slices are sized
+  and scheduled from each file's recorded per-slice cost (`slices` in its report), longest first, within 40% of RAM
+  (`SURVEY_MEM_GB`, `SURVEY_JOBS` override) -- the user works on the same machine, and 4 unbudgeted workers once ran it
+  out of memory. It was ~10 min when most probes failed early; passing probes compile their whole graph. Run it in the
+  background as one job, never with an A/B toggle left in a surveyed file (`backend.ts` is itself a target).
 - The survey was NONDETERMINISTIC before `935a4e1` (import-cycle race) — re-run a probe 3-5x before trusting
   a delta, and read the MOVED/REGRESSED lines rather than the flat total.
 - `test-towasm.ts` runs under `ts-node -T` (transpile-only), so it does NOT type-check: it will pass while

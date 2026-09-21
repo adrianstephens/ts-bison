@@ -11,70 +11,67 @@ metadata:
 for the accumulated history of a specific row). This file is live state and nothing else: **rewrite it
 wholesale, do not append.** It drifted to 223 lines by appending; that is the failure mode.
 
-## Latest: 2026-09-21 -- HEAD `3465685` (ten commits: the array-intersection row and everything behind it)
+## Latest: 2026-09-21 (later) -- HEAD `a19b015`, thirteen commits since `9b3274f`
 
-**Survey 272/403, snapshot `tison@374a86e`, nothing regressed across any of the ten.** The flat total barely
-moves; the CAUSE TABLE is the measurement. Six successive top rows were cleared: `Array<any>` -> `{...}` (50),
-`Array<any>` -> `Attribute<any>` (24), `Terminal<any>` -> `Terminal<string>` (13), "an object literal needs a
-known target type" (74), `readDoubleBE` (51), `interface_decl` (55), `Set` type arguments (52).
+**Survey at `91e6be5` (before the last six): checker.ts 58/58, type-core 124/124, type-utils 21/21, lalr.ts
+14/16.** Since then `ts-parser make` compiles whole (1878 funcs) and js-parser.ts gets to line 101.
 
-`b48798c` Object.assign · `903815e` a function value's parameter shape opens · `3c33374` an argument's flow
-slot is stamped on a MUTED walk · `d05bb9d` a spread operand of type `any` · `36bf55a` an absent spread key
-over a slot with no zero · `4007841` a literal spreading a value stored as `any` · `6e75276` Buffer.readDoubleBE
-· `bd980b3` a generic class called without `new` · `2024628` a function-local interface/type alias ·
-`3465685` a `new`'s contextual union picks the instantiation that names something.
+`65b668b` imported modules are checked as an entry file is (a discarding `err`, `checkImported`) · `cdb0bd6`
+a `for` update is typed after the body · `d4e263a` a struct param that ESCAPES its callee is a slot (opens the
+shape) instead of being specialized per layout; any-dispatch reaches a field-held closure · `ee8abd9` a number
+index signature (`ArrayLike`) is `any`, `ensureAnyIndex` · `10f4dda` instantiations keyed by sorted members ·
+`91e6be5` a void call through any drops its result · `a3670a4`+`4d5686b` a CLASS is known by its declaration
+(core.ts `Predicate` class vs ts-parser `Predicate` interface) · `527d8ba` conditional spread · `ceebc28` a
+literal's accessor (`get tables()`) · `a19b015` a local adopts the ERASED twin layout.
 
-**What the array-intersection row actually was -- the previous plan was WRONG, do not revive it.** "Lay it out
-as a struct SUBTYPE of `Array<T>`" was never needed and was not built. Two halves instead:
-- PRODUCER: `typeOf`'s `arrayPartOf` erasure is fine so long as the extras are EXPANDO slots on `Array`.
-  `Object.assign(new Array(n), {pos})` (lalr.ts:792) puts them there -- it had no emitter at all, and now
-  compiles to the writes it performs, so accessors/`#ext`/coercions stay the assignment path's.
-- CONSUMER: not a conversion. Two unrelated structs never convert; the slot ERASES TO `any` (`openShapes`)
-  and reads the field dynamically. Three gaps blocked that: `collectOpenShapes` excluded every argument of a
-  named function ("compiled per argument layout" -- true only of STRUCT params); `noteTypes` compared two
-  function types by RETURN type only (a parameter is contravariant, so the sides swap); `overSlot` treated any
-  intersection containing the slot's shape as laid out over it, which an ARRAY-backed one never is.
+## Decided this session (user)
 
-**Opening a shape has a COST, and it made the next row.** Once `ClassDecl<any>` opened, `{...decl.default,
-decorators: $[0]}` had no shape to build and became the 74-declaration row. That is the trade, not a
-regression -- but expect a new row after any change that opens shapes.
+- **Erasure (R<A>/R<B>): the user PREFERS B** -- per-instantiation structs, with a widening flow (`R<Expr[]>`
+  into `R<any>`) OPENING the slot (openShapes applied to instantiations), instead of erasing reference type
+  arguments. `a19b015` is the expedient A: only UNANNOTATED locals adopt the erased twin; a declared slot
+  receiving one still cannot convert. Revisit B deliberately. Also possible: `readonly` fields as wasm-immutable
+  (covariant subtyping allowed) keep precise types with no erasure.
+- **Escape-aware specializing chosen** over flow-directed literal layout (deferred, noted under Open).
+- **Do NOT erase in the checker** to match codegen: loses precision downstream, weakens diagnostics, couples
+  type and representation.
 
 ## Rules and traps this session produced
 
-- **A checker stamp the codegen reads must NEVER be gated on `err`.** `stampFlow` for a call's arguments sat
-  inside `if (err && ...)`, so no cross-module argument carried its slot -- an imported module is only ever
-  checked MUTED. SECOND time (`5d60b7e` was first). **When a single-file repro passes but the real code fails
-  identically, suspect this before anything else.** It cost most of a day's worth of wrong turns here.
-- **`process` is SHADOWED inside `walkerB`'s callbacks** (the parameter is named `process`), so
-  `process.env.DBG...` throws `TypeError`, the walk dies, and it reads exactly like "this code path never
-  runs". Capture `const DBG = !!process.env.X` OUTSIDE the callback. Two wrong conclusions came from this.
-- **Instrument the REAL failing probe; do not chase a repro.** Four successive repros of the `Set` row compiled
-  fine. Printing `want`/`checkerT`/`ctx.contextualReturn` at the actual failure named the bug in one run.
-- **Probe the cheapest file that fails, and read the survey for ASYMMETRY.** `ts-parser make` reproduces
-  lalr.ts's blockers in seconds where backend.ts takes ~8 minutes. lalr.ts as ENTRY did not fail while things
-  importing it did -- that asymmetry is what identified the muted-walk cause.
-- **`assistant/` is gitignored** (`.gitignore:3`; `git ls-files assistant/` is empty). A difftest case is a
-  local probe only. A regression test that must survive goes in `test/`; `compileMulti` in test-towasm.ts is
-  the cross-module harness.
-- **Value-check every fix against real node**, not just "it compiles". Doing that caught a semantic bug in a
-  fix of my own before it landed: `{a: 1, ...src}` must take `a` FROM the spread, and the cloner was letting
-  the written key win unconditionally.
-- **`{...}` in a survey cause row is `T.typeKey`'s rendering, not the dynamic-object type.** The per-file JSON
-  under `assistant/selfhost-survey/` carries the real message; the aggregated table truncates.
+- **`err` is also "this is a walk, not a query".** A narrowing/stamp gated on `err` must stay gated for codegen's
+  own `checkerTypeOf` queries (they would leak a later assignment's narrowing into the whole statement). So the
+  CALLER picks the walk: `checkImported` passes a discarding `err`; generic-instance re-checks stay muted, which
+  is what keeps a template's methods unstamped (`noStamp`).
+- **A/B patches: never `git diff src/` wholesale** -- it captured the user's uncommitted `PY/py-parser.ts` and
+  reverse-applied it. Name the files. And `git checkout -p` must never be run (it is interactive).
+- **Probe the real failure, and bisect by reverse-applying commits in place** (`git show C -- <file> | git apply
+  -R`): found the `d4e263a` regression (70 decls) in 5 probes of 7s.
+- **`W.scalarKind` answers for a BOX too**; "is a raw scalar" is `typeof w === 'string'`.
 
-## The work queue (survey at `3465685`)
+## The survey (instrument, `assistant/`, gitignored)
 
-1. **52, backend.ts + ts-parser.ts -- `'$spread$from$N' is indexed but is not an array ... (its type: 'any')`.**
-   lalr.ts:248, the same line the `Set` row was on: `[...firstOfRest, ...itemLA]` spreading a `Set` whose
-   operand wtype is `any`. Reproduce with `probe-decl.ts <snapshot>/src/examples/TS/ts-parser.ts make`.
-2. **22, ts-parser.ts -- `cannot convert ref:Literal<number>@../common to ref:Literal<any>@./js-parser`**
-   (js-parser:642, `parseNumber`). Two instantiations of one generic interface across two modules.
-3. **13, js-parser.ts -- `object literal for 'LALRParser<any,any>' can only have plain 'key: value'
-   properties, methods or a spread (no accessors or computed keys)`.**
-4. Then: `extends` a non-plain superclass (5), rest-parameter tuple typing (3), wasm-codegen's `wasm.Instr`
-   return type (3), peg's `Generator<any>` (3), wasm.ts `EnumValue<EnumType>` (3).
+Parallel slices since 2026-09-21: sized to ~5 min each and scheduled longest-first from each file's recorded
+`slices` (time, peak RSS), within 40% of RAM (`SURVEY_MEM_GB`/`SURVEY_JOBS`); the user works on the same
+machine and 4 unbudgeted workers ran it out of memory once. Probes in a slice share the parsed+checked imports
+(`DBG_FRESHIMPORTS=1` restores per-probe). ~120 CPU-min of probes; last full run 33 min before sharing.
+A probe is mostly codegen, and codegen mostly checker `typeOf`/`resolve`; `collectOpenShapes` ~3s per call.
+Bigger wins need compiler changes: several roots per `TStoWasm` call (changes what a probe means -- a design
+decision), caching `collectOpenShapes` per module, and finding the 0.5-1 GB RSS growth per probe.
 
-## Open, found this session, NOT fixed
+## The work queue
+
+1. **js-parser.ts:101 -- `object literal for 'Member<any>' has unknown property 'optional'`** (common.ts's
+   `Member` vs js-parser's own; `f0d019c` fixed the shape keying once -- find what bypasses it now). Probe:
+   `probe-decl.ts <snapshot>/src/examples/TS/js-parser.ts Member`.
+2. backend.ts: `only a plain named superclass (FunctionContext extends Base)` (6) -- the backend.ts row the agent
+   saw on every probe; `ERR: [...any[]] not assignable to rest [number, number]` (3); `wasm.Instr` return (3);
+   peg `Generator<any>` (3); wasm.ts `EnumValue<EnumType>` (3); lalr `unknown field 'length'` (2).
+3. Run the survey once the queue's top items move -- it is 25-35 min now.
+
+## Open, NOT fixed
+
+- **Through `any`, still missing (2026-09-21):** a WRITE `anyVal[i] = v`; `anyTypedArray.length` traps in the field
+  cascade; `any + any` assumes numbers (two strings trap); `m.get(k)` through `any` into a `number` finds no
+  candidate (`get` returns `V | undefined`). The checker still accepts `Array.from([1, 2], x => x.nope)`.
 
 - **An array boxed into `any` with no element context cannot be narrowed back.**
   `const b: number[] = (():any => [7,8])()` traps ("illegal cast"): the literal takes `arr:ref` storage and the
@@ -161,6 +158,12 @@ signature-local types count (`mergeOverloadSigs` needs only `types` but returns 
 
 ## Open
 
+- **Flow-directed literal layout (the FASTER fix for escaping struct params, deferred by the user 2026-09-21).**
+  lalr.ts's `makeLexer` returns an unannotated literal that flows into `runParser(stream: Lexer)`; `stream` then
+  escapes into `recover(stream, ...)`, a closure call no per-layout instance covers. Chosen fix: escape-aware
+  specializing, which OPENS `Lexer` (stored as `any`, dynamic field reads). Faster alternative: build an untargeted
+  literal AS the declared shape its value flows into (via the call result's flow stamp), so no slot opens. Needs
+  interprocedural tracking of a literal from an unannotated function's return to its callers' flow slots.
 - **The `OneOf` precedence defect** — see [[tison-precedence-resolution]]. Half is fixed (`87a809b`); an
   operator spelled `OneOf([...])` still takes a default shift, losing precedence AND associativity
   (`a * b + c` → `a * (b + c)`). **`termOneOf` is NOT the fix** — the user rejected it.

@@ -42,7 +42,7 @@ the next module-level statement was. The fixes were real; the multiplier was an 
   as of `ab27225`, so it is usable as a gate.** Every case exports `main(): number` (the one result kind
   that crosses the wasm boundary unambiguously; string cases return `.length`).
 - **`assistant/corpus-ab.sh [base-rev]`** -- the checker A/B (see below).
-- **`tison/assistant/probe-decl.ts`** -- one declaration, seconds instead of ~10 min.
+- **`tison/assistant/probe-decl.ts`** -- one declaration, seconds instead of the survey's ~47 min.
 - **`tison/assistant/parse-one.ts`** -- does tison's OWN parser read this file? Run it after every edit to a
   surveyed file, backend.ts included. Nothing else catches a parser gap: tsc accepts the file, and the suite,
   difftest and corpus gate never parse it with tison's parser -- the survey does, and reports "does not parse",
@@ -67,14 +67,14 @@ process per file, and stamps the tison git SHA + uncommitted-file count into its
 - Per-file `distinct causes` — usually far smaller than the failure count, because one module-level
   declaration blocks every probe in its file (and, via imports, in others).
 
-`--whole` skips per-declaration probing (~15s). Full run is ~10 min. It **prints** the tables to
+`--whole` skips per-declaration probing (~15s). Full run is ~47 min (2026-09-21). It **prints** the tables to
 stdout (redirect them yourself) and writes only `assistant/selfhost-survey.json` + per-file JSON.
 
 **`tison/assistant/probe-decl.ts` (built 2026-09-04) is the fast companion**: compiles ONE named
 top-level declaration exactly the way the survey does --
 `npx ts-node -T --compilerOptions '{"module":"commonjs","target":"es2022","ignoreDeprecations":"6.0"}' \
 assistant/probe-decl.ts src/examples/TS/checker.ts applyContextualParams`
--- printing the checker errors then the single codegen throw. Seconds instead of the survey's ~10 min,
+-- printing the checker errors then the single codegen throw. Seconds instead of the survey's ~47 min,
 and it is how the `closureSigParts` work was actually done: fix, re-probe the same 5 declarations,
 watch the error move. Use the survey only to confirm the cluster moved.
 
