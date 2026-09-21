@@ -4819,6 +4819,26 @@ async function main() {
 	}
 
 	{
+		// A statement's scope stamp read a LATER statement's assignment narrowing: `asm.some(...)` resolved its receiver as the
+		// `string` that `asm` only becomes on the next line, so the method was looked up on `String` (backend.ts's `makeAsm`).
+		const { laterAssignNarrowing } = await compile(`
+			interface Part { str: string; exp?: number }
+			export function laterAssignNarrowing(): number {
+				let asm: string | Part[] = [{ str: 'ab' }, { str: 'c' }];
+				if (typeof asm !== 'string') {
+					if (Array.isArray(asm)) {
+						if (asm.some(p => p.exp !== undefined))
+							return -1;
+						asm = asm.map(p => p.str).join('');
+					}
+				}
+				return asm.length;
+			}
+		`);
+		check("a statement's stamp is its own scope, not a later assignment's", laterAssignNarrowing(), 3);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.

@@ -668,9 +668,13 @@ function writesAny(body: JS.Stmt<any>[] | Expr, names: Set<string>): boolean {
 // saw the POST-assignment type: `stmt = stmt.declaration` lost the narrowing that made `.declaration`
 // legal at all. The stamp keeps the state at the START of the statement; the narrowing still reaches
 // every statement after it, as JS assignment semantics require.
+// A statement's stamp is what its scope says HERE: a LATER statement's assignment narrowing lands on the same live scope, and
+// reading it back through the stamp answered with the later type (`asm.some(...)` before `asm = asm.map(...).join('')` read
+// `asm` as the `string` it only becomes afterwards). So the narrowings are copied whenever there are any, not just where this
+// statement writes one of them.
 function stampedScope(s: Stmt, scope: Scope): Scope {
 	const narrowed = scope.narrowedNames();
-	if (!narrowed.size || !writesAny([s] as JS.Stmt<any>[], narrowed))
+	if (!narrowed.size)
 		return scope;
 	const frozen = new Scope(scope);
 	for (const name of narrowed) {
