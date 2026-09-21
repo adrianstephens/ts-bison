@@ -5685,7 +5685,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							ctx.emit(I.local.get(src.spreadLocal!.index), I.ref.as_non_null, I.call(ensureAnyField(name).funcIndex));
 							coerceTop(W.REF_ANY_NULLABLE, ctx, want);
 						};
-						if (!src.nullable)
+						// A slot with no zero has nothing to guard TO -- and this is the only source, or the chain would have
+						// handed a nullable `want`. The program's own type promised the key, so the read's own cast traps if
+						// it turns out absent, rather than inventing a value for it.
+						if (!src.nullable || !ctx.hasDefaultValue(want, toValType))
 							return read();
 						ctx.emit(I.local.get(src.spreadLocal!.index), I.ref.is_null);
 						return void ctx.emitIf(toValType(want), () => ctx.emitDefaultValue(want, types, toValType), read);

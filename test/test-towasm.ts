@@ -4182,6 +4182,17 @@ async function main() {
 		check('spread of any: a key it lacks falls back', spreadAnyAbsent(), 51);
 		check('spread of any: a later spread overrides an earlier field', spreadAnyOverrides(), 9);
 		check('spread of undefined supplies nothing', spreadAnyUndefined(), 51);
+		// A non-nullable slot the `any` spread is the ONLY source for has no zero to guard to, so the read's own cast stands:
+		// the declared type promised the key, and a value is not invented for it.
+		const { spreadAnyOnlySource } = await compile(`
+			interface CD { type: string; name: string; n?: number }
+			function anyCD(): any { return { type: 'cls', name: 'x' }; }
+			export function spreadAnyOnlySource(): number {
+				const o: CD = { ...anyCD(), n: 3 };
+				return o.name.length * 100 + o.n! * 10 + o.type.length;
+			}
+		`);
+		check('spread of any is the only source for a non-nullable slot', spreadAnyOnlySource(), 133);
 	}
 
 	{

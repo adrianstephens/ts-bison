@@ -276,6 +276,15 @@ export class ClassInfo {
 
 }
 
+// Each slot type's zero, as a thunk so no instruction object is shared between emits. `hasDefaultValue` and
+// `emitDefaultValue` read the same table, so they can never disagree about which slots have one.
+const SCALAR_ZERO = new Map<string, () => wasm.Instr>([
+	['f64', () => I.f64.const(0)],
+	['f32', () => I.f32.const(0)],
+	['i32', () => I.i32.const(0)],
+	['i64', () => I.i64.const(0n)],
+]);
+
 export class FunctionContext {
 	// Declarations (`declareLocal`/`declareValue`, and `local`'s scratch temps), in declaration order. A name may appear
 	// more than once (a closed sibling scope's declaration, or a live nested shadow) -- `lookup` scans
@@ -568,15 +577,22 @@ export class FunctionContext {
 	// "hole reads as `undefined`" for a fixed-element-kind array, since there's no way to represent a distinct "empty" slot.
 	// A non-nullable ref/array/closure has no such value, the same restriction as an object-typed class field (`ensureCtor`'s
 	// `struct.new` vs. `struct.new_default` split).
+	// The same question, answered without emitting: asked by a caller that only wants a fallback where one exists
+	// (an absent key read off an `any` spread over a non-nullable slot has none -- the program's own type promised
+	// the key, so the read traps rather than inventing a value).
+	hasDefaultValue(want: Type, toValType: (t: Type) => wasm.ValType): boolean {
+		const vt = toValType(want);
+		return typeof vt === 'string' ? SCALAR_ZERO.has(vt) : !!vt.nullable || vt.ref === 'any';
+	}
+
 	emitDefaultValue(want: Type, types: Types, toValType: (t: Type) => wasm.ValType): void {
 		// The rendered form decides, not the `Type` spelling: `u32`/`u64` share their signed twin's zero.
 		const vt = toValType(want);
 		if (typeof vt === 'string') {
-			switch (vt) {
-				case 'f64': this.emit(I.f64.const(0)); return;
-				case 'f32': this.emit(I.f32.const(0)); return;
-				case 'i32': this.emit(I.i32.const(0)); return;
-				case 'i64': this.emit(I.i64.const(0n)); return;
+			const zero = SCALAR_ZERO.get(vt);
+			if (zero) {
+				this.emit(zero());
+				return;
 			}
 		} else if (vt.nullable) {
 			this.emit(I.ref.null(heapTypeOf(vt)));
@@ -588,7 +604,7 @@ export class FunctionContext {
 			this.emit(I.f64.const(0), I.struct.new(types.box('f64')));
 			return;
 		}
-		throw "an array literal hole needs a nullable or scalar element type";
+		throw `a slot with no value (an array literal hole, an absent spread key) needs a nullable or scalar type, not '${typeKey(want)}'`;
 	}
 
 	// `obj?.method()`'s shape: evaluate the receiver once into a scratch local, and when it is null yield a null result
