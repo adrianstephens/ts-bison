@@ -4543,6 +4543,48 @@ async function main() {
 	}
 
 	{
+		// A class and another module's same-named interface (core.ts's `Predicate` class, ts-parser.ts's `Predicate` interface):
+		// the class sat under the bare key, which only a SHAPE was guarded against, so the interface's literal was built as the class.
+		const { classThenInterface } = await compileMulti({
+			core: `
+				export class Predicate { constructor(public neg: boolean, public sym: string) {} }
+				export const not = (s: string) => new Predicate(true, s);
+			`,
+			tsp: `
+				export interface Predicate { type: 'predicate'; paramName: string; asserts?: boolean }
+				export function Predicate(paramName: string, asserts?: boolean): Predicate { return { type: 'predicate', paramName, asserts }; }
+			`,
+			main: `
+				import { not } from './core';
+				import { Predicate } from './tsp';
+				class Local { constructor(public n: number) {} }
+				export function classThenInterface(): number {
+					const p = not('ab');
+					const q = Predicate('xyz', true);
+					return p.sym.length + q.paramName.length * 10 + (q.asserts ? 100 : 0) + (p.neg ? 1000 : 0) + new Local(4).n * 10000;
+				}
+			`,
+		}, 'main');
+		check("a class and another module's same-named interface keep their own layouts", classThenInterface(), 41132);
+		const { entryClass } = await compileMulti({
+			tsp: `
+				export interface Predicate { type: 'predicate'; paramName: string; asserts?: boolean }
+				export function Predicate(paramName: string, asserts?: boolean): Predicate { return { type: 'predicate', paramName, asserts }; }
+			`,
+			main: `
+				import * as TSP from './tsp';
+				class Predicate { constructor(public neg: boolean, public sym: string) {} }
+				export function entryClass(): number {
+					const p = new Predicate(true, 'ab');
+					const q = TSP.Predicate('xyz', true);
+					return p.sym.length + q.paramName.length * 10 + (q.asserts ? 100 : 0) + (p.neg ? 1000 : 0);
+				}
+			`,
+		}, 'main');
+		check("an entry class and an imported same-named interface keep their own layouts", entryClass(), 1132);
+	}
+
+	{
 		// An imported module was checked muted, and a muted walk skipped what only a reporting one did: `x = v` never
 		// narrowed `x`, so `x[0]` off a `T[] | undefined` was `any` and its spread had no length (lalr.ts's `lalrLA`).
 		const { importedAssignNarrows } = await compileMulti({

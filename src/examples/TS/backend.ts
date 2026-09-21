@@ -8556,6 +8556,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			info.homeModule		= homeModule;
 			info.instantiation	= generic;
 			classes.set(key, info);
+			// Known by its declaration, as a shape is: another module's same-named interface (`Predicate`) must not take this class.
+			const entry = moduleScopeOf(homeModule)?.type(name);
+			if (entry)
+				shapeEntries.set(info, entry);
 		}
 
 		const decl = info.decl;
@@ -10535,7 +10539,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				if (s.typeParams?.length) {
 					userGenericClassDecls.set(s.name, s);
 				} else {
-					classes.set(s.name, new ClassInfo(s.name, -1, s, TS.RefType(s.name)));
+					const info = new ClassInfo(s.name, -1, s, TS.RefType(s.name));
+					classes.set(s.name, info);
+					const entry = moduleScopeOf('.')?.type(s.name);
+					if (entry)
+						shapeEntries.set(info, entry);
 				}
 			} else if (s.type === 'var_decl' && s.kind !== 'var') {
 				for (const d of s.declarations) {
