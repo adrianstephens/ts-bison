@@ -4688,6 +4688,30 @@ async function main() {
 	}
 
 	{
+		// A literal's own accessor (js-parser.ts's `lazyParser`: `{ get tables() { return get().tables; }, ... }`) was rejected. It is
+		// `Object.defineProperty`'s accessor in source syntax: a closure in the key's `#get:` companion, the getter running only when read.
+		const { literalAccessor } = await compile(`
+			interface P { readonly tables: number[]; parse(n: number): number }
+			function make(): P { return { tables: [1, 2, 3], parse: n => n * 2 }; }
+			function lazy(seed: number): P {
+				let built: P | undefined;
+				let calls = 0;
+				const get = () => { calls++; return built ??= make(); };
+				return {
+					get tables() { return get().tables; },
+					parse: n => get().parse(n) + seed + calls * 1000,
+				};
+			}
+			export function literalAccessor(): number {
+				const p = lazy(5);
+				const first = p.parse(10);
+				return first + p.tables.length * 10000 + make().tables[0] * 100000;
+			}
+		`);
+		check("an object literal's getter runs when the key is read", literalAccessor(), 131025);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.

@@ -5811,12 +5811,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							addSource(f.name, { spreadLocal, spreadCls });
 						continue;
 					}
-					const src: FieldSource | undefined = p.type === 'field' ? p.value && { expr: p.value } : p.type === 'method' ? { method: p } : undefined;
+					const src: FieldSource | undefined = p.type === 'field' ? p.value && { expr: p.value } : { method: p };
 					if (typeof p.key !== 'string' || !src)
-						throw `object literal for '${owner.name}' can only have plain 'key: value' properties, methods or a spread (no accessors or computed keys)`;
-					if (!owner.fieldIndex.has(p.key))
+						throw `object literal for '${owner.name}' can only have plain 'key: value' properties, methods, accessors or a spread (no computed keys)`;
+					// An accessor is a closure in the key's `#get:`/`#set:` companion, which every read and write of the key consults.
+					const slot = p.type === 'get' || p.type === 'set' ? `#${p.type}:${p.key}` : p.key;
+					if (!owner.fieldIndex.has(slot))
 						throw `object literal for '${owner.name}' has unknown property '${p.key}'`;
-					addSource(p.key, src);
+					addSource(slot, src);
 				}
 				// "Certain" means the source always yields a value: an explicit `k: v`, a spread of a field that isn't optional, or -- for a union spread -- a field every
 				// member declares and none optionally, with a never-nullish operand.
@@ -5889,7 +5891,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				};
 				// `last ?? (the one before it ?? ...)`, lowered like the `??` operator.
 				const emitChain = (chain: FieldSource[], f: { name: string; wtype: W.Type }): void => {
-					if (copiesGetter(f))
+					if (copiesGetter(f) && !chain[chain.length - 1].method)
 						return void ctx.emitDefaultValue(f.wtype, types, toValType);
 					const last = chain[chain.length - 1];
 					if (chain.length === 1 || certain(last, f.name))
@@ -8170,6 +8172,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// A field on the shape ITSELF, not a subtype: known before the type exists, so nothing is cast and every instance has the slot.
 	function addExpandoFields(info: ClassInfo, name: string) {
 		for (const key of accessorKeys.get(name) ?? []) {
+			// The data slot holds nothing until a write, which a construction site with only an accessor for the key never makes.
+			const data = info.fieldIndex.get(key);
+			if (data !== undefined)
+				info.fields[data] = { ...info.fields[data], wtype: (w => typeof w === 'string' ? w : types.nullable(w))(info.fields[data].wtype), optional: true };
 			const slots: [string, W.Type][] = [[`#get:${key}`, getterWtype()], [`#set:${key}`, setterWtype()]];
 			for (const [slot, wtype] of slots)
 				if (!info.fieldIndex.has(slot)) {
@@ -10247,6 +10253,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				(e, process) => {
 					if (e.type === 'assign' && e.target.type === 'member') {
 						note(e.target.object, e.target.property, scope);
+					} else if (e.type === 'object') {
+						// A literal's own accessor: the shape it is built as -- where it flows, else its own type -- gets the key's companions.
+						for (const q of e.properties)
+							if ((q.type === 'get' || q.type === 'set') && typeof q.key === 'string')
+								noteType(flowSlotOf(e)?.type ?? checkerTypeOf(e, scope), q.key, scope, true);
 					} else if (isDefinePropertyCall(e) && e.arguments[0]) {
 						const desc = e.arguments[2];
 						note(e.arguments[0], e.arguments[1]?.type === 'literal' && typeof e.arguments[1].value === 'string' ? e.arguments[1].value : undefined, scope,
