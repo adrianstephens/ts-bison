@@ -4671,6 +4671,23 @@ async function main() {
 	}
 
 	{
+		// `{...m, ...(c ? {k: v} : {})}` over an `any` `m` (ts-parser.ts's class-member modifiers): two spreads had no target to build.
+		// It is the literal either arm makes, and the `{...m}` arm is a keyless clone, whose cascade offered every class, arrays included.
+		const { conditionalSpread } = await compile(`
+			class K { constructor(public type: string, public key: string, public modifiers?: string[]) {} }
+			function tag(m: any, mods: string[]): any {
+				return { ...m, ...(mods.length ? { modifiers: mods } : {}) };
+			}
+			export function conditionalSpread(): number {
+				const a = tag(new K('method', 'k'), ['static']);
+				const b = tag(new K('field', 'f', ['x', 'y']), []);
+				return a.modifiers.length + b.modifiers.length * 10 + (a.key === 'k' ? 100 : 0) + (b.type === 'field' ? 1000 : 0);
+			}
+		`);
+		check('a conditional spread is the literal either arm makes', conditionalSpread(), 1121);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.

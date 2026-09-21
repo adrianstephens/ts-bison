@@ -2542,8 +2542,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const src		= locals[spreadAt];
 			const vals		= new Map(slots.flatMap((k, i) => k !== undefined && i > spreadAt ? [[k, locals[i]] as const] : []));
 			const written	= slots.flatMap(k => k === undefined ? [] : [k]);
+			// Only a STRUCT is rebuilt field by field: with no written key every class qualifies, a string's or array's storage too.
+			const isStruct = (t: wasm.SubType) => ('type' in t ? t.type : t).kind === 'struct';
 			const candidates = [...new Map([...classes.values()]
-				.filter(c => c.typeIndex !== -1 && written.every(w => c.fieldIndex.has(w)))
+				.filter(c => c.typeIndex !== -1 && isStruct(types.get(c.typeIndex)) && written.every(w => c.fieldIndex.has(w)))
 				.map(c => [c.typeIndex, c] as const)).values()];
 			if (!candidates.length)
 				throw `no reachable class can hold every key of '{...${written.map(w => `, ${w}`).join('')}}' -- a spread of an 'any' rebuilds the class the value turns out to be`;
@@ -3696,6 +3698,30 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return;
 		}
 		throw `'${T.typeKey(t)}' (${W.typeKey(got)}) cannot be used as a boolean condition`;
+	}
+
+	// `{...a, ...(c ? {k: v} : {}), ...}` is the literal either arm makes: `c ? {...a, k: v, ...} : {...a, ...}`, a spread of a plain literal
+	// being its properties. What precedes the conditional is evaluated first, into temps, so each value is still read once and in order.
+	function conditionalSpread(e: JS.ObjectExpr<Type>, ctx: FunctionContext): Expr | undefined {
+		const picks = (p: JS.ObjectExpr<Type>['properties'][number]) => {
+			const c = p.type === 'spread' ? unwrapAs(p.operand) : undefined;
+			const a = c?.type === 'conditional' ? unwrapAs(c.consequent) : undefined, b = c?.type === 'conditional' ? unwrapAs(c.alternate) : undefined;
+			return c?.type === 'conditional' && a?.type === 'object' && b?.type === 'object' ? { test: c.test, arms: [a.properties, b.properties] } : undefined;
+		};
+		const at = e.properties.findIndex(p => picks(p));
+		if (at < 0)
+			return undefined;
+		const { test, arms } = picks(e.properties[at])!;
+		const temp = (value: Expr): Expr => {
+			const name = `#cspread$${ctx.tempCounter++}`;
+			emitStmt(JS.VarDecl('const', JS.Var(name, value)), ctx);
+			return Identifier(name);
+		};
+		const before = e.properties.slice(0, at).map(p => p.type === 'spread' ? { ...p, operand: temp(p.operand) }
+			: p.type === 'field' && p.value ? { ...p, key: typeof p.key === 'string' ? p.key : { computed: temp(p.key.computed) }, value: temp(p.value) }
+			: p);
+		const [yes, no] = arms.map(props => ({ ...e, properties: [...before, ...props, ...e.properties.slice(at + 1)] }));
+		return Conditional<Expr>(test, yes, no);
 	}
 
 	// `value`'s elements, read through its own `length` and index and converted to `want`, into new storage `typeIndex` left in
@@ -5643,6 +5669,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				//
 				// A DECLARED shape first, then the union-shaped path, and an anonymous shape only after both: a written discriminant whose value is a union of literals
 				// (`{ type: kind, ... }`, `kind: 'f' | 'c'`) fits no single member, and taken as anonymous it built a struct no reader of the union could ever test for.
+				const split = conditionalSpread(e, ctx);
+				if (split)
+					return emitExpr(split, ctx, want);
 				const declared = (typeof want === 'object' && 'ref' in want ? ensureClass(want.ref) : undefined)
 					?? matchContextualUnionMember(e, ctx)
 					?? spreadOwner(e, ctx)
