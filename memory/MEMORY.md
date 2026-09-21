@@ -85,6 +85,7 @@ is imported as `W`, so `W.Type` beats `WT.WasmType`.
 - [checker narrowing plan](tison_checker_narrowing_plan.md) — user plans integer/range narrowing in the checker (not started as of 2026-07-31)
 - [ReadType resolution](tison_readtype_resolution.md) — OPEN: opt's spurious `_` key; the reverted fix regressed other fields
 - [C++ back end](tison_cpp_backend.md) — `CPP/backend.ts` (379 lines) over the neutral `wasm-codegen.ts`; **the neutrality gate**, keep `test-cpp-backend.ts` green. Written without changing one neutral line; found the `emitIf` depth trap and a real tison precedence bug
+- [Python back end](tison_py_backend.md) — `PY/backend.ts` minimal annotated-scalar subset over `wasm-codegen.ts`; test expectations come from CPython. Forced the py float-literal `raw` fix
 - [vsdg dialects](tison_vsdg_dialects.md) — **the VSDG is language-neutral now**: `src/examples/vsdg.ts` core + `TS/vsdg.ts` + `PY/vsdg.ts` + `CPP/vsdg.ts`; the verbatim-fallback rule, the shape stamps, and the SIX pre-existing bugs the split surfaced
 - [vsdg C++ dialect](tison_vsdg_cpp.md) — the widened top level (`Definition | Stmt`), what's modelled vs verbatim, and the C++-specific bugs/limits found (incl. a shared verbatim-reader bug TS/PY still have)
 - [vsdg node type](tison_vsdg_node_type.md) — RawNode & INode discriminated union; gate = `assistant/vsdg-check.sh` (48 TS + 28 PY + 15 CPP cases)
