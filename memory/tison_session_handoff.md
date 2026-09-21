@@ -24,6 +24,14 @@ index signature (`ArrayLike`) is `any`, `ensureAnyIndex` · `10f4dda` instantiat
 (core.ts `Predicate` class vs ts-parser `Predicate` interface) · `527d8ba` conditional spread · `ceebc28` a
 literal's accessor (`get tables()`) · `a19b015` a local adopts the ERASED twin layout.
 
+**Later, 2026-09-21 (cont.): `2bb6894` an intersection drops a part that EVALUATES to unknown** (clears the
+survey's then-top row, 5 backend.ts declarations: `bin.ReadType<typeof X>` is `<mapped> & <conditional>` and the
+conditional really does answer `unknown`; the part must name no unbound type param, or a DEFERRED conditional --
+resolved as the union of its branches, which also collapses to `unknown` -- would be dropped: TS's own
+`excessPropertyCheckingIntersectionWithConditional`, one corpus GAP, caught by the checker suite).
+**`c1662ba` a literal whose context is an index-signature type builds that dynamic object** -- UNTESTED in the
+suite (see below), evidence is the probe.
+
 ## Decided this session (user)
 
 - **Erasure (R<A>/R<B>): the user PREFERS B** -- per-instantiation structs, with a widening flow (`R<Expr[]>`
@@ -59,7 +67,9 @@ decision), caching `collectOpenShapes` per module, and finding the 0.5-1 GB RSS 
 
 ## The work queue
 
-1. **js-parser.ts:101 -- `object literal for 'Member<any>' has unknown property 'optional'`** (common.ts's
+0. backend.ts's next causes (probe them; `readsPastEnd` is the cheapest): `unknown method 'some' on String`,
+   `'param 's' needs an explicit type`. Then the survey's remaining 1-3 declaration rows.
+1. **DONE (`804d244`) js-parser.ts:101 -- `object literal for 'Member<any>' has unknown property 'optional'`** (common.ts's
    `Member` vs js-parser's own; `f0d019c` fixed the shape keying once -- find what bypasses it now). Probe:
    `probe-decl.ts <snapshot>/src/examples/TS/js-parser.ts Member`.
 2. backend.ts: `only a plain named superclass (FunctionContext extends Base)` (6) -- the backend.ts row the agent
@@ -69,6 +79,13 @@ decision), caching `collectOpenShapes` per module, and finding the 0.5-1 GB RSS 
 
 ## Open, NOT fixed
 
+- **`c1662ba` has NO regression test.** Every small reproduction compiled without it: the failure needs the
+  `Record` shape actually OPEN (a fixed-shape value in the same slot, and the parameter must ESCAPE its callee or
+  the argument is no slot at all), and once open, reading the dynamic object through `any` hits the gap below. If
+  you find a small case that fails without the fix, add it.
+- **Reading a dynamic object through `any` traps** (`Object.keys` of one lands in `any_keys`'s `unreachable`): it
+  shares `Map`'s struct, so the cascade excludes `Map` -- for a real `Map`, `Object.keys(m)` is `[]`, not its
+  entries. Same root as the field-read gap below; the clean fix is a distinct struct for dynamic objects.
 - **Through `any`, still missing (2026-09-21):** a WRITE `anyVal[i] = v`; `anyTypedArray.length` traps in the field
   cascade; `any + any` assumes numbers (two strings trap); `m.get(k)` through `any` into a `number` finds no
   candidate (`get` returns `V | undefined`). The checker still accepts `Array.from([1, 2], x => x.nope)`.
