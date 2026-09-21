@@ -7448,6 +7448,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			case 'enum_decl':
 				return;
 
+			// Nothing to emit either, and for a simpler reason: these declare only TYPES. The checker has already put
+			// them in the scope it stamped, which is what `ensureClass`/`resolve` read, so a FUNCTION-LOCAL one
+			// (lalr.ts's `interface LR0Item` inside `buildLALR`) needs no more than being stepped over.
+			case 'interface_decl':
+			case 'type_alias_decl':
+				return;
+
 			default:
 				throw `unsupported statement '${s.type}'`;
 		}

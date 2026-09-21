@@ -4263,6 +4263,21 @@ async function main() {
 	}
 
 	{
+		// A FUNCTION-LOCAL type declaration (lalr.ts's `interface LR0Item` inside `buildLALR`): type-only, so codegen steps
+		// over it, and the checker's own stamped scope is what resolves uses of it.
+		const { localInterface } = await compile(`
+			export function localInterface(): number {
+				interface Item { rule: number; dot: number }
+				type Pair = { a: number };
+				const items: Item[] = [{ rule: 1, dot: 2 }];
+				const p: Pair = { a: 4 };
+				return items[0].rule * 100 + items[0].dot * 10 + p.a;
+			}
+		`);
+		check('a function-local interface and type alias emit nothing and still resolve', localInterface(), 124);
+	}
+
+	{
 		// A function passed as a VALUE is called with whatever the slot's signature sends, and it gets no instance of its own
 		// (`structuralParams` retypes struct parameters only), so its own parameter shape has to open. The array-backed case is
 		// every parser's `makeRule(stampPos)`: `WithPos<any[]>` erases to the array, so a `{pos}` parameter is not laid out over it.
