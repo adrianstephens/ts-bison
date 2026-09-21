@@ -4804,6 +4804,21 @@ async function main() {
 	}
 
 	{
+		// `bin.ReadType<typeof X>` (binary-libs' `wasm.FuncBody`, backend.ts's `FuncInfo.body`) evaluates to `<mapped> & <conditional>`,
+		// where the conditional really is `unknown` -- but an `unknown` part was dropped only when WRITTEN as one, so the intersection
+		// never reduced and the mapped type stayed unevaluated: no representation at all.
+		const { decidedUnknownPart } = await compile(`
+			type Dec<T> = [T] extends [never] ? unknown : { b: number };
+			interface Info { n: number; body?: { a: number } & Dec<never> }
+			export function decidedUnknownPart(): number {
+				const i: Info = { n: 1, body: { a: 7 } };
+				return i.body ? i.body.a * 10 + i.n : 0;
+			}
+		`);
+		check('an intersection drops a part that evaluates to unknown', decidedUnknownPart(), 71);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.
