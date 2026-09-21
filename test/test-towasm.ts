@@ -4567,6 +4567,32 @@ async function main() {
 	}
 
 	{
+		// `class FunctionContext extends W.FunctionContext` (backend.ts over wasm-codegen.ts): only a bare superclass name was accepted.
+		const { dottedSuperclass } = await compileMulti({
+			base: `
+				export class Base { n: number; parent?: Base; constructor(n: number) { this.n = n; } twice(): number { return this.n * 2; } name(): string { return 'base'; } }
+			`,
+			main: `
+				import * as W from './base';
+				// Same-named as the base, and re-narrowing its field with 'declare' (backend.ts's 'ClassInfo extends W.ClassInfo').
+				class Base extends W.Base {
+					extra: number;
+					declare parent?: Base;
+					constructor(n: number) { super(n); this.extra = 5; }
+					name(): string { return 'derived:' + super.name(); }
+				}
+				export function dottedSuperclass(): number {
+					const d = new Base(4);
+					d.parent = new Base(2);
+					const b: W.Base = d;
+					return d.twice() + d.extra * 10 + b.name().length * 100 + (d.parent?.extra ?? 0) * 10000;
+				}
+			`,
+		}, 'main');
+		check('a class extends a same-named, namespace-qualified superclass', dottedSuperclass(), 51258);
+	}
+
+	{
 		// A class and another module's same-named interface (core.ts's `Predicate` class, ts-parser.ts's `Predicate` interface):
 		// the class sat under the bare key, which only a SHAPE was guarded against, so the interface's literal was built as the class.
 		const { classThenInterface } = await compileMulti({

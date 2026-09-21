@@ -1267,6 +1267,15 @@ function genericKey(name: string, typeParams: readonly TS.TypeParam[], map: Map<
 	return layoutKey(name, typeParams.map(p => map.get(p.name)!), scope);
 }
 
+// A class's `extends` operand as the type it names: `Base`, a namespace-qualified `NS.Base`, either with type arguments.
+function superClassRef(e: Expr | undefined): TS.RefType | undefined {
+	const dotted = (x: Expr): string | undefined => x.type === 'identifier' ? x.name
+		: x.type === 'member' ? (o => o && `${o}.${x.property}`)(dotted(x.object)) : undefined;
+	const target	= e?.type === 'instantiation' ? e.expression : e;
+	const name		= target && dotted(target);
+	return name ? TS.RefType(name, e?.type === 'instantiation' ? e.typeArgs : undefined) : undefined;
+}
+
 function homeKey(homeModule: string, name: string) {
 	return homeModule === '.' ? name : homeModule + '\0' + name;
 }
@@ -1702,7 +1711,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	const namedImportsByModule = namedImports ?? new Map<string, Map<string, { module: string; name: string }>>();
 	// `Scope.decl(name)` gives back the declaration object but not the file it came from, and a plain top-level
 	// `var_decl` (unlike a function/class) has no module-scoped registration -- so the home module is recorded here.
-	const stmtHomeModule		= new Map<TS.Stmt, string>();
+	const stmtHomeModule		= new Map<object, string>();
 	// The entry module's top-level `const`/`let` declarators, by name -- see the `moduleBodies` scan's own
 	// comment on why `Scope.decl` can't answer this for the entry module.
 	const topLevelVars			= new Map<string, { stmt: TS.Stmt; d: JS.Var<Type> }>();	// keyed by `homeKey(module, name)`
@@ -2066,11 +2075,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// Whether any class transitively extending `className` declares its own non-static `methodName` -- decided from whole-program source (`directSubclasses`), not the lazily populated `classes` set.
 	// `emitMethodCall` uses this to skip `ensureVirtualDispatch`: with no override reachable, a direct `ensureMethod` call is already correct and optimal. Memoized per pair.
 	const declaredOverrideCache = new Map<string, boolean>();
-	function hasDeclaredOverride(className: string, methodName: string): boolean {
-		const key = `${className}.${methodName}`;
+	// `classId`: the class's name and declaring module (`classIdentity`).
+	function hasDeclaredOverride(classId: string, methodName: string): boolean {
+		const key = `${classId}.${methodName}`;
 		let cached = declaredOverrideCache.get(key);
 		if (cached === undefined) {
-			cached = (directSubclasses.get(className) ?? []).some(sub => sub.body.some(m => m.type === 'method' && m.key === methodName && !hasMod(m, 'static')) || hasDeclaredOverride(sub.name!, methodName));
+			cached = (directSubclasses.get(classId) ?? []).some(sub => sub.body.some(m => m.type === 'method' && m.key === methodName && !hasMod(m, 'static')) || hasDeclaredOverride(sub.name! + moduleTagOfClass(sub), methodName));
 			declaredOverrideCache.set(key, cached);
 		}
 		return cached;
@@ -4031,7 +4041,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// `owner.decl.name`, not `owner.name`: `hasDeclaredOverride` is keyed by the bare declared name, while a generic
 		// instantiation's `owner.name` is a mangled composite -- which `ensureVirtualDispatch` doesn't support, so it never matches.
-		const method = !bypassVirtual && !typeArgs && owner.decl.name && hasDeclaredOverride(owner.decl.name, name) ? ensureVirtualDispatch(owner, name, ctx)
+		const method = !bypassVirtual && !typeArgs && owner.decl.name && hasDeclaredOverride(owner.decl.name + moduleTagOfClass(owner.decl), name) ? ensureVirtualDispatch(owner, name, ctx)
 			: ensureMethod(owner, name, args, ctx, typeArgs);
 		if (!method) {
 			// Not a declared method -- a closure-typed *field* called via member syntax ('this.step(v)') is a real, general
@@ -8187,6 +8197,19 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// The expando fields `collectExpandoFields` found for this shape, appended before its struct type is finalized. `optional`, because no
 	// construction site ever supplies one: source cannot spell `#ext`, and a statically-named one (`scope`, `pos`) is only written afterwards.
 	// A field on the shape ITSELF, not a subtype: known before the type exists, so nothing is cast and every instance has the slot.
+	// A class declared outside the entry module is known by its module too, as its key is (`ensureClass`): `W.ClassInfo` and
+	// backend.ts's own `ClassInfo extends W.ClassInfo` are two classes, and a key written onto one is not the other's.
+	function moduleTagOfClass(decl: object): string {
+		const home = stmtHomeModule.get(decl);
+		return home && home !== '.' ? `@${home}` : '';
+	}
+	function classIdentity(ref: TS.RefType, scope: Scope): string {
+		const dot	= ref.name.lastIndexOf('.');
+		const leaf	= ref.name.slice(dot + 1);
+		const decl	= LIB_DECL_MAP.get(leaf) ?? (dot > 0 ? scope.lookupScope(ref.name.slice(0, dot).split('.')) : scope)?.decl(leaf);
+		return leaf + (decl?.type === 'class_decl' ? moduleTagOfClass(decl) : '');
+	}
+
 	function addExpandoFields(info: ClassInfo, name: string) {
 		for (const key of accessorKeys.get(name) ?? []) {
 			// The data slot holds nothing until a write, which a construction site with only an accessor for the key never makes.
@@ -8559,7 +8582,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const classDecl = LIB_DECL_MAP.get(name) ?? userGenericClassDecls.get(name) ?? declScope?.decl(name);
 		if (name === 'Array' || (classDecl?.type === 'class_decl' && !classDecl.body.some(m => m.type === 'method')))
 			typeArgs = typeArgs?.map(t => ownsLayout(t, global) ? t : T.ANY);
-		const key = typeArgs?.length ? `${name}<${typeArgs.map(t => layoutArgKey(t, global)).join(',')}>` : name;
+		// A class declared outside the entry module is keyed by its module too, as a shape is: `W.FunctionContext` and backend.ts's own
+		// `FunctionContext extends W.FunctionContext` are two classes.
+		const tag	= classDecl?.type === 'class_decl' ? moduleTagOfClass(classDecl) : '';
+		const key	= (typeArgs?.length ? `${name}<${typeArgs.map(t => layoutArgKey(t, global)).join(',')}>` : name) + tag;
 		// A non-generic top-level class is seeded into `classes` *eagerly* (`TStoWasm`'s seeding pass), so `typeIndex === -1` means "reserved but not yet processed"
 		// -- unlike `ensureObjectShape`, which nothing pre-seeds. A generic class is never pre-seeded: only its template lives in `userGenericClassDecls`, and each
 		// instantiation is cached lazily here on first reference.
@@ -8644,12 +8670,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// Doesn't reopen the self-reference case: a field of this class's *own* type resolves later, in the per-member loop below, after the
 		// placeholder exists; this block resolves only ancestors.
 		if (decl.superClass && !returnType) {
-			const superName = decl.superClass.type === 'identifier' ? decl.superClass.name
-				: decl.superClass.type === 'instantiation' && decl.superClass.expression.type === 'identifier' ? decl.superClass.expression.name
-				: undefined;
-			if (!superName)
-				throw `only a plain named superclass ('class ${name} extends Base' or 'extends Base<T>') is supported`;
-			const superInfo = ensureClass(superName, decl.superClass.type === 'instantiation' ? decl.superClass.typeArgs : undefined);
+			const superRef = superClassRef(decl.superClass);
+			if (!superRef)
+				throw `only a named superclass ('class ${name} extends Base', 'extends NS.Base' or 'extends Base<T>') is supported`;
+			const superName = superRef.name;
+			const superInfo = ensureClassRef({ ...superRef, declScope: info.declScope });
 			if (!superInfo)
 				throw `unknown superclass '${superName}' for class '${name}'`;
 			if (typeof superInfo.thisWtype !== 'string' && superInfo.thisWtype && 'arr' in superInfo.thisWtype || superInfo.typeIndex === -1)
@@ -8705,7 +8730,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						throw `computed field names in '${name}' are not supported`;
 					if (isAsm(m.value))
 						inlineDecls.push({ key: m.key, value: m.value! });
-					else if (!m.modifiers?.includes('static'))
+					// A `declare` over an INHERITED field only re-narrows its type (`declare superClass?: ClassInfo`); the slot is the base's.
+					else if (!m.modifiers?.includes('static') && !(hasMod(m, 'declare') && info.superClass?.fieldIndex.has(m.key)))
 						// Neither an annotation nor an initializer (`opts;`): the type lives only in the constructor's `this.opts = ...`,
 						// which `classShapes` already infers -- ask the checker for the member rather than re-deriving it from the AST here.
 						addField(info, m.key, m.typeAnnotation ?? (m.value ? checkerTypeOf(m.value, homeScope) : T.lookupMember(info.thisTsType, m.key, homeScope)), !m.value && (hasMod(m, 'optional') || hasMod(m, 'declare')));
@@ -8773,7 +8799,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// The pre-scan above already fixed `thisWtype`/`typeIndex`; the ordinary struct case only patches its real field list into the placeholder registered earlier.
 		if (!returnType) {
-			addExpandoFields(info, name);
+			addExpandoFields(info, name + moduleTagOfClass(decl));
 			types.set(info.typeIndex, {
 				final:		!everExtended.has(name),
 				supertypes: info.superClass ? [info.superClass.typeIndex] : [],
@@ -10230,7 +10256,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					continue;
 				const isClass	= part.type === 'ref' && (T.isClassRef(part, scope) || LIB_DECL_MAP.get(part.name)?.type === 'class_decl');
 				const shape		= part.type === 'object' ? part : part.type === 'ref' && !isClass ? T.resolveObjectType(part, scope) : undefined;
-				const name		= shape ? shapeKey(shape.members) : part.type === 'ref' ? part.name : undefined;
+				const name		= shape ? shapeKey(shape.members) : part.type === 'ref' ? classIdentity(part, scope) : undefined;
 				if (!name)
 					continue;
 				if (accessor && key !== undefined)
@@ -10689,16 +10715,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		...userGenericClassDecls.values(),
 		...[...classes.values()].map(c => c.decl),
 	]) {
-		const superName = d.superClass?.type === 'identifier' ? d.superClass.name
-			: d.superClass?.type === 'instantiation' && d.superClass.expression.type === 'identifier' ? d.superClass.expression.name
-			: undefined;
-		if (superName) {
-			everExtended.add(superName);
-			const list = directSubclasses.get(superName);
+		const superRef = superClassRef(d.superClass);
+		if (superRef) {
+			everExtended.add(superRef.name.slice(superRef.name.lastIndexOf('.') + 1));
+			// By identity, not name: `class Base extends W.Base` is not its own subclass.
+			const superId	= classIdentity(superRef, moduleScopeOf(stmtHomeModule.get(d)) ?? global);
+			const list		= directSubclasses.get(superId);
 			if (list)
 				list.push(d);
 			else
-				directSubclasses.set(superName, [d]);
+				directSubclasses.set(superId, [d]);
 		}
 	}
 	// An `extends`ed interface's shape must stay non-final, so the extending shape can name it as its supertype.
