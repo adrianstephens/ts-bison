@@ -1272,6 +1272,621 @@ function genericKey(name: string, typeParams: readonly TS.TypeParam[], map: Map<
 const openedByModule		= new WeakMap<object, string[]>();
 const VERIFY_OPEN_SHAPES	= !!process.env.DBG_VERIFYSHAPES;
 
+function collectOpenShapes(
+	stmtHomeModule: Map<object, string>,
+	moduleBodies: Map<string, Module>,
+	functionDeclByName: Map<string, FunctionDecl>,
+	namedImportsByModule: Map<string, Map<string, {module: string; name: string }>>
+) {
+	const escaping = escapingParams();
+	const openShapes = new Set<string>();
+
+	function importedFunction(name: string, homeModule: string) {
+		const imported = namedImportsByModule.get(homeModule)?.get(name);
+		return imported && functionDeclByName.has(homeKey(imported.module, imported.name)) ? imported : undefined;
+	}
+
+	// A declared slot meeting a VALUE: an object/array literal is built AT the slot and has no layout of its own yet, so only what it holds can widen anything -- hence the descent.
+	// `erased`: an array ELEMENT slot does not survive to the literal's emit site -- `Array<T>` collapses `T` to `any` -- so the literal builds its own shape, and only then can it widen anything.
+	function noteSlot(slot: Type | undefined, value: Expr, scope: Scope, depth = 4, erased = false): void {
+		if (!slot || depth < 0)
+			return;
+		// `a = b` is `b`, and `c ? a : b` or `a ?? b` either; a `new` of the slot's own class takes the slot's type arguments, built there as a literal is.
+		if (value.type === 'assign' && !value.operator)
+			return noteSlot(slot, value.value, scope, depth, erased);
+		if (value.type === 'conditional') {
+			noteSlot(slot, value.consequent, narrow(value.test, scope, true), depth, erased);
+			return noteSlot(slot, value.alternate, narrow(value.test, scope, false), depth, erased);
+		}
+		if (value.type === 'binary' && (value.operator === '??' || value.operator === '||' || value.operator === '&&')) {
+			noteSlot(slot, value.left, scope, depth, erased);
+			return noteSlot(slot, value.right, value.operator === '??' ? scope : narrow(value.left, scope, value.operator === '&&'), depth, erased);
+		}
+		const part = T.nonNullable(slot, scope);
+		if (value.type === 'new' && value.callee.type === 'identifier' && part.type === 'ref' && (READONLY_ALIAS.get(part.name) ?? part.name) === value.callee.name)
+			return;
+		const s = resolvedShape(slot, scope);
+		if (value.type === 'object' && s.type === 'object') {
+			for (const f of value.properties) {
+				if (f.type === 'field' && typeof f.key === 'string' && f.value)
+					noteSlot(T.lookupMember(s, f.key, scope), f.value, scope, depth - 1);
+				// A SPREAD fills the same fields a written one does, from whatever its operand may be: each key of each member.
+				if (f.type === 'spread')
+					for (const m of T.unionMembers(checkerTypeOf(unwrapAs(f.operand), scope), scope))
+						for (const key of T.collectMembers(m, scope).flatMap(p => p.type === 'property' ? [T.memberKey(p.key)] : []))
+							if (key)
+								noteTypes(T.lookupMember(s, key, scope), T.lookupMember(m, key, scope), scope, depth - 1);
+			}
+			// Literal types widened first, or every `const m: M = {...}` differs from `M` by its own `key: "k"` vs `string`.
+			if (erased)
+				noteTypes(slot, T.widenLiterals(checkerTypeOf(unwrapAs(value), scope)), scope, depth);
+			return;
+		}
+		// An array literal is built as an array whatever its context, and a shape's struct is never one -- where it fits: of the overloads noted for a call, only one takes it.
+		if (value.type === 'array' && s.type === 'object' && !T.unionMembers(slot, scope).some(m => arrayPartOf(m, scope))) {
+			const built = checkerTypeOf(value, scope, true, slot);
+			if (T.isAssignable(built, slot, scope))
+				openShapes.add(openKey(slot, scope));
+			return noteTypes(slot, built, scope, depth);
+		}
+		if (value.type === 'array' && s.type === 'array') {
+			for (const el of value.elements)
+				if (el && el.type !== 'spread')
+					noteSlot(s.element, el, scope, depth - 1, true);
+			return;
+		}
+		// Typed in the slot's context, as it is built: an uncontextual `new Map` is `Map<any, any>`, and a literal may fit only in context.
+		// A call's type arguments may come from that context (`xs.find(isCtor)` as a `CallSig`), yet it returns what it was given.
+		noteTypes(slot, checkerTypeOf(unwrapAs(value), scope, true, slot), scope, depth);
+		if (unwrapAs(value).type === 'call')
+			noteTypes(slot, checkerTypeOf(unwrapAs(value), scope), scope, depth);
+	}
+	// The same question with no expression to descend: a value's TYPE meeting a slot's, member-wise and through elements.
+	function noteTypes(slot: Type | undefined, value: Type | undefined, scope: Scope, depth = 4): void {
+		if (!slot || !value || depth < 0)
+			return;
+		// A nullable slot holds its non-null part's values, and a readonly view is its container, physically.
+		const physical	= (x: Type): Type => (n => n.type === 'ref' && READONLY_ALIAS.has(n.name) ? { ...n, name: READONLY_ALIAS.get(n.name)! } : n)(T.nonNullable(x, scope));
+		const s			= resolvedShape(physical(slot), scope), v = resolvedShape(physical(value), scope);
+		if (T.typeKey(s) === T.typeKey(v))
+			return;
+		const se = T.arrayLikeElement(s), ve = T.arrayLikeElement(v);
+		if (se && ve)
+			return noteTypes(se, ve, scope, depth - 1);
+		// What a method of the value returns is what the slot's method is read as returning. Not a level deeper: the member step that reached it was.
+		// A PARAMETER is contravariant: what the slot's signature passes is what the value's own parameter has to hold, so the two
+		// swap sides. Without this a function value's parameter never meets the layouts its callers actually send it, and a slot
+		// whose argument is a different struct reaches `ensureClosureCoercionWrapper` as an unconvertible pair.
+		if (s.type === 'function' && v.type === 'function') {
+			s.params.forEach((p, i) => noteTypes(v.params[i]?.typeAnnotation, p.typeAnnotation, scope, depth - 1));
+			return noteTypes(s.returnType, v.returnType, scope, depth);
+		}
+		// Two instantiations of one generic class are distinct structs when their arguments' layouts differ, as two shapes are.
+		const instance = s.type === 'ref' && v.type === 'ref' && s.name === v.name && !!s.typeArgs?.length && T.isClassRef(s, scope);
+		if (s.type !== 'object' && !instance)
+			return;
+		if (s.type === 'object')
+			for (const m of s.members) {
+				const key = (m.type === 'property' || m.type === 'method') && T.memberKey(m.key);
+				if (key)
+					noteTypes(T.lookupMember(s, key, scope), T.lookupMember(v, key, scope), scope, depth - 1);
+			}
+		// An `any` value is the program's own promise about what it holds, kept by the `ref.cast` every read of one already
+		// emits -- widening on it would open nearly every shape, since `any` reaches everywhere.
+		if (T.isAny(v) || (v.type === 'ref' && v.name === 'unknown'))
+			return;
+		// `interface LP<T> extends P<T>` resolves to `P<T> & {...}` and is laid out OVER `P`'s struct (`ensureIntersectionShape`),
+		// a wasm subtype that needs no conversion: such a value is already what the slot holds.
+		// Only an interface's own `extends` part: a CLASS that merely satisfies the slot structurally (`Array` for `Iterable`) is a
+		// different struct, which must open the slot as before. An ARRAY-backed one is laid out over nothing -- `typeOf`'s own
+		// `arrayPartOf` branch erases it to the array, whose extras are expando slots -- so it opens the slot like any other class.
+		const overSlot = !T.isClassRef(physical(value), scope) && !arrayPartOf(v, scope)
+			&& T.flattenIntersection(T.resolveMembers(physical(value), scope), scope).some(p => p !== v && !T.isClassRef(p, scope) && T.typeKey(resolvedShape(p, scope)) === T.typeKey(s));
+		// Only a value of a genuinely different LAYOUT widens: two types that share one are already interchangeable.
+		if (!overSlot && layoutSketch(s, scope) !== layoutSketch(v, scope) && T.isAssignable(v, s, scope))
+			openShapes.add(openKey(physical(slot), scope));
+	}
+	// A generic construct signature (`new <K, V>(...) => Map<K, V>`) over the type arguments of the instance it built.
+	function instantiateConstruct(sig: TS.CallSig, built: Type): TS.CallSig {
+		const ret = sig.returnType;
+		if (!sig.typeParams?.length || ret?.type !== 'ref' || built.type !== 'ref' || !ret.typeArgs || ret.typeArgs.length !== built.typeArgs?.length)
+			return sig;
+		const map = new Map(ret.typeArgs.flatMap((a, i) => a.type === 'ref' && sig.typeParams!.some(p => p.name === a.name) ? [[a.name, built.typeArgs![i]] as const] : []));
+		if (map.size !== sig.typeParams.length)
+			return sig;
+		const sub = (p: JS.Param<Type>) => ({ ...p, typeAnnotation: p.typeAnnotation && T.substituteType(p.typeAnnotation, map) });
+		return { ...sig, typeParams: undefined, params: sig.params.map(sub), rest: sig.rest && sub(sig.rest) };
+	}
+	// A named function's parameters whose value LEAVES it -- stored, returned, or passed where no per-layout instance is compiled (a
+	// closure call) -- so an instance cannot retype them. A least fixpoint: an argument to another named function escapes only if its parameter does.
+	function escapingParams(): Map<FunctionDecl, Set<string>> {
+		const escaping	= new Map<FunctionDecl, Set<string>>();
+		const decls		= [...new Set(functionDeclByName.values())].filter(d => d.body);
+		const calleeOf	= (callee: Expr, home: string) => callee.type === 'identifier'
+			? functionDeclByName.get(homeKey(home, callee.name)) ?? (imp => imp && functionDeclByName.get(homeKey(imp.module, imp.name)))(importedFunction(callee.name, home))
+			: undefined;
+		for (let changed = true; changed; ) {
+			changed = false;
+			for (const decl of decls) {
+				const names	= new Set(decl.params.flatMap(p => typeof p.key === 'string' ? [p.key] : []));
+				const found	= escaping.get(decl) ?? new Set<string>();
+				const home	= stmtHomeModule.get(decl) ?? '.';
+				const inert	= new WeakSet<Expr>();
+				walkerB(
+					(st, process) => {
+						if (st.type === 'if' || st.type === 'while' || st.type === 'do_while' || (st.type === 'for' && st.kind === 'normal' && st.test))
+							inert.add(st.test!);
+						return process(st);
+					},
+					(e, process) => {
+						if (e.type === 'member' || e.type === 'index') {
+							inert.add(e.object);
+						} else if (e.type === 'binary' && ['===', '!==', '==', '!='].includes(e.operator)) {
+							inert.add(e.left);
+							inert.add(e.right);
+						} else if (e.type === 'unary' && (e.operator === '!' || e.operator === 'typeof')) {
+							inert.add(e.operand);
+						} else if (e.type === 'call') {
+							const callee = calleeOf(unwrapAs(e.callee), home);
+							e.arguments.forEach((a, i) => {
+								const p = callee?.params[i];
+								if (callee && p && typeof p.key === 'string' && !escaping.get(callee)?.has(p.key))
+									inert.add(a);
+							});
+						} else if (e.type === 'identifier' && names.has(e.name) && !inert.has(e) && !found.has(e.name)) {
+							found.add(e.name);
+							changed = true;
+						}
+						return process(e);
+					}).statements(decl.body!);
+				escaping.set(decl, found);
+			}
+		}
+		return escaping;
+	}
+
+
+	for (const [moduleId, m] of moduleBodies) {
+		const modScope = m.scope as Scope;
+		if (!modScope)
+			continue;
+		// An imported module's own flows open the same shapes every time -- the same walk over the same stamped AST -- so what it
+		// opened is remembered and replayed. Only the ENTRY is walked afresh: it is the module that differs from call to call.
+		const remembered = moduleId === '.' ? undefined : openedByModule.get(m.body);
+		if (remembered && !VERIFY_OPEN_SHAPES) {
+			remembered.forEach(k => openShapes.add(k));
+			continue;
+		}
+		const before = new Set(openShapes);
+		let scope = modScope;
+		// A named function's declared parameter is NOT a slot: the callee is compiled per argument layout (test `structuralParam`).
+		// A literal argument is still built AS that parameter's type, so what it holds does meet that type's members.
+		const notASlot = new WeakSet<object>();
+		walkerB(
+			(st, process) => {
+				const saved = scope;
+				scope = (st as unknown as { scope?: Scope }).scope ?? scope;
+				const r = process(st);
+				scope = saved;
+				return r;
+			},
+			(e, process) => {
+				if (e.type === 'call' || e.type === 'new') {
+					const callee		= unwrapAs(e.callee);
+					const calleeDecl	= callee.type === 'identifier' ? scope.decl(callee.name)
+						: callee.type === 'member' && callee.object.type === 'identifier' ? scope.namespace(callee.object.name)?.decl(callee.property) : undefined;
+					const imported		= callee.type === 'identifier' && (!calleeDecl || calleeDecl.type === 'import') ? namedImportsByModule.get(moduleId)?.get(callee.name) : undefined;
+					const monomorphized	= calleeDecl?.type === 'function_decl' || (!!imported && functionDeclByName.has(homeKey(imported.module, imported.name)));
+					if (monomorphized) {
+						// ...except at a FUNCTION-typed parameter: `structuralParams` only ever retypes one whose argument is a
+						// different STRUCT, so a closure argument gets no instance of its own and has to meet the parameter's
+						// declared signature as written -- every layout in that signature is a slot after all.
+						const decl	= calleeDecl?.type === 'function_decl' ? calleeDecl : imported && functionDeclByName.get(homeKey(imported.module, imported.name));
+						const fnAt	= (i: number) => { const a = decl?.params[i]?.typeAnnotation; return !!a && T.resolve(scope, a).type === 'function'; };
+						const escapes = (i: number) => { const k = decl?.params[i]?.key; return typeof k === 'string' && !!escaping.get(decl!)?.has(k); };
+						e.arguments.forEach((a, i) => a.type !== 'object' && a.type !== 'array' && !fnAt(i) && !escapes(i) && notASlot.add(a));
+					// The checker stamps the overload IT chose; codegen resolves its own (`resolveOverload`), so every candidate's
+					// parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
+					// Over-approximating costs speed; missing a slot miscompiles.
+					} else {
+						const fn	= T.resolve(scope, checkerTypeOf(unwrapAs(e.callee), scope));
+						const sigs	= (fn.type === 'object' ? fn.members.filter(m => m.type === (e.type === 'new' ? 'construct' : 'call')) : [])
+							.map(sig => e.type === 'new' ? instantiateConstruct(sig as TS.CallSig, checkerTypeOf(e, scope)) : sig as TS.CallSig);
+						for (const sig of sigs.length > 1 ? sigs : []) {
+							if (!sig.rest && sig.params.length < e.arguments.length)
+								continue;
+							e.arguments.forEach((arg, i) => {
+								const declared = sig.params[i]?.typeAnnotation;
+								// A parameter written over the signature's own type parameters is no slot's type.
+								if (arg.type !== 'spread' && declared && !sig.typeParams?.some(p => T.mentionsTypeParam(declared, p.name)))
+									noteSlot(declared, arg, scope);
+							});
+						}
+					}
+				}
+				// Every flow the CHECKER accepted, stamped on the value it accepted (`checkFlow`): a declaration, an assignment,
+				// an argument, a return, a yield, a field. Enumerating them here instead left spreads, returns and generic calls out.
+				const flow = flowSlotOf(e);
+				if (flow && !notASlot.has(e))
+					noteSlot(flow.type, e, scope, 4, flow.element);
+				return process(e);
+			}).statements(m.body);
+		const opened = [...openShapes].filter(k => !before.has(k));
+		if (remembered && remembered.slice().sort().join('\n') !== opened.slice().sort().join('\n'))
+			throw `internal: '${moduleId}' opened different shapes than the compile before it (${remembered.length} then, ${opened.length} now)`;
+		if (moduleId !== '.')
+			openedByModule.set(m.body, opened);
+	}
+	return openShapes;
+}
+
+// The expando fields `collectExpandoFields` found for this shape, appended before its struct type is finalized. `optional`, because no
+// construction site ever supplies one: source cannot spell `#ext`, and a statically-named one (`scope`, `pos`) is only written afterwards.
+// A field on the shape ITSELF, not a subtype: known before the type exists, so nothing is cast and every instance has the slot.
+// A class declared outside the entry module is known by its module too, as its key is (`ensureClass`): `W.ClassInfo` and
+// backend.ts's own `ClassInfo extends W.ClassInfo` are two classes, and a key written onto one is not the other's.
+function moduleTag(home: string | undefined): string {
+	return home && home !== '.' ? `@${home}` : '';
+}
+
+function classIdentity(stmtHomeModule: Map<object, string>, ref: TS.RefType, scope: Scope): string {
+	const dot	= ref.name.lastIndexOf('.');
+	const leaf	= ref.name.slice(dot + 1);
+	const decl	= LIB_DECL_MAP.get(leaf) ?? (dot > 0 ? scope.lookupScope(ref.name.slice(0, dot).split('.')) : scope)?.decl(leaf);
+	return leaf + (decl?.type === 'class_decl' ? moduleTag(stmtHomeModule.get(decl)) : '');
+}
+
+function collectExpandoFields(
+	stmtHomeModule: Map<object, string>,
+	moduleBodies: Map<string, Module>,
+	namedImportsByModule: Map<string, Map<string, {module: string; name: string }>>
+) {
+	const accessorKeys = new Map<string, Set<string>>();
+	const pendingExtensions = new Map<string, string[] | 'dynamic'>();
+
+	// A local's declared ANNOTATION, by name: a parameter already types as its annotation, but `const p: P = {...}` types as the literal's inferred shape, its declared name gone, and only the local's name identifies the shape to grow.
+	// towasm's own local wtype comes from the annotation for exactly this reason. Not scope-precise: over-approximating adds an unused optional field, which costs a slot and breaks nothing.
+	const annots = new Map<string, Type>();
+	// Every member of a union gets the slot: the write lands on whichever one it turns out to be at runtime. A generic instantiation shares its shape's one struct, keyed by the bare name (`ensureObjectShape`); an array is `Array`'s.
+	// A structural shape (an interface, an alias, an inline object type) by its member names -- `shapeKey`, the identity `layoutTwin` merges by, so a named shape and its anonymous twin keep one layout; a class by name.
+	// A shape with no name (an inline object type) or a type parameter has nowhere to put one.
+	const noteType = (raw: Type, key: string | undefined, scope: Scope, accessor = false) => {
+		for (const member of T.unionMembers(raw, scope)) {
+			const part = member.type === 'array' || member.type === 'tuple' ? TS.RefType('Array') : member;
+			if (part.type === 'ref' && (T.isAny(part) || scope.type(part.name)?.isTypeParam))
+				continue;
+			const isClass	= part.type === 'ref' && (T.isClassRef(part, scope) || LIB_DECL_MAP.get(part.name)?.type === 'class_decl');
+			const shape		= part.type === 'object' ? part : part.type === 'ref' && !isClass ? T.resolveObjectType(part, scope) : undefined;
+			const name		= shape ? shapeKey(shape.members) : part.type === 'ref' ? classIdentity(stmtHomeModule, part, scope) : undefined;
+			if (!name)
+				continue;
+			if (accessor && key !== undefined)
+				(accessorKeys.get(name) ?? accessorKeys.set(name, new Set()).get(name)!).add(key);
+			const prior = pendingExtensions.get(name);
+			if (prior === 'dynamic')
+				continue;
+			if (key === undefined)
+				pendingExtensions.set(name, 'dynamic');
+			else if (!(shape ? shape.members.some(m => 'key' in m && m.key === key) : T.lookupMember(part, key, scope)))
+				pendingExtensions.set(name, [...new Set([...(prior ?? []), key])]);
+		}
+	};
+	// The RAW type, never `T.resolve`'s: resolving a ref expands it to its object shape and loses the NAME.
+	const note = (recv: Expr, key: string | undefined, scope: Scope, accessor = false) => {
+		const bare = unwrapAs(recv);
+		noteType((bare.type === 'identifier' ? annots.get(bare.name) : undefined) ?? checkerTypeOf(bare, scope), key, scope, accessor);
+	};
+	for (const [_, m] of moduleBodies) {
+		const modScope = m.scope as Scope;
+		if (!modScope)
+			continue;
+		// The checker stamps its scope on STATEMENTS, so the enclosing statement's scope is what types the receiver -- a parameter or a local is resolvable there and nowhere else.
+		// Tracked down the statement walk; the module scope is only the outermost fallback.
+		let scope = modScope;
+		walkerB(
+			(st, process) => {
+				const saved = scope;
+				scope = (st as unknown as { scope?: Scope }).scope ?? scope;
+				if (st.type === 'var_decl')
+					for (const d of st.declarations)
+						if (typeof d.name === 'string' && d.typeAnnotation)
+							annots.set(d.name, d.typeAnnotation);
+				const r = process(st);
+				scope = saved;
+				return r;
+			},
+			(e, process) => {
+				if (e.type === 'assign' && e.target.type === 'member') {
+					note(e.target.object, e.target.property, scope);
+				} else if (e.type === 'object') {
+					// A literal's own accessor: the shape it is built as -- where it flows, else its own type -- gets the key's companions.
+					for (const q of e.properties)
+						if ((q.type === 'get' || q.type === 'set') && typeof q.key === 'string')
+							noteType(flowSlotOf(e)?.type ?? checkerTypeOf(e, scope), q.key, scope, true);
+				} else if (isDefinePropertyCall(e) && e.arguments[0]) {
+					const desc = e.arguments[2];
+					note(e.arguments[0], e.arguments[1]?.type === 'literal' && typeof e.arguments[1].value === 'string' ? e.arguments[1].value : undefined, scope,
+						desc?.type === 'object' && desc.properties.some(q => (q.type === 'field' || q.type === 'method') && (q.key === 'get' || q.key === 'set')));
+				} else {
+					const assign = objectAssignCall(e);
+					for (const w of assign?.writes ?? [])
+						note(assign!.target, w.key, scope);
+				}
+				return process(e);
+			}).statements(m.body);
+	}
+
+	// A key written onto a receiver whose static type names no struct -- a type parameter, `any`, `object` -- lands on whatever it holds at runtime, and only its SOURCES say what that is.
+	// So the receiver is followed backwards to types that name a struct -- with function values tracked, since a stamper passed as a value (`makeRule(stampPos)`) is called through a parameter.
+	// Flow- and context-insensitive: over-approximating only adds an unused optional slot. Not followed: a function value stored into an object or array field and called from there.
+	interface Fn		{ params: (Binding | undefined)[]; returns: Site[]; declaredReturn?: Type; callers: Set<Call> }
+	interface Binding	{ param?: { fn: Fn; index: number }; fn?: Fn; values: Site[]; declared?: Type; declScope?: Scope }
+	interface Container	{ parent?: Container; names: Map<string, Binding>; moduleId: string; fn?: Fn }
+	interface Site		{ e: Expr; c: Container; scope: Scope; from?: Fn }
+	interface Call		{ callee: Site; args: (Site | undefined)[] }
+
+	const fnOf			= new Map<object, Fn>();
+	const moduleOf		= new Map<object, string>();
+	const containerOf	= new Map<string, Container>();
+	const bindings: Binding[]	= [];
+	const calls: Call[]			= [];
+	const assigns: { target: Site; value: Site }[]	= [];
+	const seeds: { s: Site; key: string }[]			= [];
+
+	const bindingIn = (c: Container, name: string): Binding => {
+		let b = c.names.get(name);
+		if (!b) {
+			c.names.set(name, b = { values: [] });
+			bindings.push(b);
+		}
+		return b;
+	};
+	const enter = (node: object, sig: TS.CallSig, c: Container, scope: Scope): Container => {
+		const contextual	= (node as { contextualType?: Type }).contextualType;
+		const fn: Fn		= { params: [], returns: [], callers: new Set(), declaredReturn: sig.returnType ?? (contextual?.type === 'function' ? contextual.returnType : undefined) };
+		fnOf.set(node, fn);
+		const inner: Container = { parent: c, names: new Map(), moduleId: c.moduleId, fn };
+		sig.params.forEach((p, index) => {
+			if (typeof p.key === 'string') {
+				const b: Binding = { param: { fn, index }, values: [], declared: p.typeAnnotation, declScope: scope };
+				inner.names.set(p.key, fn.params[index] = b);
+				bindings.push(b);
+			}
+		});
+		return inner;
+	};
+	// Some part of the receiver's own type names no struct, so its own type cannot say where the key lands.
+	const untyped = (recv: Expr, scope: Scope) => T.unionMembers(checkerTypeOf(unwrapAs(recv), scope), scope).some(m =>
+		m.type !== 'ref' || T.isAny(m) || m.name === 'object' || !!scope.type(m.name)?.isTypeParam);
+
+	for (const [moduleId, m] of moduleBodies) {
+		const modScope = m.scope as Scope;
+		if (!modScope)
+			continue;
+		let c: Container = { names: new Map(), moduleId };
+		containerOf.set(moduleId, c);
+		for (const st of m.body)
+			moduleOf.set(st.type === 'export_decl' ? st.declaration : st, moduleId);
+		let scope = modScope;
+		const site = (e: Expr): Site => ({ e, c, scope });
+		const within = (inner: Container, process: () => boolean) => {
+			const saved = c;
+			c = inner;
+			const r = process();
+			c = saved;
+			return r;
+		};
+		walkerB(
+			(st, process) => {
+				const savedScope = scope;
+				scope = (st as unknown as { scope?: Scope }).scope ?? scope;
+				let r: boolean;
+				if (st.type === 'function_decl' && st.body) {
+					const inner = enter(st, st, c, scope);
+					bindingIn(c, st.name).fn ??= fnOf.get(st);
+					r = within(inner, () => process(st));
+				} else {
+					if (st.type === 'var_decl') {
+						for (const d of st.declarations) {
+							if (typeof d.name !== 'string')
+								continue;
+							const b = bindingIn(c, d.name);
+							b.declared ??= d.typeAnnotation;
+							b.declScope ??= scope;
+							if (d.init)
+								b.values.push(site(d.init));
+						}
+					} else if (st.type === 'return' && st.argument && c.fn) {
+						c.fn.returns.push(site(st.argument));
+					}
+					r = process(st);
+				}
+				scope = savedScope;
+				return r;
+			},
+			(e, process) => {
+				if (e.type === 'arrow' || e.type === 'function') {
+					const inner = enter(e, e, c, scope);
+					const fn = fnOf.get(e)!;
+					if (e.type === 'function' && e.name)
+						inner.names.set(e.name, { fn, values: [] });
+					return within(inner, () => {
+						if (e.type === 'arrow' && !Array.isArray(e.body))
+							fn.returns.push(site(e.body));
+						return process(e);
+					});
+				}
+				if (e.type === 'call') {
+					calls.push({ callee: site(e.callee), args: e.arguments.map(a => a.type === 'spread' ? undefined : site(a)) });
+					const key = e.arguments[1];
+					if (isDefinePropertyCall(e) && e.arguments[0] && key?.type === 'literal' && typeof key.value === 'string' && untyped(e.arguments[0], scope))
+						seeds.push({ s: site(e.arguments[0]), key: key.value });
+					const assign = objectAssignCall(e);
+					if (assign && untyped(assign.target, scope))
+						for (const w of assign.writes)
+							seeds.push({ s: site(assign.target), key: w.key });
+				} else if (e.type === 'assign') {
+					if (e.target.type === 'identifier')
+						assigns.push({ target: site(e.target), value: site(e.value) });
+					else if (e.target.type === 'member' && untyped(e.target.object, scope))
+						seeds.push({ s: site(e.target.object), key: e.target.property });
+				}
+				return process(e);
+			},
+			undefined,
+			(member, process) => (member.type === 'method' || member.type === 'get' || member.type === 'set') && 'body' in member && member.body
+				? within(enter(member, member as TS.CallSig, c, scope), () => process(member))
+				: process(member)
+		).statements(m.body);
+	}
+
+	const lookup = (name: string, c: Container): Binding | undefined => {
+		for (let k: Container | undefined = c; k; k = k.parent) {
+			const b = k.names.get(name);
+			if (b)
+				return b;
+		}
+		const imported = namedImportsByModule.get(c.moduleId)?.get(name);
+		return imported && containerOf.get(imported.module)?.names.get(imported.name);
+	};
+	// An identifier, or `NS.name` through an `import * as NS`.
+	const bindingOf = (s: Site, e: Expr): Binding | undefined => {
+		if (e.type === 'identifier')
+			return lookup(e.name, s.c);
+		if (e.type === 'member' && e.object.type === 'identifier' && !lookup(e.object.name, s.c)) {
+			const decl = s.scope.namespace(e.object.name)?.decl(e.property);
+			const home = decl && moduleOf.get(decl);
+			return home !== undefined ? containerOf.get(home)?.names.get(e.property) : undefined;
+		}
+		return undefined;
+	};
+	for (const { target, value } of assigns)
+		bindingOf(target, target.e)?.values.push(value);
+
+	// The functions each parameter or local may hold -- to a fixpoint, since a parameter holds what its callers
+	// pass, and who its callers are depends on which functions each callee expression may hold.
+	const held = new Map<Binding, Set<Fn>>();
+	const fnsOf = (s: Site, seen = new Set<Expr>()): Set<Fn> => {
+		const e	= unwrapAs(s.e);
+		const out	= new Set<Fn>();
+		if (seen.has(e))
+			return out;
+		seen.add(e);
+		const add = (x: Expr) => fnsOf({ ...s, e: x }, seen).forEach(f => out.add(f));
+		if (e.type === 'arrow' || e.type === 'function') {
+			out.add(fnOf.get(e)!);
+		} else if (e.type === 'identifier' || e.type === 'member') {
+			const b = bindingOf(s, e);
+			if (b?.fn)
+				out.add(b.fn);
+			else if (b)
+				held.get(b)?.forEach(f => out.add(f));
+		} else if (e.type === 'call') {
+			for (const g of fnsOf({ ...s, e: e.callee }, seen))
+				for (const r of g.returns)
+					fnsOf(r, seen).forEach(f => out.add(f));
+		} else if (e.type === 'conditional') {
+			add(e.consequent);
+			add(e.alternate);
+		} else if (e.type === 'binary' && (e.operator === '&&' || e.operator === '||' || e.operator === '??')) {
+			add(e.left);
+			add(e.right);
+		}
+		return out;
+	};
+	for (let changed = true; changed;) {
+		changed = false;
+		const hold = (b: Binding | undefined, fs: Set<Fn>) => {
+			if (!b || b.fn || !fs.size)
+				return;
+			let set = held.get(b);
+			if (!set)
+				held.set(b, set = new Set());
+			for (const f of fs)
+				if (!set.has(f)) {
+					set.add(f);
+					changed = true;
+				}
+		};
+		for (const call of calls)
+			for (const g of fnsOf(call.callee)) {
+				if (!g.callers.has(call)) {
+					g.callers.add(call);
+					changed = true;
+				}
+				g.params.forEach((p, i) => {
+					const a = call.args[i];
+					if (a)
+						hold(p, fnsOf(a));
+				});
+			}
+		for (const b of bindings)
+			for (const v of b.values)
+				hold(b, fnsOf(v));
+	}
+
+	const reached	= new Map<string, Set<Expr>>();
+	const work		= [...seeds];
+	while (work.length) {
+		const { s, key } = work.pop()!;
+		// A cast states the type the value is used as -- which names its struct where the value's own type may not.
+		let e = s.e;
+		for (; e.type === 'as'; e = e.expression)
+			noteType(e.typeAnnotation, key, s.scope);
+		let seen = reached.get(key);
+		if (!seen)
+			reached.set(key, seen = new Set());
+		if (seen.has(e))
+			continue;
+		seen.add(e);
+		const follow = (x: Expr, from = s.from) => work.push({ s: { ...s, e: x, from }, key });
+		let followed = false;
+		const b = e.type === 'identifier' || e.type === 'member' ? bindingOf(s, e) : undefined;
+		if (b && !b.fn) {
+			if (b.declared)
+				noteType(b.declared, key, b.declScope ?? s.scope);
+			if (b.param)
+				for (const call of b.param.fn.callers) {
+					const a = call.args[b.param.index];
+					if (a) {
+						work.push({ s: a, key });
+						followed = true;
+					}
+				}
+			for (const v of b.values) {
+				work.push({ s: v, key });
+				followed = true;
+			}
+		} else if (e.type === 'call') {
+			for (const g of fnsOf({ ...s, e: e.callee }))
+				for (const r of g.returns) {
+					work.push({ s: { ...r, from: g }, key });
+					followed = true;
+				}
+		} else if (e.type === 'conditional') {
+			follow(e.consequent);
+			follow(e.alternate);
+			followed = true;
+		} else if (e.type === 'binary' && (e.operator === '&&' || e.operator === '||' || e.operator === '??')) {
+			follow(e.left);
+			follow(e.right);
+			followed = true;
+		} else if (e.type === 'object') {
+			for (const p of e.properties)
+				if (p.type === 'spread')
+					follow(p.operand, undefined);
+		}
+		if (followed)
+			continue;
+		// Nothing further to follow: the value is made here, or comes from where this analysis does not look.
+		if (s.from?.declaredReturn)
+			noteType(s.from.declaredReturn, key, s.scope);
+		noteType(checkerTypeOf(e, s.scope), key, s.scope);
+	}
+
+	return { accessorKeys, pendingExtensions };
+}
+
 // A class's `extends` operand as the type it names: `Base`, a namespace-qualified `NS.Base`, either with type arguments.
 function superClassRef(e: Expr | undefined): TS.RefType | undefined {
 	const dotted = (x: Expr): string | undefined => x.type === 'identifier' ? x.name
@@ -2070,12 +2685,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	const directSubclasses	= new Map<string, TS.Class[]>();
 	const everExtended		= new Set<string>();
 
-	// A base class's own statically-enumerable `Object.defineProperty` keys (`'dynamic'` once any isn't a literal), accumulated across every declarator in the program allocated as the extended form.
-	// Populated at each `case 'var_decl'`'s compile time (see its comment); `ensureClassExtension` reads it lazily, keyed the same bare-name way `everExtended` is.
-	const pendingExtensions = new Map<string, string[] | 'dynamic'>();
-	// `(shape or class name) -> keys` some `Object.defineProperty(x, 'k', { get })` turns into an ACCESSOR. Each gets a
-	// companion `#get:k` field holding the getter, which every read of `k` consults first (`emitFieldRead`).
-	const accessorKeys = new Map<string, Set<string>>();
 
 	// Whether any class transitively extending `className` declares its own non-static `methodName` -- decided from whole-program source (`directSubclasses`), not the lazily populated `classes` set.
 	// `emitMethodCall` uses this to skip `ensureVirtualDispatch`: with no override reachable, a direct `ensureMethod` call is already correct and optimal. Memoized per pair.
@@ -2085,7 +2694,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const key = `${classId}.${methodName}`;
 		let cached = declaredOverrideCache.get(key);
 		if (cached === undefined) {
-			cached = (directSubclasses.get(classId) ?? []).some(sub => sub.body.some(m => m.type === 'method' && m.key === methodName && !hasMod(m, 'static')) || hasDeclaredOverride(sub.name! + moduleTagOfClass(sub), methodName));
+			cached = (directSubclasses.get(classId) ?? []).some(sub => sub.body.some(m => m.type === 'method' && m.key === methodName && !hasMod(m, 'static')) || hasDeclaredOverride(sub.name! + moduleTag(stmtHomeModule.get(sub)), methodName));
 			declaredOverrideCache.set(key, cached);
 		}
 		return cached;
@@ -4071,7 +4680,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// `owner.decl.name`, not `owner.name`: `hasDeclaredOverride` is keyed by the bare declared name, while a generic
 		// instantiation's `owner.name` is a mangled composite -- which `ensureVirtualDispatch` doesn't support, so it never matches.
-		const method = !bypassVirtual && !typeArgs && owner.decl.name && hasDeclaredOverride(owner.decl.name + moduleTagOfClass(owner.decl), name) ? ensureVirtualDispatch(owner, name, ctx)
+		const method = !bypassVirtual && !typeArgs && owner.decl.name && hasDeclaredOverride(owner.decl.name + moduleTag(stmtHomeModule.get(owner.decl)), name) ? ensureVirtualDispatch(owner, name, ctx)
 			: ensureMethod(owner, name, args, ctx, typeArgs);
 		if (!method) {
 			// Not a declared method -- a closure-typed *field* called via member syntax ('this.step(v)') is a real, general
@@ -8230,22 +8839,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			: undefined;
 	}
 
-	// The expando fields `collectExpandoFields` found for this shape, appended before its struct type is finalized. `optional`, because no
-	// construction site ever supplies one: source cannot spell `#ext`, and a statically-named one (`scope`, `pos`) is only written afterwards.
-	// A field on the shape ITSELF, not a subtype: known before the type exists, so nothing is cast and every instance has the slot.
-	// A class declared outside the entry module is known by its module too, as its key is (`ensureClass`): `W.ClassInfo` and
-	// backend.ts's own `ClassInfo extends W.ClassInfo` are two classes, and a key written onto one is not the other's.
-	function moduleTagOfClass(decl: object): string {
-		const home = stmtHomeModule.get(decl);
-		return home && home !== '.' ? `@${home}` : '';
-	}
-	function classIdentity(ref: TS.RefType, scope: Scope): string {
-		const dot	= ref.name.lastIndexOf('.');
-		const leaf	= ref.name.slice(dot + 1);
-		const decl	= LIB_DECL_MAP.get(leaf) ?? (dot > 0 ? scope.lookupScope(ref.name.slice(0, dot).split('.')) : scope)?.decl(leaf);
-		return leaf + (decl?.type === 'class_decl' ? moduleTagOfClass(decl) : '');
-	}
-
 	function addExpandoFields(info: ClassInfo, name: string) {
 		for (const key of accessorKeys.get(name) ?? []) {
 			// The data slot holds nothing until a write, which a construction site with only an accessor for the key never makes.
@@ -8620,7 +9213,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			typeArgs = typeArgs?.map(t => ownsLayout(t, global) ? t : T.ANY);
 		// A class declared outside the entry module is keyed by its module too, as a shape is: `W.FunctionContext` and backend.ts's own
 		// `FunctionContext extends W.FunctionContext` are two classes.
-		const tag	= classDecl?.type === 'class_decl' ? moduleTagOfClass(classDecl) : '';
+		const tag	= classDecl?.type === 'class_decl' ? moduleTag(stmtHomeModule.get(classDecl)) : '';
 		const key	= (typeArgs?.length ? `${name}<${typeArgs.map(t => layoutArgKey(t, global)).join(',')}>` : name) + tag;
 		// A non-generic top-level class is seeded into `classes` *eagerly* (`TStoWasm`'s seeding pass), so `typeIndex === -1` means "reserved but not yet processed"
 		// -- unlike `ensureObjectShape`, which nothing pre-seeds. A generic class is never pre-seeded: only its template lives in `userGenericClassDecls`, and each
@@ -8835,7 +9428,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// The pre-scan above already fixed `thisWtype`/`typeIndex`; the ordinary struct case only patches its real field list into the placeholder registered earlier.
 		if (!returnType) {
-			addExpandoFields(info, name + moduleTagOfClass(decl));
+			addExpandoFields(info, name + moduleTag(stmtHomeModule.get(decl)));
 			types.set(info.typeIndex, {
 				final:		!everExtended.has(name),
 				supertypes: info.superClass ? [info.superClass.typeIndex] : [],
@@ -10055,586 +10648,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// which is what makes a write through a PARAMETER work: the object was allocated elsewhere and the declaration site never sees it. TS width
 	// subtyping (`Meth` IS a `Sig`) has no wasm analogue -- a struct subtype's extra fields must FOLLOW the supertype's, which no single ordering gives
 	// for unrelated shapes -- so a shape receiving a value of another type is stored as `any`, read through the same dispatch an `any` gets.
-	const openShapes = new Set<string>();
 
-	// A declared slot meeting a VALUE: an object/array literal is built AT the slot and has no layout of its own yet, so only what it holds can widen anything -- hence the descent.
-	// `erased`: an array ELEMENT slot does not survive to the literal's emit site -- `Array<T>` collapses `T` to `any` -- so the literal builds its own shape, and only then can it widen anything.
-	function noteSlot(slot: Type | undefined, value: Expr, scope: Scope, depth = 4, erased = false): void {
-		if (!slot || depth < 0)
-			return;
-		// `a = b` is `b`, and `c ? a : b` or `a ?? b` either; a `new` of the slot's own class takes the slot's type arguments, built there as a literal is.
-		if (value.type === 'assign' && !value.operator)
-			return noteSlot(slot, value.value, scope, depth, erased);
-		if (value.type === 'conditional') {
-			noteSlot(slot, value.consequent, narrow(value.test, scope, true), depth, erased);
-			return noteSlot(slot, value.alternate, narrow(value.test, scope, false), depth, erased);
-		}
-		if (value.type === 'binary' && (value.operator === '??' || value.operator === '||' || value.operator === '&&')) {
-			noteSlot(slot, value.left, scope, depth, erased);
-			return noteSlot(slot, value.right, value.operator === '??' ? scope : narrow(value.left, scope, value.operator === '&&'), depth, erased);
-		}
-		const part = T.nonNullable(slot, scope);
-		if (value.type === 'new' && value.callee.type === 'identifier' && part.type === 'ref' && (READONLY_ALIAS.get(part.name) ?? part.name) === value.callee.name)
-			return;
-		const s = resolvedShape(slot, scope);
-		if (value.type === 'object' && s.type === 'object') {
-			for (const f of value.properties) {
-				if (f.type === 'field' && typeof f.key === 'string' && f.value)
-					noteSlot(T.lookupMember(s, f.key, scope), f.value, scope, depth - 1);
-				// A SPREAD fills the same fields a written one does, from whatever its operand may be: each key of each member.
-				if (f.type === 'spread')
-					for (const m of T.unionMembers(checkerTypeOf(unwrapAs(f.operand), scope), scope))
-						for (const key of T.collectMembers(m, scope).flatMap(p => p.type === 'property' ? [T.memberKey(p.key)] : []))
-							if (key)
-								noteTypes(T.lookupMember(s, key, scope), T.lookupMember(m, key, scope), scope, depth - 1);
-			}
-			// Literal types widened first, or every `const m: M = {...}` differs from `M` by its own `key: "k"` vs `string`.
-			if (erased)
-				noteTypes(slot, T.widenLiterals(checkerTypeOf(unwrapAs(value), scope)), scope, depth);
-			return;
-		}
-		// An array literal is built as an array whatever its context, and a shape's struct is never one -- where it fits: of the overloads noted for a call, only one takes it.
-		if (value.type === 'array' && s.type === 'object' && !T.unionMembers(slot, scope).some(m => arrayPartOf(m, scope))) {
-			const built = checkerTypeOf(value, scope, true, slot);
-			if (T.isAssignable(built, slot, scope))
-				openShapes.add(openKey(slot, scope));
-			return noteTypes(slot, built, scope, depth);
-		}
-		if (value.type === 'array' && s.type === 'array') {
-			for (const el of value.elements)
-				if (el && el.type !== 'spread')
-					noteSlot(s.element, el, scope, depth - 1, true);
-			return;
-		}
-		// Typed in the slot's context, as it is built: an uncontextual `new Map` is `Map<any, any>`, and a literal may fit only in context.
-		// A call's type arguments may come from that context (`xs.find(isCtor)` as a `CallSig`), yet it returns what it was given.
-		noteTypes(slot, checkerTypeOf(unwrapAs(value), scope, true, slot), scope, depth);
-		if (unwrapAs(value).type === 'call')
-			noteTypes(slot, checkerTypeOf(unwrapAs(value), scope), scope, depth);
-	}
-	// The same question with no expression to descend: a value's TYPE meeting a slot's, member-wise and through elements.
-	function noteTypes(slot: Type | undefined, value: Type | undefined, scope: Scope, depth = 4): void {
-		if (!slot || !value || depth < 0)
-			return;
-		// A nullable slot holds its non-null part's values, and a readonly view is its container, physically.
-		const physical	= (x: Type): Type => (n => n.type === 'ref' && READONLY_ALIAS.has(n.name) ? { ...n, name: READONLY_ALIAS.get(n.name)! } : n)(T.nonNullable(x, scope));
-		const s			= resolvedShape(physical(slot), scope), v = resolvedShape(physical(value), scope);
-		if (T.typeKey(s) === T.typeKey(v))
-			return;
-		const se = T.arrayLikeElement(s), ve = T.arrayLikeElement(v);
-		if (se && ve)
-			return noteTypes(se, ve, scope, depth - 1);
-		// What a method of the value returns is what the slot's method is read as returning. Not a level deeper: the member step that reached it was.
-		// A PARAMETER is contravariant: what the slot's signature passes is what the value's own parameter has to hold, so the two
-		// swap sides. Without this a function value's parameter never meets the layouts its callers actually send it, and a slot
-		// whose argument is a different struct reaches `ensureClosureCoercionWrapper` as an unconvertible pair.
-		if (s.type === 'function' && v.type === 'function') {
-			s.params.forEach((p, i) => noteTypes(v.params[i]?.typeAnnotation, p.typeAnnotation, scope, depth - 1));
-			return noteTypes(s.returnType, v.returnType, scope, depth);
-		}
-		// Two instantiations of one generic class are distinct structs when their arguments' layouts differ, as two shapes are.
-		const instance = s.type === 'ref' && v.type === 'ref' && s.name === v.name && !!s.typeArgs?.length && T.isClassRef(s, scope);
-		if (s.type !== 'object' && !instance)
-			return;
-		if (s.type === 'object')
-			for (const m of s.members) {
-				const key = (m.type === 'property' || m.type === 'method') && T.memberKey(m.key);
-				if (key)
-					noteTypes(T.lookupMember(s, key, scope), T.lookupMember(v, key, scope), scope, depth - 1);
-			}
-		// An `any` value is the program's own promise about what it holds, kept by the `ref.cast` every read of one already
-		// emits -- widening on it would open nearly every shape, since `any` reaches everywhere.
-		if (T.isAny(v) || (v.type === 'ref' && v.name === 'unknown'))
-			return;
-		// `interface LP<T> extends P<T>` resolves to `P<T> & {...}` and is laid out OVER `P`'s struct (`ensureIntersectionShape`),
-		// a wasm subtype that needs no conversion: such a value is already what the slot holds.
-		// Only an interface's own `extends` part: a CLASS that merely satisfies the slot structurally (`Array` for `Iterable`) is a
-		// different struct, which must open the slot as before. An ARRAY-backed one is laid out over nothing -- `typeOf`'s own
-		// `arrayPartOf` branch erases it to the array, whose extras are expando slots -- so it opens the slot like any other class.
-		const overSlot = !T.isClassRef(physical(value), scope) && !arrayPartOf(v, scope)
-			&& T.flattenIntersection(T.resolveMembers(physical(value), scope), scope).some(p => p !== v && !T.isClassRef(p, scope) && T.typeKey(resolvedShape(p, scope)) === T.typeKey(s));
-		// Only a value of a genuinely different LAYOUT widens: two types that share one are already interchangeable.
-		if (!overSlot && layoutSketch(s, scope) !== layoutSketch(v, scope) && T.isAssignable(v, s, scope))
-			openShapes.add(openKey(physical(slot), scope));
-	}
-	// A generic construct signature (`new <K, V>(...) => Map<K, V>`) over the type arguments of the instance it built.
-	function instantiateConstruct(sig: TS.CallSig, built: Type): TS.CallSig {
-		const ret = sig.returnType;
-		if (!sig.typeParams?.length || ret?.type !== 'ref' || built.type !== 'ref' || !ret.typeArgs || ret.typeArgs.length !== built.typeArgs?.length)
-			return sig;
-		const map = new Map(ret.typeArgs.flatMap((a, i) => a.type === 'ref' && sig.typeParams!.some(p => p.name === a.name) ? [[a.name, built.typeArgs![i]] as const] : []));
-		if (map.size !== sig.typeParams.length)
-			return sig;
-		const sub = (p: JS.Param<Type>) => ({ ...p, typeAnnotation: p.typeAnnotation && T.substituteType(p.typeAnnotation, map) });
-		return { ...sig, typeParams: undefined, params: sig.params.map(sub), rest: sig.rest && sub(sig.rest) };
-	}
-	// A named function's parameters whose value LEAVES it -- stored, returned, or passed where no per-layout instance is compiled (a
-	// closure call) -- so an instance cannot retype them. A least fixpoint: an argument to another named function escapes only if its parameter does.
-	function escapingParams(): Map<FunctionDecl, Set<string>> {
-		const escaping	= new Map<FunctionDecl, Set<string>>();
-		const decls		= [...new Set(functionDeclByName.values())].filter(d => d.body);
-		const calleeOf	= (callee: Expr, home: string) => callee.type === 'identifier'
-			? functionDeclByName.get(homeKey(home, callee.name)) ?? (imp => imp && functionDeclByName.get(homeKey(imp.module, imp.name)))(importedFunction(callee.name, home))
-			: undefined;
-		for (let changed = true; changed; ) {
-			changed = false;
-			for (const decl of decls) {
-				const names	= new Set(decl.params.flatMap(p => typeof p.key === 'string' ? [p.key] : []));
-				const found	= escaping.get(decl) ?? new Set<string>();
-				const home	= stmtHomeModule.get(decl) ?? '.';
-				const inert	= new WeakSet<Expr>();
-				walkerB(
-					(st, process) => {
-						if (st.type === 'if' || st.type === 'while' || st.type === 'do_while' || (st.type === 'for' && st.kind === 'normal' && st.test))
-							inert.add(st.test!);
-						return process(st);
-					},
-					(e, process) => {
-						if (e.type === 'member' || e.type === 'index') {
-							inert.add(e.object);
-						} else if (e.type === 'binary' && ['===', '!==', '==', '!='].includes(e.operator)) {
-							inert.add(e.left);
-							inert.add(e.right);
-						} else if (e.type === 'unary' && (e.operator === '!' || e.operator === 'typeof')) {
-							inert.add(e.operand);
-						} else if (e.type === 'call') {
-							const callee = calleeOf(unwrapAs(e.callee), home);
-							e.arguments.forEach((a, i) => {
-								const p = callee?.params[i];
-								if (callee && p && typeof p.key === 'string' && !escaping.get(callee)?.has(p.key))
-									inert.add(a);
-							});
-						} else if (e.type === 'identifier' && names.has(e.name) && !inert.has(e) && !found.has(e.name)) {
-							found.add(e.name);
-							changed = true;
-						}
-						return process(e);
-					}).statements(decl.body!);
-				escaping.set(decl, found);
-			}
-		}
-		return escaping;
-	}
 
-	function collectOpenShapes() {
-		const escaping = escapingParams();
-		for (const [moduleId, m] of moduleBodies) {
-			const modScope = moduleScopeOf(moduleId);
-			if (!modScope)
-				continue;
-			// An imported module's own flows open the same shapes every time -- the same walk over the same stamped AST -- so what it
-			// opened is remembered and replayed. Only the ENTRY is walked afresh: it is the module that differs from call to call.
-			const remembered = moduleId === '.' ? undefined : openedByModule.get(m.body);
-			if (remembered && !VERIFY_OPEN_SHAPES) {
-				remembered.forEach(k => openShapes.add(k));
-				continue;
-			}
-			const before = new Set(openShapes);
-			let scope = modScope;
-			// A named function's declared parameter is NOT a slot: the callee is compiled per argument layout (test `structuralParam`).
-			// A literal argument is still built AS that parameter's type, so what it holds does meet that type's members.
-			const notASlot = new WeakSet<object>();
-			walkerB(
-				(st, process) => {
-					const saved = scope;
-					scope = (st as unknown as { scope?: Scope }).scope ?? scope;
-					const r = process(st);
-					scope = saved;
-					return r;
-				},
-				(e, process) => {
-					if (e.type === 'call' || e.type === 'new') {
-						const callee		= unwrapAs(e.callee);
-						const calleeDecl	= callee.type === 'identifier' ? scope.decl(callee.name)
-							: callee.type === 'member' && callee.object.type === 'identifier' ? scope.namespace(callee.object.name)?.decl(callee.property) : undefined;
-						const imported		= callee.type === 'identifier' && (!calleeDecl || calleeDecl.type === 'import') ? namedImportsByModule.get(moduleId)?.get(callee.name) : undefined;
-						const monomorphized	= calleeDecl?.type === 'function_decl' || (!!imported && functionDeclByName.has(homeKey(imported.module, imported.name)));
-						if (monomorphized) {
-							// ...except at a FUNCTION-typed parameter: `structuralParams` only ever retypes one whose argument is a
-							// different STRUCT, so a closure argument gets no instance of its own and has to meet the parameter's
-							// declared signature as written -- every layout in that signature is a slot after all.
-							const decl	= calleeDecl?.type === 'function_decl' ? calleeDecl : imported && functionDeclByName.get(homeKey(imported.module, imported.name));
-							const fnAt	= (i: number) => { const a = decl?.params[i]?.typeAnnotation; return !!a && T.resolve(scope, a).type === 'function'; };
-							const escapes = (i: number) => { const k = decl?.params[i]?.key; return typeof k === 'string' && !!escaping.get(decl!)?.has(k); };
-							e.arguments.forEach((a, i) => a.type !== 'object' && a.type !== 'array' && !fnAt(i) && !escapes(i) && notASlot.add(a));
-						// The checker stamps the overload IT chose; codegen resolves its own (`resolveOverload`), so every candidate's
-						// parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
-						// Over-approximating costs speed; missing a slot miscompiles.
-						} else {
-							const fn	= T.resolve(scope, checkerTypeOf(unwrapAs(e.callee), scope));
-							const sigs	= (fn.type === 'object' ? fn.members.filter(m => m.type === (e.type === 'new' ? 'construct' : 'call')) : [])
-								.map(sig => e.type === 'new' ? instantiateConstruct(sig as TS.CallSig, checkerTypeOf(e, scope)) : sig as TS.CallSig);
-							for (const sig of sigs.length > 1 ? sigs : []) {
-								if (!sig.rest && sig.params.length < e.arguments.length)
-									continue;
-								e.arguments.forEach((arg, i) => {
-									const declared = sig.params[i]?.typeAnnotation;
-									// A parameter written over the signature's own type parameters is no slot's type.
-									if (arg.type !== 'spread' && declared && !sig.typeParams?.some(p => T.mentionsTypeParam(declared, p.name)))
-										noteSlot(declared, arg, scope);
-								});
-							}
-						}
-					}
-					// Every flow the CHECKER accepted, stamped on the value it accepted (`checkFlow`): a declaration, an assignment,
-					// an argument, a return, a yield, a field. Enumerating them here instead left spreads, returns and generic calls out.
-					const flow = flowSlotOf(e);
-					if (flow && !notASlot.has(e))
-						noteSlot(flow.type, e, scope, 4, flow.element);
-					return process(e);
-				}).statements(m.body);
-			const opened = [...openShapes].filter(k => !before.has(k));
-			if (remembered && remembered.slice().sort().join('\n') !== opened.slice().sort().join('\n'))
-				throw `internal: '${moduleId}' opened different shapes than the compile before it (${remembered.length} then, ${opened.length} now)`;
-			if (moduleId !== '.')
-				openedByModule.set(m.body, opened);
-		}
-	}
-
-	function collectExpandoFields() {
-		// A local's declared ANNOTATION, by name: a parameter already types as its annotation, but `const p: P = {...}` types as the literal's inferred shape, its declared name gone, and only the local's name identifies the shape to grow.
-		// towasm's own local wtype comes from the annotation for exactly this reason. Not scope-precise: over-approximating adds an unused optional field, which costs a slot and breaks nothing.
-		const annots = new Map<string, Type>();
-		// Every member of a union gets the slot: the write lands on whichever one it turns out to be at runtime. A generic instantiation shares its shape's one struct, keyed by the bare name (`ensureObjectShape`); an array is `Array`'s.
-		// A structural shape (an interface, an alias, an inline object type) by its member names -- `shapeKey`, the identity `layoutTwin` merges by, so a named shape and its anonymous twin keep one layout; a class by name.
-		// A shape with no name (an inline object type) or a type parameter has nowhere to put one.
-		const noteType = (raw: Type, key: string | undefined, scope: Scope, accessor = false) => {
-			for (const member of T.unionMembers(raw, scope)) {
-				const part = member.type === 'array' || member.type === 'tuple' ? TS.RefType('Array') : member;
-				if (part.type === 'ref' && (T.isAny(part) || scope.type(part.name)?.isTypeParam))
-					continue;
-				const isClass	= part.type === 'ref' && (T.isClassRef(part, scope) || LIB_DECL_MAP.get(part.name)?.type === 'class_decl');
-				const shape		= part.type === 'object' ? part : part.type === 'ref' && !isClass ? T.resolveObjectType(part, scope) : undefined;
-				const name		= shape ? shapeKey(shape.members) : part.type === 'ref' ? classIdentity(part, scope) : undefined;
-				if (!name)
-					continue;
-				if (accessor && key !== undefined)
-					(accessorKeys.get(name) ?? accessorKeys.set(name, new Set()).get(name)!).add(key);
-				const prior = pendingExtensions.get(name);
-				if (prior === 'dynamic')
-					continue;
-				if (key === undefined)
-					pendingExtensions.set(name, 'dynamic');
-				else if (!(shape ? shape.members.some(m => 'key' in m && m.key === key) : T.lookupMember(part, key, scope)))
-					pendingExtensions.set(name, [...new Set([...(prior ?? []), key])]);
-			}
-		};
-		// The RAW type, never `T.resolve`'s: resolving a ref expands it to its object shape and loses the NAME.
-		const note = (recv: Expr, key: string | undefined, scope: Scope, accessor = false) => {
-			const bare = unwrapAs(recv);
-			noteType((bare.type === 'identifier' ? annots.get(bare.name) : undefined) ?? checkerTypeOf(bare, scope), key, scope, accessor);
-		};
-		for (const [moduleId, m] of moduleBodies) {
-			const modScope = moduleScopeOf(moduleId);
-			if (!modScope)
-				continue;
-			// The checker stamps its scope on STATEMENTS, so the enclosing statement's scope is what types the receiver -- a parameter or a local is resolvable there and nowhere else.
-			// Tracked down the statement walk; the module scope is only the outermost fallback.
-			let scope = modScope;
-			walkerB(
-				(st, process) => {
-					const saved = scope;
-					scope = (st as unknown as { scope?: Scope }).scope ?? scope;
-					if (st.type === 'var_decl')
-						for (const d of st.declarations)
-							if (typeof d.name === 'string' && d.typeAnnotation)
-								annots.set(d.name, d.typeAnnotation);
-					const r = process(st);
-					scope = saved;
-					return r;
-				},
-				(e, process) => {
-					if (e.type === 'assign' && e.target.type === 'member') {
-						note(e.target.object, e.target.property, scope);
-					} else if (e.type === 'object') {
-						// A literal's own accessor: the shape it is built as -- where it flows, else its own type -- gets the key's companions.
-						for (const q of e.properties)
-							if ((q.type === 'get' || q.type === 'set') && typeof q.key === 'string')
-								noteType(flowSlotOf(e)?.type ?? checkerTypeOf(e, scope), q.key, scope, true);
-					} else if (isDefinePropertyCall(e) && e.arguments[0]) {
-						const desc = e.arguments[2];
-						note(e.arguments[0], e.arguments[1]?.type === 'literal' && typeof e.arguments[1].value === 'string' ? e.arguments[1].value : undefined, scope,
-							desc?.type === 'object' && desc.properties.some(q => (q.type === 'field' || q.type === 'method') && (q.key === 'get' || q.key === 'set')));
-					} else {
-						const assign = objectAssignCall(e);
-						for (const w of assign?.writes ?? [])
-							note(assign!.target, w.key, scope);
-					}
-					return process(e);
-				}).statements(m.body);
-		}
-		collectReceivedExpandos(noteType);
-	}
-
-	// A key written onto a receiver whose static type names no struct -- a type parameter, `any`, `object` -- lands on whatever it holds at runtime, and only its SOURCES say what that is.
-	// So the receiver is followed backwards to types that name a struct -- with function values tracked, since a stamper passed as a value (`makeRule(stampPos)`) is called through a parameter.
-	// Flow- and context-insensitive: over-approximating only adds an unused optional slot. Not followed: a function value stored into an object or array field and called from there.
-	function collectReceivedExpandos(noteType: (t: Type, key: string, scope: Scope) => void) {
-		interface Fn		{ params: (Binding | undefined)[]; returns: Site[]; declaredReturn?: Type; callers: Set<Call> }
-		interface Binding	{ param?: { fn: Fn; index: number }; fn?: Fn; values: Site[]; declared?: Type; declScope?: Scope }
-		interface Container	{ parent?: Container; names: Map<string, Binding>; moduleId: string; fn?: Fn }
-		interface Site		{ e: Expr; c: Container; scope: Scope; from?: Fn }
-		interface Call		{ callee: Site; args: (Site | undefined)[] }
-
-		const fnOf			= new Map<object, Fn>();
-		const moduleOf		= new Map<object, string>();
-		const containerOf	= new Map<string, Container>();
-		const bindings: Binding[]	= [];
-		const calls: Call[]			= [];
-		const assigns: { target: Site; value: Site }[]	= [];
-		const seeds: { s: Site; key: string }[]			= [];
-
-		const bindingIn = (c: Container, name: string): Binding => {
-			let b = c.names.get(name);
-			if (!b) {
-				c.names.set(name, b = { values: [] });
-				bindings.push(b);
-			}
-			return b;
-		};
-		const enter = (node: object, sig: TS.CallSig, c: Container, scope: Scope): Container => {
-			const contextual	= (node as { contextualType?: Type }).contextualType;
-			const fn: Fn		= { params: [], returns: [], callers: new Set(), declaredReturn: sig.returnType ?? (contextual?.type === 'function' ? contextual.returnType : undefined) };
-			fnOf.set(node, fn);
-			const inner: Container = { parent: c, names: new Map(), moduleId: c.moduleId, fn };
-			sig.params.forEach((p, index) => {
-				if (typeof p.key === 'string') {
-					const b: Binding = { param: { fn, index }, values: [], declared: p.typeAnnotation, declScope: scope };
-					inner.names.set(p.key, fn.params[index] = b);
-					bindings.push(b);
-				}
-			});
-			return inner;
-		};
-		// Some part of the receiver's own type names no struct, so its own type cannot say where the key lands.
-		const untyped = (recv: Expr, scope: Scope) => T.unionMembers(checkerTypeOf(unwrapAs(recv), scope), scope).some(m =>
-			m.type !== 'ref' || T.isAny(m) || m.name === 'object' || !!scope.type(m.name)?.isTypeParam);
-
-		for (const [moduleId, m] of moduleBodies) {
-			const modScope = moduleScopeOf(moduleId);
-			if (!modScope)
-				continue;
-			let c: Container = { names: new Map(), moduleId };
-			containerOf.set(moduleId, c);
-			for (const st of m.body)
-				moduleOf.set(st.type === 'export_decl' ? st.declaration : st, moduleId);
-			let scope = modScope;
-			const site = (e: Expr): Site => ({ e, c, scope });
-			const within = (inner: Container, process: () => boolean) => {
-				const saved = c;
-				c = inner;
-				const r = process();
-				c = saved;
-				return r;
-			};
-			walkerB(
-				(st, process) => {
-					const savedScope = scope;
-					scope = (st as unknown as { scope?: Scope }).scope ?? scope;
-					let r: boolean;
-					if (st.type === 'function_decl' && st.body) {
-						const inner = enter(st, st, c, scope);
-						bindingIn(c, st.name).fn ??= fnOf.get(st);
-						r = within(inner, () => process(st));
-					} else {
-						if (st.type === 'var_decl') {
-							for (const d of st.declarations) {
-								if (typeof d.name !== 'string')
-									continue;
-								const b = bindingIn(c, d.name);
-								b.declared ??= d.typeAnnotation;
-								b.declScope ??= scope;
-								if (d.init)
-									b.values.push(site(d.init));
-							}
-						} else if (st.type === 'return' && st.argument && c.fn) {
-							c.fn.returns.push(site(st.argument));
-						}
-						r = process(st);
-					}
-					scope = savedScope;
-					return r;
-				},
-				(e, process) => {
-					if (e.type === 'arrow' || e.type === 'function') {
-						const inner = enter(e, e, c, scope);
-						const fn = fnOf.get(e)!;
-						if (e.type === 'function' && e.name)
-							inner.names.set(e.name, { fn, values: [] });
-						return within(inner, () => {
-							if (e.type === 'arrow' && !Array.isArray(e.body))
-								fn.returns.push(site(e.body));
-							return process(e);
-						});
-					}
-					if (e.type === 'call') {
-						calls.push({ callee: site(e.callee), args: e.arguments.map(a => a.type === 'spread' ? undefined : site(a)) });
-						const key = e.arguments[1];
-						if (isDefinePropertyCall(e) && e.arguments[0] && key?.type === 'literal' && typeof key.value === 'string' && untyped(e.arguments[0], scope))
-							seeds.push({ s: site(e.arguments[0]), key: key.value });
-						const assign = objectAssignCall(e);
-						if (assign && untyped(assign.target, scope))
-							for (const w of assign.writes)
-								seeds.push({ s: site(assign.target), key: w.key });
-					} else if (e.type === 'assign') {
-						if (e.target.type === 'identifier')
-							assigns.push({ target: site(e.target), value: site(e.value) });
-						else if (e.target.type === 'member' && untyped(e.target.object, scope))
-							seeds.push({ s: site(e.target.object), key: e.target.property });
-					}
-					return process(e);
-				},
-				undefined,
-				(member, process) => (member.type === 'method' || member.type === 'get' || member.type === 'set') && 'body' in member && member.body
-					? within(enter(member, member as TS.CallSig, c, scope), () => process(member))
-					: process(member)
-			).statements(m.body);
-		}
-
-		const lookup = (name: string, c: Container): Binding | undefined => {
-			for (let k: Container | undefined = c; k; k = k.parent) {
-				const b = k.names.get(name);
-				if (b)
-					return b;
-			}
-			const imported = namedImportsByModule.get(c.moduleId)?.get(name);
-			return imported && containerOf.get(imported.module)?.names.get(imported.name);
-		};
-		// An identifier, or `NS.name` through an `import * as NS`.
-		const bindingOf = (s: Site, e: Expr): Binding | undefined => {
-			if (e.type === 'identifier')
-				return lookup(e.name, s.c);
-			if (e.type === 'member' && e.object.type === 'identifier' && !lookup(e.object.name, s.c)) {
-				const decl = s.scope.namespace(e.object.name)?.decl(e.property);
-				const home = decl && moduleOf.get(decl);
-				return home !== undefined ? containerOf.get(home)?.names.get(e.property) : undefined;
-			}
-			return undefined;
-		};
-		for (const { target, value } of assigns)
-			bindingOf(target, target.e)?.values.push(value);
-
-		// The functions each parameter or local may hold -- to a fixpoint, since a parameter holds what its callers
-		// pass, and who its callers are depends on which functions each callee expression may hold.
-		const held = new Map<Binding, Set<Fn>>();
-		const fnsOf = (s: Site, seen = new Set<Expr>()): Set<Fn> => {
-			const e	= unwrapAs(s.e);
-			const out	= new Set<Fn>();
-			if (seen.has(e))
-				return out;
-			seen.add(e);
-			const add = (x: Expr) => fnsOf({ ...s, e: x }, seen).forEach(f => out.add(f));
-			if (e.type === 'arrow' || e.type === 'function') {
-				out.add(fnOf.get(e)!);
-			} else if (e.type === 'identifier' || e.type === 'member') {
-				const b = bindingOf(s, e);
-				if (b?.fn)
-					out.add(b.fn);
-				else if (b)
-					held.get(b)?.forEach(f => out.add(f));
-			} else if (e.type === 'call') {
-				for (const g of fnsOf({ ...s, e: e.callee }, seen))
-					for (const r of g.returns)
-						fnsOf(r, seen).forEach(f => out.add(f));
-			} else if (e.type === 'conditional') {
-				add(e.consequent);
-				add(e.alternate);
-			} else if (e.type === 'binary' && (e.operator === '&&' || e.operator === '||' || e.operator === '??')) {
-				add(e.left);
-				add(e.right);
-			}
-			return out;
-		};
-		for (let changed = true; changed;) {
-			changed = false;
-			const hold = (b: Binding | undefined, fs: Set<Fn>) => {
-				if (!b || b.fn || !fs.size)
-					return;
-				let set = held.get(b);
-				if (!set)
-					held.set(b, set = new Set());
-				for (const f of fs)
-					if (!set.has(f)) {
-						set.add(f);
-						changed = true;
-					}
-			};
-			for (const call of calls)
-				for (const g of fnsOf(call.callee)) {
-					if (!g.callers.has(call)) {
-						g.callers.add(call);
-						changed = true;
-					}
-					g.params.forEach((p, i) => {
-						const a = call.args[i];
-						if (a)
-							hold(p, fnsOf(a));
-					});
-				}
-			for (const b of bindings)
-				for (const v of b.values)
-					hold(b, fnsOf(v));
-		}
-
-		const reached	= new Map<string, Set<Expr>>();
-		const work		= [...seeds];
-		while (work.length) {
-			const { s, key } = work.pop()!;
-			// A cast states the type the value is used as -- which names its struct where the value's own type may not.
-			let e = s.e;
-			for (; e.type === 'as'; e = e.expression)
-				noteType(e.typeAnnotation, key, s.scope);
-			let seen = reached.get(key);
-			if (!seen)
-				reached.set(key, seen = new Set());
-			if (seen.has(e))
-				continue;
-			seen.add(e);
-			const follow = (x: Expr, from = s.from) => work.push({ s: { ...s, e: x, from }, key });
-			let followed = false;
-			const b = e.type === 'identifier' || e.type === 'member' ? bindingOf(s, e) : undefined;
-			if (b && !b.fn) {
-				if (b.declared)
-					noteType(b.declared, key, b.declScope ?? s.scope);
-				if (b.param)
-					for (const call of b.param.fn.callers) {
-						const a = call.args[b.param.index];
-						if (a) {
-							work.push({ s: a, key });
-							followed = true;
-						}
-					}
-				for (const v of b.values) {
-					work.push({ s: v, key });
-					followed = true;
-				}
-			} else if (e.type === 'call') {
-				for (const g of fnsOf({ ...s, e: e.callee }))
-					for (const r of g.returns) {
-						work.push({ s: { ...r, from: g }, key });
-						followed = true;
-					}
-			} else if (e.type === 'conditional') {
-				follow(e.consequent);
-				follow(e.alternate);
-				followed = true;
-			} else if (e.type === 'binary' && (e.operator === '&&' || e.operator === '||' || e.operator === '??')) {
-				follow(e.left);
-				follow(e.right);
-				followed = true;
-			} else if (e.type === 'object') {
-				for (const p of e.properties)
-					if (p.type === 'spread')
-						follow(p.operand, undefined);
-			}
-			if (followed)
-				continue;
-			// Nothing further to follow: the value is made here, or comes from where this analysis does not look.
-			if (s.from?.declaredReturn)
-				noteType(s.from.declaredReturn, key, s.scope);
-			noteType(checkerTypeOf(e, s.scope), key, s.scope);
-		}
-	}
 	// Functions are registered before the layout passes, which resolve a call to the declaration it compiles.
 	for (const [moduleId, body] of moduleBodies) {
 		for (let s of body.body) {
@@ -10650,8 +10665,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 		}
 	}
-	collectOpenShapes();
-	collectExpandoFields();
+
+	// Both read the functions just registered: which parameters escape, and where an imported call lands.
+	const openShapes = collectOpenShapes(stmtHomeModule, moduleBodies, functionDeclByName, namedImportsByModule);
+	const { accessorKeys, pendingExtensions } = collectExpandoFields(stmtHomeModule, moduleBodies, namedImportsByModule);
 
 	// Only *functions* are seeded across every module; a non-entry module's classes/scalar globals aren't yet
 	// module-scoped (`ensureClass`/`ensureGlobal` -- see `TStoWasm`'s header), so class/scalar promotion below stays entry-only.
@@ -10768,7 +10785,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (superRef) {
 			everExtended.add(superRef.name.slice(superRef.name.lastIndexOf('.') + 1));
 			// By identity, not name: `class Base extends W.Base` is not its own subclass.
-			const superId	= classIdentity(superRef, moduleScopeOf(stmtHomeModule.get(d)) ?? global);
+			const superId	= classIdentity(stmtHomeModule, superRef, moduleScopeOf(stmtHomeModule.get(d)) ?? global);
 			const list		= directSubclasses.get(superId);
 			if (list)
 				list.push(d);
