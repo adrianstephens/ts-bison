@@ -4155,6 +4155,36 @@ async function main() {
 	}
 
 	{
+		// A spread operand of type `any` (ts-parser.ts's `{type: 'class_decl', ...$[3]}`, where `$` is `WithTextPos<any[]>`):
+		// it names no keys, so the TARGET's are read off it by name at run time -- absent where it has none, and `undefined`
+		// supplies nothing at all, exactly as a real JS spread behaves.
+		const { spreadAnyPresent, spreadAnyAbsent, spreadAnyOverrides, spreadAnyUndefined } = await compile(`
+			interface Out { type: string; name: string; sup?: number; n: number }
+			function anyVal(v: number): any { return v === 1 ? { sup: 7 } : v === 2 ? { other: 1 } : v === 3 ? { n: 9 } : undefined; }
+			export function spreadAnyPresent(): number {
+				const o: Out = { type: 'c', name: 'x', ...anyVal(1), n: 5 };
+				return (o.sup ?? 0) * 10 + o.n + o.type.length;
+			}
+			export function spreadAnyAbsent(): number {
+				const o: Out = { type: 'c', name: 'x', ...anyVal(2), n: 5 };
+				return (o.sup ?? 0) * 100 + o.n * 10 + o.type.length;
+			}
+			export function spreadAnyOverrides(): number {
+				const o: Out = { type: 'c', name: 'x', n: 5, ...anyVal(3) };
+				return o.n;
+			}
+			export function spreadAnyUndefined(): number {
+				const o: Out = { type: 'c', name: 'x', ...anyVal(4), n: 5 };
+				return o.n * 10 + o.type.length;
+			}
+		`);
+		check('spread of any: a key it has wins', spreadAnyPresent(), 76);
+		check('spread of any: a key it lacks falls back', spreadAnyAbsent(), 51);
+		check('spread of any: a later spread overrides an earlier field', spreadAnyOverrides(), 9);
+		check('spread of undefined supplies nothing', spreadAnyUndefined(), 51);
+	}
+
+	{
 		// A function passed as a VALUE is called with whatever the slot's signature sends, and it gets no instance of its own
 		// (`structuralParams` retypes struct parameters only), so its own parameter shape has to open. The array-backed case is
 		// every parser's `makeRule(stampPos)`: `WithPos<any[]>` erases to the array, so a `{pos}` parameter is not laid out over it.

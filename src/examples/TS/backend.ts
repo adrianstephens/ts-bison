@@ -5639,13 +5639,20 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							const unionCls	= owners.length && owners.every((o): o is ClassInfo => !!o && o.typeIndex !== -1) ? owners : undefined;
 							const shapes	= solid.map(m => T.resolveObjectType(m, ctx.scope));
 							const dynamic	= !unionCls && solid.length && shapes.every((m): m is TS.ObjectType => !!m) ? shapes : undefined;
-							if (!unionCls && !dynamic)
+							// An `any` operand (ts-parser.ts's `{type: 'class_decl', ...$[3]}`, where `$` is `WithTextPos<any[]>`) names no keys of its
+							// own, so the TARGET's are the ones to read: a real JS spread's excess properties are never looked at anyway, and nothing
+							// else here can say what the value holds. Hence `dynamic: []` -- read by name at run time, the operand's type naming none --
+							// and always nullable, since an `any` may hold `undefined`, which supplies nothing at all.
+							const anyOperand = !unionCls && !dynamic && T.isAny(spreadT);
+							if (!unionCls && !dynamic && !anyOperand)
 								throw `object literal for '${owner.name}': a spread operand needs a known object type, got '${T.typeKey(spreadT)}'`;
 							const spreadLocal = ctx.declareLocal(`$spread$${ctx.tempCounter++}`, W.REF_ANY_NULLABLE);
 							emitSpreadOperand(p.operand, ctx, W.REF_ANY_NULLABLE);
 							ctx.emit(I.local.set(spreadLocal.index));
-							const src: FieldSource = { spreadLocal, unionCls, dynamic, nullable: solid.length < parts.length };
-							const keys = unionCls ? unionCls.flatMap(m => m.fields.map(f => f.name)) : dynamic!.flatMap(m => m.members.map(k => k.type === 'property' && T.memberKey(k.key)).filter((k): k is string => !!k));
+							const src: FieldSource = { spreadLocal, unionCls, dynamic: anyOperand ? [] : dynamic, nullable: anyOperand || solid.length < parts.length };
+							const keys = unionCls ? unionCls.flatMap(m => m.fields.map(f => f.name))
+								: anyOperand ? owner.fields.filter(f => !f.name.startsWith('#')).map(f => f.name)
+								: dynamic!.flatMap(m => m.members.map(k => k.type === 'property' && T.memberKey(k.key)).filter((k): k is string => !!k));
 							for (const name of new Set(keys))
 								addSource(name, src);
 							continue;
