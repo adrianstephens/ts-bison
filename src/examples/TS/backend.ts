@@ -9786,8 +9786,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (se && ve)
 			return noteTypes(se, ve, scope, depth - 1);
 		// What a method of the value returns is what the slot's method is read as returning. Not a level deeper: the member step that reached it was.
-		if (s.type === 'function' && v.type === 'function')
+		// A PARAMETER is contravariant: what the slot's signature passes is what the value's own parameter has to hold, so the two
+		// swap sides. Without this a function value's parameter never meets the layouts its callers actually send it, and a slot
+		// whose argument is a different struct reaches `ensureClosureCoercionWrapper` as an unconvertible pair.
+		if (s.type === 'function' && v.type === 'function') {
+			s.params.forEach((p, i) => noteTypes(v.params[i]?.typeAnnotation, p.typeAnnotation, scope, depth - 1));
 			return noteTypes(s.returnType, v.returnType, scope, depth);
+		}
 		// Two instantiations of one generic class are distinct structs when their arguments' layouts differ, as two shapes are.
 		const instance = s.type === 'ref' && v.type === 'ref' && s.name === v.name && !!s.typeArgs?.length && T.isClassRef(s, scope);
 		if (s.type !== 'object' && !instance)
@@ -9805,8 +9810,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// `interface LP<T> extends P<T>` resolves to `P<T> & {...}` and is laid out OVER `P`'s struct (`ensureIntersectionShape`),
 		// a wasm subtype that needs no conversion: such a value is already what the slot holds.
 		// Only an interface's own `extends` part: a CLASS that merely satisfies the slot structurally (`Array` for `Iterable`) is a
-		// different struct, which must open the slot as before.
-		const overSlot = !T.isClassRef(physical(value), scope)
+		// different struct, which must open the slot as before. An ARRAY-backed one is laid out over nothing -- `typeOf`'s own
+		// `arrayPartOf` branch erases it to the array, whose extras are expando slots -- so it opens the slot like any other class.
+		const overSlot = !T.isClassRef(physical(value), scope) && !arrayPartOf(v, scope)
 			&& T.flattenIntersection(T.resolveMembers(physical(value), scope), scope).some(p => p !== v && !T.isClassRef(p, scope) && T.typeKey(resolvedShape(p, scope)) === T.typeKey(s));
 		// Only a value of a genuinely different LAYOUT widens: two types that share one are already interchangeable.
 		if (!overSlot && layoutSketch(s, scope) !== layoutSketch(v, scope) && T.isAssignable(v, s, scope))
@@ -9848,7 +9854,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const imported		= callee.type === 'identifier' && (!calleeDecl || calleeDecl.type === 'import') ? namedImportsByModule.get(moduleId)?.get(callee.name) : undefined;
 						const monomorphized	= calleeDecl?.type === 'function_decl' || (!!imported && functionDeclByName.has(homeKey(imported.module, imported.name)));
 						if (monomorphized) {
-							e.arguments.forEach(a => a.type !== 'object' && a.type !== 'array' && notASlot.add(a));
+							// ...except at a FUNCTION-typed parameter: `structuralParams` only ever retypes one whose argument is a
+							// different STRUCT, so a closure argument gets no instance of its own and has to meet the parameter's
+							// declared signature as written -- every layout in that signature is a slot after all.
+							const decl	= calleeDecl?.type === 'function_decl' ? calleeDecl : imported && functionDeclByName.get(homeKey(imported.module, imported.name));
+							const fnAt	= (i: number) => { const a = decl?.params[i]?.typeAnnotation; return !!a && T.resolve(scope, a).type === 'function'; };
+							e.arguments.forEach((a, i) => a.type !== 'object' && a.type !== 'array' && !fnAt(i) && notASlot.add(a));
 						// The checker stamps the overload IT chose; codegen resolves its own (`resolveOverload`), so every candidate's
 						// parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
 						// Over-approximating costs speed; missing a slot miscompiles.

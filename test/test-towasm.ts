@@ -4155,6 +4155,32 @@ async function main() {
 	}
 
 	{
+		// A function passed as a VALUE is called with whatever the slot's signature sends, and it gets no instance of its own
+		// (`structuralParams` retypes struct parameters only), so its own parameter shape has to open. The array-backed case is
+		// every parser's `makeRule(stampPos)`: `WithPos<any[]>` erases to the array, so a `{pos}` parameter is not laid out over it.
+		const { arrayIntersectionThroughValue, widerArgThroughFunctionValue } = await compile(`
+			interface Loc { line: number; col: number }
+			type WithPos<T> = T & { pos: Loc };
+			type Stamp = (values: WithPos<any[]>) => number;
+			function readLine($: { pos: Loc }): number { return $.pos.line; }
+			function makeRule(f: Stamp): Stamp { return (values: WithPos<any[]>) => f(values); }
+			const rule = makeRule(readLine);
+			export function arrayIntersectionThroughValue(): number {
+				const vals: WithPos<any[]> = Object.assign(new Array<any>(2), { pos: { line: 4, col: 9 } });
+				return rule(vals) * 10 + vals.length;
+			}
+
+			interface Narrow { a: number }
+			interface Wide { a: number; b: number }
+			function takesNarrow(o: Narrow): number { return o.a; }
+			function apply(f: (o: Wide) => number, v: Wide): number { return f(v); }
+			export function widerArgThroughFunctionValue(): number { return apply(takesNarrow, { a: 5, b: 7 }); }
+		`);
+		check('a function value meets an array-with-extras at a {pos} parameter', arrayIntersectionThroughValue(), 42);
+		check('a function value meets a wider struct than it declares', widerArgThroughFunctionValue(), 5);
+	}
+
+	{
 		// `Object.is` is SameValue: `===` except that NaN equals itself and +0 differs from -0 -- decided at run time, since an
 		// operand is often a boxed union value (printer.ts's `Object.is(expr.value, -0)`).
 		const { objectIs } = await compile(`
