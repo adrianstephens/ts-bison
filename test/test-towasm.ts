@@ -4712,6 +4712,22 @@ async function main() {
 	}
 
 	{
+		// A reference type argument erases (`Parser<string[]>` is laid out as `Parser<any>`), so `parsePrefix` builds `{value: any, ...}`
+		// while the checker types its result `{value: string[], ...}`: two structs, no conversion (js-parser.ts's decorated parameters).
+		// The local keeps the erased layout it was given, and a read through it casts back.
+		const { erasedResult } = await compile(`
+			interface Parser<T> { parsePrefix(input: string): { value: T; consumed: number } }
+			function mk<T>(v: T): Parser<T> { return { parsePrefix: input => ({ value: v, consumed: input.length }) }; }
+			const p = mk(['a', 'bb']);
+			export function erasedResult(): number {
+				const d = p.parsePrefix('xyz');
+				return d.value.length * 10 + d.consumed + d.value[1].length * 100;
+			}
+		`);
+		check('a value read through an erased instantiation keeps its layout', erasedResult(), 223);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.

@@ -3167,7 +3167,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// Field access stays `classOf`-only (arrays/scalars have no fields), but method-call dispatch is
 	// otherwise identical across real classes, array kinds, and scalar box kinds -- all handled by `ownerFor` above.
 	function ownerOf(e: Expr, ctx: FunctionContext) {
-		return ownerFor(ctx.narrowedTypeOf(e));
+		const owner	= ownerFor(ctx.narrowedTypeOf(e));
+		// A local holding the ERASED twin of the checker's layout (`var_decl`'s `erasedTwin`) is read through what it holds.
+		const slot	= e.type === 'identifier' ? ctx.resolvedWtype(e.name) : undefined;
+		return owner?.thisWtype && slot && erasedTwin(slot, owner.thisWtype) && typeof slot === 'object' && 'ref' in slot ? classes.get(slot.ref) : owner;
 	}
 
 	// Populated by the "index space" pass below, before any body is built -- a class ref's `WasmType`
@@ -3471,7 +3474,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		coerceTop(got, ctx, result);
 	}
 
-	function emitAs(e: Expr, ctx: FunctionContext, want: W.Type): W.Type {
+	// `adoptErased`: a caller that stores what it gets (an unannotated local) takes a value read through an erased instantiation as it
+	// was built (`erasedTwin`), there being no conversion to `want`'s precise layout. Returns what it left on the stack.
+	function emitAs(e: Expr, ctx: FunctionContext, want: W.Type, adoptErased = false): W.Type {
 		// `null`/`undefined` alone (`emitExpr` has no target type to pick a heap type from) is only legal into a nullable slot,
 		// the same restriction `typeOf`'s union handling enforces -- except a non-nullable `any` target, which is what a real
 		// `void`-typed param/field/local is boxed to (`void` only ever holds `undefined` in real TS), so assigning it there is
@@ -3514,6 +3519,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				ctx.emit(I.f64.convert_i32_s);
 				got = 'f64';
 			}
+			if (adoptErased && erasedTwin(got, want))
+				return got;
 			coerceTop(got, ctx, want);
 		}
 		return want;
@@ -3698,6 +3705,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return;
 		}
 		throw `'${T.typeKey(t)}' (${W.typeKey(got)}) cannot be used as a boolean condition`;
+	}
+
+	// `got` is `want`'s layout with reference fields erased to `any`: what a value read through an erased generic instantiation is.
+	function erasedTwin(got: W.Type, want: W.Type): boolean {
+		const g = typeof got === 'object' && 'ref' in got ? classes.get(got.ref) : undefined;
+		const w = typeof want === 'object' && 'ref' in want ? classes.get(want.ref) : undefined;
+		return !!g && !!w && g !== w && g.fields.length === w.fields.length
+			&& g.fields.every((f, i) => f.name === w.fields[i].name && (W.typeEq(f.wtype, w.fields[i].wtype) || W.isAny(f.wtype)));
 	}
 
 	// `{...a, ...(c ? {k: v} : {}), ...}` is the literal either arm makes: `c ? {...a, k: v, ...} : {...a, ...}`, a spread of a plain literal
@@ -7012,14 +7027,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// and the store below goes through the same path a forward reference already took.
 							if (!ctx.lookup(d.name)?.holderInner && needsHolder(ctx, d.name))
 								declareHolder(ctx, d.name, wtype, tsType);
-							emitAs(d.init, ctx, wtype);
+							// A value read through an ERASED instantiation (`Parser<Expr[]>` is `Parser<any>`) is built with `any` where the checker's type
+							// names a reference, and no conversion reaches the precise layout; the local keeps what was built, and its reads cast back.
+							const storage = emitAs(d.init, ctx, wtype, !ctx.lookup(d.name)?.holderInner);
 							const forwardHolder = ctx.lookup(d.name);
 							if (forwardHolder?.holderInner) {
 								const scratch = ctx.temp(`$fwd$${d.name}`, wtype);
 								ctx.emit(I.local.set(scratch), I.local.get(forwardHolder.index), I.local.get(scratch));
 								ctx.emit(I.struct.set((forwardHolder.wtype as { typeIndex: number }).typeIndex, 0));
 							} else {
-								ctx.emit(I.local.set(ctx.declareValue(d.name, wtype, tsType).index));
+								ctx.emit(I.local.set(ctx.declareValue(d.name, storage, tsType).index));
 							}
 						}
 					} finally {
