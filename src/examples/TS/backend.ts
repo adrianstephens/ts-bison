@@ -3074,6 +3074,23 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// value(s) against each member's declared literal type -- the same tiebreak
 	// `matchObjectShape`/`matchObjectShapeByType` use, before structural-only guessing. Requires one literal-valued
 	// property and exactly one matching member; ambiguity falls through to `matchObjectShape`'s own (unaffected) existing behavior.
+	// The context may BE this literal's shape, with no name of its own: a field's declared type, an unannotated arrow's inferred
+	// return (`{ sig: { params, result }, typeIndex }`). Resolved by TYPE, which settles declared-vs-anonymous the same way a
+	// named target does -- `matchObjectShape` cannot, since several declared shapes may carry the same field NAMES.
+	function contextualShapeOwner(e: JS.ObjectExpr<Type>, ctx: FunctionContext): ClassInfo | undefined {
+		const target	= ctx.contextualReturn && T.nonNullable(ctx.contextualReturn, ctx.typeScope);
+		const shape		= target && T.resolveObjectType(target, ctx.typeScope);
+		if (!shape || indexSignatureValueType(shape))
+			return undefined;
+		// Only where the context accounts for every key WRITTEN here: a literal carrying more than it declares (`{...}` into a
+		// wider member, `Other` into `Sig`) is the shape that has them, not the context's. A spread's keys are its operand's.
+		const declares = new Set(shape.members.flatMap(m => (m.type === 'property' || m.type === 'method') && typeof m.key === 'string' ? [m.key] : []));
+		if (e.properties.some(p => p.type === 'spread' || typeof p.key !== 'string' || !declares.has(p.key)))
+			return undefined;
+		// Its OWN shape where several declared ones share these field names: the context is anonymous, so that is what it says.
+		return matchObjectShapeByType(shape) ?? ensureAnonObjectShape(shape);
+	}
+
 	// A literal whose CONTEXT is an index-signature type is the dynamic object `typeOf` routes one to (`Map<string, V>`). Read through
 	// the context, not `want`: an optional parameter's `Record<...> | undefined` boxes to `any`, which names no shape at all.
 	function contextualDynamicOwner(ctx: FunctionContext): ClassInfo | undefined {
@@ -5715,6 +5732,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const declared = (typeof want === 'object' && 'ref' in want ? ensureClass(want.ref) : undefined)
 					?? matchContextualUnionMember(e, ctx)
 					?? contextualDynamicOwner(ctx)
+					?? contextualShapeOwner(e, ctx)
 					?? spreadOwner(e, ctx)
 					?? matchObjectShape(e, ctx, false);
 				if (!declared) {
