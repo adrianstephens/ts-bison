@@ -44,6 +44,12 @@ export class Array<T> extends ArrayBase {
 	private data: RawArray<T>;
 
 	get length(): number		{ return this.data.length; }
+	// Truncates, or grows with the element's default -- the holes `new Array(n)` already models that way.
+	set length(n: number) {
+		const result = new RawArray<T>(n);
+		result.copyFrom(0, this.data, 0, Math.min(n, this.data.length));
+		this.data = result;
+	}
 	__get(i: i32): T			{ return this.data[i]; }
 	__set(i: i32, v: T): void	{ this.data[i] = v; }
 

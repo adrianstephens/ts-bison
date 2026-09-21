@@ -4752,6 +4752,21 @@ async function main() {
 	}
 
 	{
+		// `stack.length = 0` (lalr.ts's GLR settle): the lib `Array` had a `length` getter and no setter.
+		const { lengthWrite } = await compile(`
+			export function lengthWrite(): number {
+				const a = [1, 2, 3];
+				a.length = 1;
+				a.push(9);
+				const b: string[] = ['x', 'y'];
+				b.length = 0;
+				return a.length * 10 + a[1] + b.length * 100;
+			}
+		`);
+		check("writing an array's length truncates it", lengthWrite(), 29);
+	}
+
+	{
 		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
 		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
 		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.
