@@ -4253,6 +4253,16 @@ async function main() {
 	}
 
 	{
+		// A generic class CALLED without `new` (js-parser.ts's `holes`): `Array<undefined>(n)` names its instantiation as
+		// plainly as `new Array<undefined>(n)` does, and that path used to drop the call site's type arguments outright.
+		const { arrayAsFunction } = await compile(`
+			const holes = (n: number) => Array<undefined>(n).fill(undefined);
+			export function arrayAsFunction(): number { return holes(3).length; }
+		`);
+		check('a generic class called without new keeps its type arguments', arrayAsFunction(), 3);
+	}
+
+	{
 		// A function passed as a VALUE is called with whatever the slot's signature sends, and it gets no instance of its own
 		// (`structuralParams` retypes struct parameters only), so its own parameter shape has to open. The array-backed case is
 		// every parser's `makeRule(stampPos)`: `WithPos<any[]>` erases to the array, so a `{pos}` parameter is not laid out over it.

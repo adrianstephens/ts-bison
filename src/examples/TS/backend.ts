@@ -3931,7 +3931,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// `C(...)` where `C` names a CLASS: the primitive wrappers are called without `new`, and their constructors are
 				// the conversion (`String`'s is `return s.toString()`). Structural, not a name list -- a constructor that IGNORES
 				// its argument would silently compute the wrong value, hence the `wrapper/call` difftest cases and real constructors.
-				const cls = ensureClass(name, undefined, ctx.scope);
+				// `typeArgs`, not `undefined`: `Array<undefined>(n)` says which instantiation it wants as plainly as
+				// `new Array<undefined>(n)` does (js-parser.ts's `holes`). A generic class called with none still throws --
+				// this path has no expression node to infer from, the way `case 'new'`'s `newTypeArgs` does.
+				const cls = ensureClass(name, typeArgs, ctx.scope);
 				if (cls) {
 					const ctor = ensureCtor(cls, args, ctx);
 					emitCallArgs(`${name}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, args, ctx, ctor.resolvedParams);
