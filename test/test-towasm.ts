@@ -4278,6 +4278,25 @@ async function main() {
 	}
 
 	{
+		// A `new C(...)` whose contextual type is a UNION of instantiations (lalr.ts's
+		// `restNullable ? new Set([...firstOfRest, ...itemLA]) : firstOfRest`, typing as `Set<any> | Set<Terminal>`): both
+		// arms are one physical struct, so the member that NAMES something decides -- not whichever comes first.
+		const { unionContextual } = await compile(`
+			class Term { constructor(public name: string) {} }
+			function anyArg(): any { return [new Term('x')]; }
+			function choose(flag: boolean, a: Set<Term>): number {
+				const la = flag ? new Set(anyArg()) : a;
+				return la.size;
+			}
+			export function unionContextual(): number {
+				const a = new Set<Term>([new Term('y'), new Term('z')]);
+				return choose(true, a) * 10 + choose(false, a);
+			}
+		`);
+		check('a new whose contextual union has an any arm takes the informative one', unionContextual(), 12);
+	}
+
+	{
 		// A function passed as a VALUE is called with whatever the slot's signature sends, and it gets no instance of its own
 		// (`structuralParams` retypes struct parameters only), so its own parameter shape has to open. The array-backed case is
 		// every parser's `makeRule(stampPos)`: `WithPos<any[]>` erases to the array, so a `{pos}` parameter is not laid out over it.

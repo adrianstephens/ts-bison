@@ -2444,8 +2444,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return dest.typeArgs;
 		// Through a union, because an optional field's own read type is `C<...> | undefined` -- that still
 		// contextually types a `new C` written into it.
+		// An INFORMATIVE member first, not merely the first one: a ternary whose other arm is the real
+		// `Set<Terminal>` types as `Set<any> | Set<Terminal>` (lalr.ts's `laForClosure`), and both arms have to be
+		// one physical struct, so the member that names something is the one that decides. Same preference the
+		// `pick` below already applies per argument.
 		const argsFor = (t: Type | undefined): Type[] | undefined =>
-			t?.type === 'union'	? t.types.map(argsFor).find(a => a)
+			t?.type === 'union'	? (as => as.find(a => a && !a.every(T.isAny)) ?? as.find(a => a))(t.types.map(argsFor))
 			:	t?.type === 'ref' && t.name === name ? t.typeArgs
 			:	undefined;
 		const solved		= argsFor(checkerTypeOf(e, ctx.scope));
