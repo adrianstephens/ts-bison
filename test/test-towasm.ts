@@ -4196,6 +4196,48 @@ async function main() {
 	}
 
 	{
+		// A literal spreading a value stored as `any` -- either written `any`, or a shape that had to OPEN because it holds more
+		// than one layout (js-parser.ts's `{...decl.default, decorators: $[0]}`, `decl.default` narrowing to `ClassDecl<any>`).
+		// Nothing names a shape here, but the runtime class does, so each arm rebuilds that class with the written keys
+		// overridden. A key written BEFORE the spread is what the spread overwrites; every operand is still evaluated once, in
+		// written order.
+		const { scalarOverride, refArrOverride, order } = await compile(`
+			interface Cls<T> { name?: string; body: T; decorators?: number }
+			interface ClassDecl<T> extends Cls<T> { type: 'class_decl'; name: string }
+			interface FnDecl { type: 'fn_decl'; name: string }
+			type Decl = ClassDecl<number> | FnDecl;
+			function pick(d: Decl, n: number): Decl { return d.type === 'class_decl' ? { ...d, decorators: n } : d; }
+			export function scalarOverride(): number {
+				const d: Decl = { type: 'class_decl', name: 'C', body: 3 };
+				const r = pick(d, 7);
+				return r.type === 'class_decl' ? (r.decorators ?? 0) * 100 + r.body * 10 + r.name.length : 0;
+			}
+
+			interface E { k: number }
+			interface Holder { name: string; decorators?: E[] }
+			function anyHolder(): any { const c: Holder = { name: 'C' }; return c; }
+			function anyDecs(): any { const d: E[] = [{ k: 7 }]; return d; }
+			export function refArrOverride(): number {
+				const r: any = { ...anyHolder(), decorators: anyDecs() };
+				return r.decorators.length * 10 + r.name.length;
+			}
+
+			interface Rec { a: number; b: number; log: number }
+			let seq = 0;
+			function bump(): number { seq = seq + 1; return seq; }
+			function anyRec(): any { const r: Rec = { a: 0, b: 0, log: 0 }; return r; }
+			export function order(): number {
+				seq = 0;
+				const r: any = { a: bump(), ...anyRec(), b: bump() };
+				return r.a * 1000 + r.b * 100 + r.log * 10 + seq;
+			}
+		`);
+		check('a literal spreading an open shape rebuilds the runtime class', scalarOverride(), 731);
+		check('a written key overrides the spread it follows', refArrOverride(), 11);
+		check('a written key BEFORE the spread is overwritten by it, and both still run', order(), 202);
+	}
+
+	{
 		// A function passed as a VALUE is called with whatever the slot's signature sends, and it gets no instance of its own
 		// (`structuralParams` retypes struct parameters only), so its own parameter shape has to open. The array-backed case is
 		// every parser's `makeRule(stampPos)`: `WithPos<any[]>` erases to the array, so a `{pos}` parameter is not laid out over it.

@@ -1760,6 +1760,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	const anyFieldFuncs		= new Map<string, FuncInfo>();
 	const anyFieldWriteFuncs = new Map<string, FuncInfo>();
 	const anyEntriesFuncs	= new Map<string, FuncInfo>();
+	// `ensureAnySpreadClone`'s own cache -- keyed by the written keys and the spread's position among them, which is
+	// all a cloner's own body depends on.
+	const anySpreadCloneFuncs = new Map<string, FuncInfo>();
 	// `ensureUnionFieldDispatch`'s own cache -- keyed by field name + the exact, bounded member set (not "every
 	// class ever reached" like `anyDispatchFuncs`), so a union's field access can't succeed via an unrelated class.
 	const unionFieldDispatchFuncs = new Map<string, FuncInfo>();
@@ -2471,6 +2474,89 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return parts.every(m => ['object', 'intersection'].includes(T.resolveMembers(m, ctx.scope).type)) && !members.some(m => m.type === 'index')
 			? [...new Set(members.flatMap(m => m.type === 'property' ? [T.memberKey(m.key)] : []))].filter((k): k is string => !!k)
 			: undefined;
+	}
+
+	// `{...x, k: v}` where `x` is `any` (js-parser.ts's `{...decl, default: {...}}`, `decl` being `$[2]` off a
+	// `WithTextPos<any[]>`): TS types the whole literal `any` too, so nothing here names a shape -- but the runtime CLASS
+	// does, so this is the same `ref.test` cascade every other `any` dispatch is, in `ensureAnySpreadClone`.
+	function emitAnySpreadClone(e: JS.ObjectExpr<Type>, ctx: FunctionContext): W.Type | undefined {
+		const spreads	= e.properties.flatMap(p => p.type === 'spread' ? [p] : []);
+		const written	= e.properties.flatMap(p => p.type === 'field' && typeof p.key === 'string' && p.value ? [{ key: p.key, value: p.value }] : []);
+		// The PHYSICAL type decides, not the written one: a genuinely `any` operand and one whose shape is OPEN
+		// (`openShapes` -- it holds more than one layout, so it is stored as `any` too) are the same value here, and in
+		// both the runtime class is the only thing that knows what to rebuild.
+		const operand = spreads.length === 1 && typeOf(ctx.narrowedTypeOf(spreads[0].operand));
+		if (!operand || !W.isAny(operand) || written.length + 1 !== e.properties.length)
+			return undefined;
+		// Every operand in WRITTEN order and each exactly once, as JS evaluates them -- the spread first only if it is written first.
+		for (const p of e.properties) {
+			if (p.type === 'spread')
+				emitAs(p.operand, ctx, W.REF_ANY);
+			else if (p.type === 'field' && p.value)
+				emitAs(p.value, ctx, W.REF_ANY_NULLABLE);
+		}
+		// The arguments are on the stack in written order; the dispatcher declares them in that same order.
+		ctx.emit(I.call(ensureAnySpreadClone(e.properties.map(p => p.type === 'spread' ? undefined : p.type === 'field' && typeof p.key === 'string' ? p.key : undefined)).funcIndex));
+		return W.REF_ANY;
+	}
+
+	// One shared cloner per written-key list (`undefined` marks the spread's own position, so the parameter order matches the
+	// call site's evaluation order). Each arm rebuilds the class the value turns out to be, with the written keys overridden and
+	// every other field carried across -- which is what a spread means. Built on the LATE worklist: the candidate set is "every
+	// class that can hold these keys", which only the finished `classes` map knows, exactly as `ensureAnyField` scans it.
+	function ensureAnySpreadClone(slots: (string | undefined)[]): FuncInfo {
+		const key		= slots.map(k => k ?? '...').join(',');
+		const existing	= anySpreadCloneFuncs.get(key);
+		if (existing)
+			return existing;
+		const params	= slots.map(k => k === undefined ? W.REF_ANY : W.REF_ANY_NULLABLE);
+		const { funcIndex, typeIndex } = types.func(toParams2(slots.map((k, i) => ({ key: k ?? '$src', wtype: params[i], tsType: T.ANY }))), toResults(W.REF_ANY));
+		const info: FuncInfo = { params, result: W.REF_ANY, funcIndex, typeIndex };
+		anySpreadCloneFuncs.set(key, info);
+		funcs.set(`<any spread>.${key}`, info);
+
+		lateWorklist.push(() => {
+			const dctx	= new FunctionContext(`spread_${key.replace(/[^A-Za-z0-9]+/g, '_')}`, new Scope(libGlobal), plainReturn(W.REF_ANY), undefined);
+			const locals = slots.map((k, i) => dctx.declareLocal(k === undefined ? '$src' : `$val$${i}`, params[i]));
+			// Only a key written AFTER the spread overrides it -- one written before is what the spread overwrites, so it comes
+			// off the source like any other field. Both are still evaluated at the call site, in written order, as JS does.
+			const spreadAt	= slots.indexOf(undefined);
+			const src		= locals[spreadAt];
+			const vals		= new Map(slots.flatMap((k, i) => k !== undefined && i > spreadAt ? [[k, locals[i]] as const] : []));
+			const written	= slots.flatMap(k => k === undefined ? [] : [k]);
+			const candidates = [...new Map([...classes.values()]
+				.filter(c => c.typeIndex !== -1 && written.every(w => c.fieldIndex.has(w)))
+				.map(c => [c.typeIndex, c] as const)).values()];
+			if (!candidates.length)
+				throw `no reachable class can hold every key of '{...${written.map(w => `, ${w}`).join('')}}' -- a spread of an 'any' rebuilds the class the value turns out to be`;
+			const arm = (i: number): void => {
+				// A value of no candidate class cannot be rebuilt as one, and answering with some other shape would be worse than stopping.
+				if (i >= candidates.length)
+					return void dctx.emit(I.unreachable);
+				const cls = candidates[i];
+				dctx.emit(I.local.get(src.index), I.ref.test(cls.typeIndex));
+				dctx.emitIf(toValType(W.REF_ANY), () => {
+					for (const f of cls.fields) {
+						const val = vals.get(f.name);
+						if (val) {
+							dctx.emit(I.local.get(val.index));
+							coerceTop(W.REF_ANY_NULLABLE, dctx, f.wtype);
+						} else if (f.name.startsWith('#')) {
+							// A spread copies VALUES, so an accessor companion never carries over -- the field's own read already called it.
+							dctx.emitDefaultValue(f.wtype, types, toValType);
+						} else {
+							dctx.emit(I.local.get(src.index), I.ref.cast(cls.typeIndex));
+							emitFieldRead(cls, cls.fieldIndex.get(f.name)!, dctx);
+						}
+					}
+					dctx.emit(I.struct.new(cls.typeIndex));
+					coerceTop(cls.thisWtype!, dctx, W.REF_ANY);
+				}, () => arm(i + 1));
+			};
+			arm(0);
+			info.body = dctx.toFuncBody(locals.length, toValType);
+		});
+		return info;
 	}
 
 	// A literal whose SHAPE is a runtime fact: a spread of a union (`{ ...e }`, `e: Expr`), or a written discriminant
@@ -5540,8 +5626,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						return variants;
 				}
 				const owner = declared ?? matchObjectShape(e, ctx);
-				if (!owner)
+				if (!owner) {
+					// No shape is knowable here, but a spread of an `any` still has one at RUNTIME.
+					const cloned = emitAnySpreadClone(e, ctx);
+					if (cloned)
+						return cloned;
 					throw "an object literal needs a known target type (e.g. a 'const x: Point = {...}' with a plain 'type Point = {...}' alias) -- not supported here";
+				}
 
 				// A dynamic object -- this literal's target type was a structural index signature, `{[k: string]: V}`, routed to `Map<string, V>` by `indexSignatureValueType` --
 				// constructs via the real constructor plus one `.set(key, value)` call per property, not struct-field assignment: no fixed fields to assign at all, the whole point
