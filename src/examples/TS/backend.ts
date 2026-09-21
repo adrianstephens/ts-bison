@@ -1810,9 +1810,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	};
 	// A hit on `name` that belongs to a DIFFERENT declaration of that name. Only a real type name can say so:
 	// `ensureClass` is also asked for a shape by its own key (`want.ref`), which names no declaration at all.
+	// A CLASS is compared only where the caller names a scope: a bare lookup (a shared dispatch reading `thisTsType`) means the
+	// entry module no more than any other.
+	const classEntries = new Map<ClassInfo, unknown>();
 	const otherDeclaration = (info: ClassInfo, name: string, declScope?: Scope): boolean => {
-		const asked = shapeEntries.has(info) ? (declScope ?? global).type(name) : undefined;
-		return !!asked && shapeEntries.get(info) !== asked;
+		const own	= shapeEntries.get(info) ?? (declScope ? classEntries.get(info) : undefined);
+		const asked	= own && (declScope ?? global).type(name);
+		return !!asked && asked !== own;
 	};
 	const data				= new W.DataSection;
 	const globals			= new Map<string, Global>;
@@ -8551,15 +8555,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 			// `thisTsType` must be a real reference to this class -- the ref itself carries the real name and type arguments, not the mangled composite cache key,
 			// or `this.length`/`this[i]` can't resolve (`T.lookupMember` silently falls back to `any`).
-			info = new ClassInfo(key, -1, decl, TS.RefType(name, typeArgs));
+			const home = moduleScopeOf(homeModule);
+			info = new ClassInfo(key, -1, decl, { ...TS.RefType(name, typeArgs), declScope: home ?? declScope });
 			info.declScope		= declScope;
 			info.homeModule		= homeModule;
 			info.instantiation	= generic;
 			classes.set(key, info);
 			// Known by its declaration, as a shape is: another module's same-named interface (`Predicate`) must not take this class.
-			const entry = moduleScopeOf(homeModule)?.type(name);
+			const entry = home?.type(name);
 			if (entry)
-				shapeEntries.set(info, entry);
+				classEntries.set(info, entry);
 		}
 
 		const decl = info.decl;
@@ -10543,7 +10548,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					classes.set(s.name, info);
 					const entry = moduleScopeOf('.')?.type(s.name);
 					if (entry)
-						shapeEntries.set(info, entry);
+						classEntries.set(info, entry);
 				}
 			} else if (s.type === 'var_decl' && s.kind !== 'var') {
 				for (const d of s.declarations) {
