@@ -9551,36 +9551,65 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		funcs.set(`<any dispatch>.${key}`, info);
 		lateWorklist.push(() => {
 			// A candidate whose result cannot become what the call wants is never the one a correct program calls.
-			const candidates = findAnyDispatchCandidates(name, argTs, ctx).filter(c => want === 'void' || fits(c.funcInfo.result, want));
-			if (!candidates.length)
+			const methods = findAnyDispatchCandidates(name, argTs, ctx).filter(c => want === 'void' || fits(c.funcInfo.result, want));
+			// A method written in an object literal (or a class's arrow field) is a closure held in a field of that name.
+			const held = [...classes.values()].flatMap(cls => {
+				const idx	= cls.fieldIndex.get(name);
+				const wt	= idx === undefined || cls.typeIndex === -1 || methods.some(m => m.heapType === cls.typeIndex) ? undefined : cls.fields[idx].wtype;
+				if (!wt || typeof wt === 'string' || !('closure' in wt))
+					return [];
+				const sig	= closureSigOf(wt);
+				return (sig.hasRest || sig.params.length >= argTs.length) && (want === 'void' || fits(sig.result, want)) ? [{ cls, idx: idx!, wt, sig }] : [];
+			});
+			if (!methods.length && !held.length)
 				throw `no reachable class (or 'number'/'boolean'/'string'/array) declares a '${name}' callable with ${argTs.length} such argument(s) -- a dynamic dispatch on 'any' needs at least one real candidate`;
 			const dctx = new FunctionContext(key, new Scope(libGlobal), plainReturn(want), undefined);
 			const recv = dctx.declareLocal('$recv', W.REF_ANY);
 			const argLocals = argWtypes.map((w, i) => dctx.declareLocal(`$arg$${i}`, w));
+			const pushArgs = (params: W.Type[], missing: (j: number) => void) => params.forEach((p, j) => {
+				if (j < argLocals.length) {
+					dctx.emit(I.local.get(argLocals[j].index));
+					coerceTop(argWtypes[j], dctx, p);
+				} else {
+					missing(j);
+				}
+			});
+			const arms: { heapType: number; call: () => void }[] = [
+				...methods.map(c => ({ heapType: c.heapType, call: () => {
+					if (c.isBoxedScalar)
+						dctx.emit(I.struct.get(c.heapType, 0));
+					// A trailing parameter the call leaves out takes its default (an optional one's implicit `undefined`).
+					pushArgs(c.funcInfo.params, j => {
+						const d = c.funcInfo.defaults?.[j];
+						if (!d)
+							throw `'${name}' needs more than ${argLocals.length} argument(s)`;
+						emitAs(d, dctx, c.funcInfo.params[j]);
+					});
+					dctx.emit(I.call(c.funcInfo.funcIndex));
+					coerceTop(c.funcInfo.result, dctx, want);
+				} })),
+				...held.map(({ cls, idx, wt, sig }) => ({ heapType: cls.typeIndex, call: () => {
+					const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
+					const closure = dctx.temp(`$closure$${dctx.tempCounter++}`, { ...wt, nullable: false });
+					dctx.emit(I.struct.get(cls.typeIndex, idx));
+					coerceTop(wt, dctx, { ...wt, nullable: false });
+					dctx.emit(I.local.tee(closure), I.struct.get(structTypeIndex, 1));
+					pushArgs(sig.params, j => emitAs(Identifier('undefined'), dctx, sig.params[j]));
+					dctx.emit(I.local.get(closure), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
+					if (want === 'void' && sig.result !== 'void')
+						dctx.emit(I.drop);
+					else
+						coerceTop(sig.result, dctx, want);
+				} })),
+			];
 
 			function buildArm(i: number): wasm.Instr[] {
-				if (i >= candidates.length)
+				if (i >= arms.length)
 					return [I.unreachable];
-				const c = candidates[i];
-				dctx.emit(I.local.get(recv.index), I.ref.test(c.heapType));
+				dctx.emit(I.local.get(recv.index), I.ref.test(arms[i].heapType));
 				const _cond = dctx.swapOut();
-				dctx.emit(I.local.get(recv.index), I.ref.cast(c.heapType));
-				if (c.isBoxedScalar)
-					dctx.emit(I.struct.get(c.heapType, 0));
-				c.funcInfo.params.forEach((p, j) => {
-					if (j < argLocals.length) {
-						dctx.emit(I.local.get(argLocals[j].index));
-						coerceTop(argWtypes[j], dctx, p);
-						return;
-					}
-					// A trailing parameter the call leaves out takes its default (an optional one's implicit `undefined`).
-					const d = c.funcInfo.defaults?.[j];
-					if (!d)
-						throw `'${name}' needs more than ${argLocals.length} argument(s)`;
-					emitAs(d, dctx, p);
-				});
-				dctx.emit(I.call(c.funcInfo.funcIndex));
-				coerceTop(c.funcInfo.result, dctx, want);
+				dctx.emit(I.local.get(recv.index), I.ref.cast(arms[i].heapType));
+				arms[i].call();
 				return [..._cond, I.if(want === 'void' ? undefined : toValType(want), dctx.swapOut(), buildArm(i + 1))];
 			}
 
@@ -9944,7 +9973,56 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const sub = (p: JS.Param<Type>) => ({ ...p, typeAnnotation: p.typeAnnotation && T.substituteType(p.typeAnnotation, map) });
 		return { ...sig, typeParams: undefined, params: sig.params.map(sub), rest: sig.rest && sub(sig.rest) };
 	}
+	// A named function's parameters whose value LEAVES it -- stored, returned, or passed where no per-layout instance is compiled (a
+	// closure call) -- so an instance cannot retype them. A least fixpoint: an argument to another named function escapes only if its parameter does.
+	function escapingParams(): Map<FunctionDecl, Set<string>> {
+		const escaping	= new Map<FunctionDecl, Set<string>>();
+		const decls		= [...new Set(functionDeclByName.values())].filter(d => d.body);
+		const calleeOf	= (callee: Expr, home: string) => callee.type === 'identifier'
+			? functionDeclByName.get(homeKey(home, callee.name)) ?? (imp => imp && functionDeclByName.get(homeKey(imp.module, imp.name)))(importedFunction(callee.name, home))
+			: undefined;
+		for (let changed = true; changed; ) {
+			changed = false;
+			for (const decl of decls) {
+				const names	= new Set(decl.params.flatMap(p => typeof p.key === 'string' ? [p.key] : []));
+				const found	= escaping.get(decl) ?? new Set<string>();
+				const home	= stmtHomeModule.get(decl) ?? '.';
+				const inert	= new WeakSet<Expr>();
+				walkerB(
+					(st, process) => {
+						if (st.type === 'if' || st.type === 'while' || st.type === 'do_while' || (st.type === 'for' && st.kind === 'normal' && st.test))
+							inert.add(st.test!);
+						return process(st);
+					},
+					(e, process) => {
+						if (e.type === 'member' || e.type === 'index') {
+							inert.add(e.object);
+						} else if (e.type === 'binary' && ['===', '!==', '==', '!='].includes(e.operator)) {
+							inert.add(e.left);
+							inert.add(e.right);
+						} else if (e.type === 'unary' && (e.operator === '!' || e.operator === 'typeof')) {
+							inert.add(e.operand);
+						} else if (e.type === 'call') {
+							const callee = calleeOf(unwrapAs(e.callee), home);
+							e.arguments.forEach((a, i) => {
+								const p = callee?.params[i];
+								if (callee && p && typeof p.key === 'string' && !escaping.get(callee)?.has(p.key))
+									inert.add(a);
+							});
+						} else if (e.type === 'identifier' && names.has(e.name) && !inert.has(e) && !found.has(e.name)) {
+							found.add(e.name);
+							changed = true;
+						}
+						return process(e);
+					}).statements(decl.body!);
+				escaping.set(decl, found);
+			}
+		}
+		return escaping;
+	}
+
 	function collectOpenShapes() {
+		const escaping = escapingParams();
 		for (const [moduleId, m] of moduleBodies) {
 			const modScope = moduleScopeOf(moduleId);
 			if (!modScope)
@@ -9974,7 +10052,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// declared signature as written -- every layout in that signature is a slot after all.
 							const decl	= calleeDecl?.type === 'function_decl' ? calleeDecl : imported && functionDeclByName.get(homeKey(imported.module, imported.name));
 							const fnAt	= (i: number) => { const a = decl?.params[i]?.typeAnnotation; return !!a && T.resolve(scope, a).type === 'function'; };
-							e.arguments.forEach((a, i) => a.type !== 'object' && a.type !== 'array' && !fnAt(i) && notASlot.add(a));
+							const escapes = (i: number) => { const k = decl?.params[i]?.key; return typeof k === 'string' && !!escaping.get(decl!)?.has(k); };
+							e.arguments.forEach((a, i) => a.type !== 'object' && a.type !== 'array' && !fnAt(i) && !escapes(i) && notASlot.add(a));
 						// The checker stamps the overload IT chose; codegen resolves its own (`resolveOverload`), so every candidate's
 						// parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
 						// Over-approximating costs speed; missing a slot miscompiles.
@@ -10343,6 +10422,21 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			noteType(checkerTypeOf(e, s.scope), key, s.scope);
 		}
 	}
+	// Functions are registered before the layout passes, which resolve a call to the declaration it compiles.
+	for (const [moduleId, body] of moduleBodies) {
+		for (let s of body.body) {
+			if (s.type === 'export_decl')
+				s = s.declaration;
+			stmtHomeModule.set(s, moduleId);
+			if (s.type === 'function_decl' && s.body) {
+				functionDeclByName.set(homeKey(moduleId, s.name), s);
+			} else if (s.type === 'var_decl' && s.kind === 'const') {
+				for (const d of s.declarations)
+					if (typeof d.name === 'string' && d.init && !d.typeAnnotation && (d.init.type === 'arrow' || d.init.type === 'function'))
+						functionDeclByName.set(homeKey(moduleId, d.name), arrowOrFunctionToDecl(d.name, d.init));
+			}
+		}
+	}
 	collectOpenShapes();
 	collectExpandoFields();
 
@@ -10352,10 +10446,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		for (let s of body.body) {
 			if (s.type === 'export_decl')
 				s = s.declaration;
-			stmtHomeModule.set(s, moduleId);
-			if (s.type === 'function_decl' && s.body) {
-				functionDeclByName.set(homeKey(moduleId, s.name), s);
-			} else if (s.type === 'enum_decl') {
+			if (s.type === 'enum_decl') {
 				// Same numbering rule the checker's own `hoist` uses: an implicit member continues from
 				// the previous explicit one, a string member has no successor to continue from.
 				let next = 0;
@@ -10383,7 +10474,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// non-exported module-level `const` (js-parser.ts's `import_attributes`) resolved nowhere; keyed per module.
 					topLevelVars.set(homeKey(moduleId, d.name), { stmt: s, d });
 					if (s.kind === 'const' && !d.typeAnnotation && (d.init.type === 'arrow' || d.init.type === 'function')) {
-						functionDeclByName.set(homeKey(moduleId, d.name), arrowOrFunctionToDecl(d.name, d.init));
 						if (moduleId === '.')
 							promotedConsts.add(d.name);
 					} else if (moduleId === '.') {

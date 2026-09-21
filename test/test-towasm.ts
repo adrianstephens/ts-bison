@@ -4589,6 +4589,33 @@ async function main() {
 	}
 
 	{
+		// A struct parameter was specialized per argument layout even when its value LEFT the callee -- here into a closure call,
+		// which no instance covers -- so the instance had the literal's struct where the closure wanted `Lexer` (lalr.ts's
+		// `makeLexer`). Such a parameter is an ordinary slot: the second layout opens `Lexer`, read through `any` dispatch,
+		// which now also reaches a method held in a field (a literal's method, a class's arrow field).
+		const { escapingParam, fieldMethodsThroughAny } = await compile(`
+			interface Lexer { offset: number; prev?: string; next(): number }
+			type Recover = (s: Lexer) => number;
+			function run(stream: Lexer, recover: Recover): number { stream.next(); return recover(stream) + stream.offset; }
+			export function escapingParam(): number {
+				const mk = () => ({ offset: 0, next() { return ++this.offset; } });
+				const s = mk();
+				return run(s, l => l.offset * 10) * 100 + s.offset;
+			}
+			interface L { n: number; f(k: number): number }
+			class C { m = 5; g = (k: number) => this.m * k; }
+			export function fieldMethodsThroughAny(): number {
+				const a: L = { n: 1, f(k) { return this.n + k; } };
+				const o: any = a;
+				const c: any = new C();
+				return o.f(10) * 100 + c.g(2);
+			}
+		`);
+		check('a struct parameter that escapes its callee is not specialized per layout', escapingParam(), 1101);
+		check("a method held in a field is reached through 'any'", fieldMethodsThroughAny(), 1110);
+	}
+
+	{
 		// Every parser's `makeRule(stampPos)`, which lives in an IMPORTED module -- and an imported module is only ever checked
 		// MUTED, so the argument's flow into the parameter has to be stamped on a muted walk too. Without the stamp the slot
 		// never opens and the function value reaches codegen as `Array<any>` against an unrelated `{pos}` struct.
