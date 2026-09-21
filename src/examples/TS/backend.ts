@@ -1267,6 +1267,11 @@ function genericKey(name: string, typeParams: readonly TS.TypeParam[], map: Map<
 	return layoutKey(name, typeParams.map(p => map.get(p.name)!), scope);
 }
 
+// What each imported module's own flows open (`collectOpenShapes`), by its body: the same walk over the same stamped AST, so a
+// later compile in the same process replays it instead of repeating it. `DBG_VERIFYSHAPES=1` walks anyway and checks it matches.
+const openedByModule		= new WeakMap<object, string[]>();
+const VERIFY_OPEN_SHAPES	= !!process.env.DBG_VERIFYSHAPES;
+
 // A class's `extends` operand as the type it names: `Base`, a namespace-qualified `NS.Base`, either with type arguments.
 function superClassRef(e: Expr | undefined): TS.RefType | undefined {
 	const dotted = (x: Expr): string | undefined => x.type === 'identifier' ? x.name
@@ -4066,6 +4071,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				ctx.emit(I.local.get(scratch.index), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
 				return sig.result;
 			}
+			if (process.env.MDBG)
+				console.error('MDBG', name, 'owner', owner.name, new Error().stack!.split('\n').slice(2, 8).join('\n'));
 			throw `unknown method '${name}' on ${owner.name}`;
 		}
 		emitCallArgs(name, method.params, method.defaults, !!method.hasRest, args, ctx, method.resolvedParams);
@@ -6721,6 +6728,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							return emitCall(name, e.arguments, ctx);
 					}
 					const owner = ownerOf(obj, ctx);
+					if (process.env.MDBG && owner)
+						console.error('MDBG2', T.exprKey(obj), '| owner', owner.name, '| narrowed', T.typeKey(ctx.narrowedTypeOf(obj)).slice(0, 80), '| slot', T.typeKey(checkerTypeOf(obj, ctx.scope)).slice(0, 80), '| stmt', ctx.stmtScope ? T.typeKey(checkerTypeOf(obj, ctx.stmtScope)).slice(0, 80) : 'none');
 					if (!owner) {
 						// A real union receiver -- the sibling of `case 'member'`'s own union FIELD dispatch, same `ref.test` cascade but
 						// calling each member's method. Emitted inline rather than as a shared dispatcher (`ensureUnionFieldDispatch`)
@@ -10195,6 +10204,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const modScope = moduleScopeOf(moduleId);
 			if (!modScope)
 				continue;
+			// An imported module's own flows open the same shapes every time -- the same walk over the same stamped AST -- so what it
+			// opened is remembered and replayed. Only the ENTRY is walked afresh: it is the module that differs from call to call.
+			const remembered = moduleId === '.' ? undefined : openedByModule.get(m.body);
+			if (remembered && !VERIFY_OPEN_SHAPES) {
+				remembered.forEach(k => openShapes.add(k));
+				continue;
+			}
+			const before = new Set(openShapes);
 			let scope = modScope;
 			// A named function's declared parameter is NOT a slot: the callee is compiled per argument layout (test `structuralParam`).
 			// A literal argument is still built AS that parameter's type, so what it holds does meet that type's members.
@@ -10248,6 +10265,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						noteSlot(flow.type, e, scope, 4, flow.element);
 					return process(e);
 				}).statements(m.body);
+			const opened = [...openShapes].filter(k => !before.has(k));
+			if (remembered && remembered.slice().sort().join('\n') !== opened.slice().sort().join('\n'))
+				throw `internal: '${moduleId}' opened different shapes than the compile before it (${remembered.length} then, ${opened.length} now)`;
+			if (moduleId !== '.')
+				openedByModule.set(m.body, opened);
 		}
 	}
 
