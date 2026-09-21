@@ -240,6 +240,8 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a rest parameter of tuple-or-array type infers from its arguments', 'interface R<T> { a?: (x: number) => T } declare function rule<T>(action: (x: number) => T): R<T>; declare function rules<T>(...alts: [(self: () => R<T>[]) => R<T>[]] | R<T>[]): R<T>[]; const q: string = rules(rule(x => ({ p: 1 })), rule(x => ({ p: 2 })));', [NOT_ASSIGNABLE('R<{\n  p: number\n}>[]', 'string')]],
 	// A resolution cut short by the depth limit answers `any` for THAT call; cached, every alias it passed through stayed `any`.
 	['a type resolved past the depth limit is not cached as any', 'type A0 = A1; type A1 = A2; type A2 = A3; type A3 = A4; type A4 = A5; type A5 = A6; type A6 = A7; type A7 = A8; type A8 = A9; type A9 = A10; type A10 = A11; type A11 = A12; type A12 = { x: number }; const b: A0 = { x: 1 }; const q: A9 = { x: "s" };', ["is not assignable to type 'A9'"]],
+	// A NUMBER index signature infers from an array's elements and a primitive's boxed interface (`String`), as tsc does: `Array.from(xs, f)` was `any[]`.
+	['a number index signature infers from an array or a string', 'interface AL<T> { readonly length: number; readonly [n: number]: T } declare function g<T, U>(a: AL<T>, m: (v: T) => U): U[]; const p: boolean = g([1, 2], x => x * 2); const q: boolean = g("abc", c => c);', [NOT_ASSIGNABLE('number[]', 'boolean'), NOT_ASSIGNABLE('string[]', 'boolean')]],
 	['a generic callback argument infers from its constraints','declare function total<T>(map: (x: T) => T | undefined): (x: T) => T; declare function id<T extends string>(t?: T): T | undefined; const q: boolean = total(id);', ['(x: string) => string']],
 ];
 

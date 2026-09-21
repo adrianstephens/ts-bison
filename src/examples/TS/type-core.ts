@@ -2872,11 +2872,17 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 				// An index signature (`{ [s: string]: T }`) binds through the argument's OWN index signature of the same key
 				// kind, and only that: inferring from named properties instead would make `Object.values`' generic overload
 				// match a class instance, which is not assignable to an index signature and whose values really are boxed.
+				// A NUMBER index signature is also an array's or tuple's elements: TS declares one on `Array`, which this lib's real `Array` class
+				// meets with an accessor instead. A primitive argument (`"abc"`) has its boxed interface's (`String`).
 				if (m.type === 'index') {
 					const sameKey	= (x: Type) => typeKey(resolveOwn(x, scope)) === typeKey(resolveOwn(m.paramType, scope));
-					const idx		= collectMembers(a, scope).find((p): p is IndexMember => p.type === 'index' && sameKey(p.paramType));
-					if (idx)
-						recurse(m.typeAnnotation, idx.typeAnnotation, depth - 1);
+					const base		= resolveOwn(widenLiterals(a), scope);
+					const boxed		= base.type === 'ref' ? scope.semantics.boxed(base.name) : undefined;
+					const idx		= collectMembers(boxed ? TS.RefType(boxed) : base, scope).find((p): p is IndexMember => p.type === 'index' && sameKey(p.paramType));
+					const elements	= !idx && sameKey(NUMBER) ? arrayLikeElement(a) ?? (a.type === 'tuple' ? combineTypes(elementTypes(a, scope)) : undefined) : undefined;
+					const from		= idx?.typeAnnotation ?? elements;
+					if (from)
+						recurse(m.typeAnnotation, from, depth - 1);
 					continue;
 				}
 				const key = (m.type === 'property' || m.type === 'method') ? memberKey(m.key) : undefined;

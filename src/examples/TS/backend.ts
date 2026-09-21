@@ -1780,6 +1780,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `adoptingDecl`'s answer per class, `null` for one that adopts no storage.
 	const adoptingDecls = new Map<ClassInfo, { decl: MethodMember; storage: W.Type & { arr: W.ElementI } } | null>();
 	const anyKeyFuncs = new Map<'get' | 'set', FuncInfo>();
+	let anyIndexFunc: FuncInfo | undefined;
 
 	const closureLiterals: FuncInfo[] = [];
 	const closureTypes		= new Map<string, ClosureTypeInfo>();
@@ -2236,6 +2237,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const cls	= vt && ensureClass('Map', [TS.RefType('string'), vt]);
 				if (cls)
 					return cls.thisType;
+				// A NUMBER index signature (`ArrayLike<T>`) is met by arrays, strings, typed arrays and plain objects alike: no one layout.
+				if (resolved.members.some(m => m.type === 'index' && m.paramType.type === 'ref' && m.paramType.name === 'number'))
+					return W.REF_ANY;
 				if (resolved.members.length && resolved.members.every(m => m.type === 'call')) {
 					const sigs = resolved.members.map(closureSigParts);
 					// Every overload must resolve, or this isn't attempted at all -- a partial merge would silently
@@ -5554,6 +5558,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						emitAs(e.object, ctx, W.REF_ANY);
 						emitAs(e.index, ctx, typeOf(T.STRING)!);
 						ctx.emit(I.call(ensureAnyKey('get').funcIndex));
+						return W.REF_ANY_NULLABLE;
+					}
+					if ((T.isAny(ctx.narrowedTypeOf(e.object)) || physicallyAny(e.object, ctx)) && T.isNumberLike(ctx.narrowedTypeOf(e.index), ctx.typeScope)) {
+						emitAs(e.object, ctx, W.REF_ANY);
+						emitAs(e.index, ctx, 'f64');
+						ctx.emit(I.call(ensureAnyIndex().funcIndex));
 						return W.REF_ANY_NULLABLE;
 					}
 					throw `'${T.exprKey(e.object)}' is indexed but is not an array, a typed array, or a class with index accessors (its type: '${T.typeKey(ctx.narrowedTypeOf(e.object))}')`;
@@ -9163,6 +9173,56 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return info;
 	}
 
+	// `x[i]` with a NUMBER key where `x` is erased: whatever holds elements (a string, a class with an index accessor) reads its own, and
+	// anything else looks `i` up as the string key it is in JS. Out of range, or not an integer, reads `undefined`.
+	function ensureAnyIndex(): FuncInfo {
+		if (anyIndexFunc)
+			return anyIndexFunc;
+		const result	= W.REF_ANY_NULLABLE;
+		const params	= [{ key: 'recv', wtype: W.REF_ANY, tsType: T.ANY }, { key: 'idx', wtype: 'f64' as const, tsType: T.NUMBER }];
+		const { funcIndex, typeIndex } = types.func(toParams2(params), toResults(result));
+		const info: FuncInfo = anyIndexFunc = { params: params.map(x => x.wtype), result, funcIndex, typeIndex };
+		funcs.set('<any index get>', info);
+
+		lateWorklist.push(() => {
+			const dctx	= new FunctionContext('index_get', new Scope(libGlobal), plainReturn(result), undefined);
+			const recv	= dctx.declareLocal('$recv', W.REF_ANY);
+			const idxId: Expr = Identifier('$idx');
+			dctx.declareValue('$idx', 'f64', T.NUMBER);
+			const strW	= typeOf(T.STRING)!;
+			const elementOf = (heap: number, wtype: W.Type, tsType: Type) => ({ heap, arm: () => {
+				const name = `$indexed$${heap}`;
+				const obj = dctx.declareValue(name, wtype, tsType);
+				dctx.emit(I.local.get(recv.index), I.ref.cast(heap), I.local.set(obj.index));
+				const bounds: Expr[] = [Binary<Expr, '>='>('>=', idxId, Literal(0)), Binary<Expr, '<'>('<', idxId, JS.Member(Identifier(name), 'length')),
+					Binary<Expr, '==='>('===', Binary<Expr, '%'>('%', idxId, Literal(1)), Literal(0))];
+				emitAs(Conditional<Expr>(bounds.reduce((a, b) => Binary<Expr, '&&'>('&&', a, b)), JS.Index(Identifier(name), idxId), Identifier('undefined')), dctx, result);
+			} });
+			// A string's storage is also the heap type of a class that owns its methods; the string arm reads it.
+			const seen = new Set([types.array('i16')]);
+			const candidates = [
+				elementOf(types.array('i16'), strW, T.STRING),
+				...[...classes.values()].filter(cls => cls.typeIndex !== -1 && !seen.has(cls.typeIndex) && seen.add(cls.typeIndex)
+					&& (cls.methodDecls.has('__get') || !!cls.inlineMethods?.has('__get')) && !!T.lookupMember(cls.thisTsType, 'length', libGlobal))
+					.map(cls => elementOf(cls.typeIndex, cls.thisWtype!, cls.thisTsType)),
+			];
+			function buildArm(i: number): wasm.Instr[] {
+				if (i >= candidates.length) {
+					dctx.emit(I.local.get(recv.index), I.local.set(dctx.declareValue('$recvAny', W.REF_ANY, T.ANY).index));
+					emitAs(JS.Index(Identifier('$recvAny'), JS.Call(Identifier('String'), [idxId])), dctx, result);
+					return dctx.swapOut();
+				}
+				dctx.emit(I.local.get(recv.index), I.ref.test(candidates[i].heap));
+				const _cond = dctx.swapOut();
+				candidates[i].arm();
+				return [..._cond, I.if(toValType(result), dctx.swapOut(), buildArm(i + 1))];
+			}
+			dctx.emit(...buildArm(0));
+			info.body = dctx.toFuncBody(params.length, toValType);
+		});
+		return info;
+	}
+
 	// `x.name` where `x`'s static type is genuinely `any` -- the FIELD sibling of `ensureAnyDispatch`, and the same `ref.test` cascade `ensureUnionFieldDispatch` runs
 	// over a union, just over "every class ever reached" instead of a bounded member set (`guard()`'s own `set.has(node.type)` is the shape). Always yields `REF_ANY`:
 	// the candidates' own field types legitimately differ, and every consumer of a dynamic read already has to `coerceTop` its way back out of one.
@@ -9185,26 +9245,32 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// repeated arm is dead code.
 			const seen = new Set<wasm.HeapType>();
 			const candidates: { heap: wasm.HeapType; read: () => void }[] = [];
+			// Boxed by the member's DECLARED type, not its physical width: `String.length` is `get length(): number` over an `array.len`, and a literal's
+			// `{length: n}` may store an integer local as `i32`; boxed as-is either is an i32 box, while every consumer reads a `number` back by casting to the
+			// f64 box, and that cast traps -- anything entering an `any` slot must be in its logical type's canonical form. `T.lookupMember`, not the decl: an
+			// `__asm` accessor keeps no declaration at all (it becomes an `inlineMethods` entry, and `String.length` is exactly one).
+			const canonicalOf = (cls: ClassInfo, physical: W.Type): W.Type => {
+				const declared	= cls.thisTsType && T.lookupMember(cls.thisTsType, name, dctx.scope);
+				const canonical	= declared && typeof physical === 'string' && T.isNumberLike(declared, dctx.scope) ? 'f64' : (declared && typeOf(declared)) || physical;
+				return canonical === 'void' ? physical : canonical;
+			};
 			const probe = (cls: ClassInfo | undefined, heap: wasm.HeapType | undefined) => {
 				if (!cls || heap === undefined || seen.has(heap))
 					return;
 				const idx = cls.fieldIndex.get(name);
 				if (idx !== undefined && cls.typeIndex !== -1) {
+					const physical	= cls.fields[idx].wtype;
+					const want		= typeof physical === 'string' ? canonicalOf(cls, physical) : physical;
 					seen.add(heap);
 					candidates.push({ heap, read: () => {
 						emitFieldRead(cls, idx, dctx);
-						coerceTop(cls.fields[idx].wtype, dctx, W.REF_ANY_NULLABLE);
+						coerceTop(physical, dctx, want);
+						coerceTop(want, dctx, W.REF_ANY_NULLABLE);
 					} });
 				} else if (cls.getterNames?.has(name)) {
 					const sig = methodSig(cls, accessorKey('get', name), dctx);
 					if (sig) {
-						// Boxed by the member's DECLARED type, not the physical width the getter's body produces: `String.length` is `get length(): number` over an `array.len`,
-						// so it yields `u32`; boxed as-is that is an i32 box, while every consumer reads a `number` back by casting to the f64 box, and that cast traps --
-						// anything entering an `any` slot must be in its logical type's canonical form. `T.lookupMember`, not the decl: an `__asm` accessor keeps no declaration
-						// at all (it becomes an `inlineMethods` entry, and `String.length` is exactly one).
-						const declared	= cls.thisTsType && T.lookupMember(cls.thisTsType, name, dctx.scope);
-						const canonical	= (declared && typeOf(declared)) || sig.result;
-						const want		= canonical === 'void' ? sig.result : canonical;
+						const want = canonicalOf(cls, sig.result);
 						seen.add(heap);
 						candidates.push({ heap, read: () => {
 							emitMethodCall(cls, accessorKey('get', name), [], dctx);

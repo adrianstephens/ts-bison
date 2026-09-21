@@ -4616,6 +4616,35 @@ async function main() {
 	}
 
 	{
+		// `ArrayLike<T>` had no representation, so `Array.from(arrayLike, fn)` failed to compile (lalr.ts's `Array.from({ length: n }, ...)`).
+		// A number index signature is stored as `any`, read by `length` and a numeric index: each element-holding class its own
+		// way, anything else by the string key; past the end, `undefined`. A literal's `i32` field boxes as the `number` it is.
+		const { fromLength, fromString, fromArray, anyIndexed } = await compile(`
+			export function fromLength(): number {
+				const n = 3;
+				const a = Array.from({ length: n }, () => new Map<string, number>());
+				a[1].set('x', 4);
+				return a.length * 10 + (a[1].get('x') ?? 0) + Array.from({ length: n }, (_, i) => i * 2)[2] * 100;
+			}
+			export function fromString(): number {
+				const a = Array.from('abc', c => c + c);
+				return a[1].length + (a[1] === 'bb' ? 10 : 0);
+			}
+			export function fromArray(): number {
+				return Array.from([1, 2, 3], (x, i) => x * i)[2];
+			}
+			export function anyIndexed(): number {
+				const a: any = [1, 2, 3], s: any = 'abc', u: any = new Uint8Array([5, 6]), o: any = { length: 3 };
+				return a[1] + (a[5] === undefined ? 10 : 0) + (a[0.5] === undefined ? 100 : 0) + (s[1] === 'b' ? 1000 : 0) + u[1] * 10000 + (o[1] === undefined ? 100000 : 0);
+			}
+		`);
+		check("Array.from over a '{ length }' object", fromLength(), 434);
+		check('Array.from over a string, mapped', fromString(), 12);
+		check('Array.from over an array, mapped', fromArray(), 6);
+		check("a numeric index through 'any'", anyIndexed(), 161112);
+	}
+
+	{
 		// Every parser's `makeRule(stampPos)`, which lives in an IMPORTED module -- and an imported module is only ever checked
 		// MUTED, so the argument's flow into the parameter has to be stamped on a muted walk too. Without the stamp the slot
 		// never opens and the function value reaches codegen as `Array<any>` against an unrelated `{pos}` struct.
