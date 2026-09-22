@@ -110,6 +110,9 @@ import * as WAT from '../wat-parser';
 //      'ToInt32'/'ToUint32' (always 0 for a non-finite value, true modulo-2^32 wraparound for a huge
 //      finite one) -- saturates to 0/i32::MIN/i32::MAX instead ('coerceTop', 'i32.trunc_sat_f64_s'/'_u')
 //      -- well-defined and never trapping, just not bit-perfect for these edge values
+//    - 'Number(x)' where x is 'any' and holds a bigint: the conversion is chosen statically, so it casts to the
+//      number box and traps on the limb array ('const a: any = BigInt(5); Number(a)'). A method call on the same
+//      value dispatches on its runtime type and works ('a.toString()') -- this needs the same dynamic dispatch.
 //  - Destructuring:
 //    - a rest property inside an *object* pattern ('{a, ...rest}' -- needs a genuinely new object type
 //      holding an arbitrary 'all fields except these' shape, not modeled yet)

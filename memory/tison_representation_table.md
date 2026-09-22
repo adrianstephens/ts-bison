@@ -94,3 +94,20 @@ expression. A `const` holding a scalar then keeps whatever narrower scalar its i
 the towasm suite (167 `u32`, 140 `i32`), each a conversion avoided. Both limits are measured, not assumed: an
 object/array must still meet its declared representation (`pushMutates`), and `want` stays a HINT because emitters
 use it to decide how to build. Next: bigint on the stack as `i32`/`u32`/`i64`/`u64`, then string as a data offset.
+
+## DONE, `7f79eeb`+`1f0448e`: bigint as a machine int
+
+A bigint takes an `i32`/`i64` representation wherever the checker PROVED the range fits (`1n + 2n` is `3n`), and
+widens to the magnitude array only at a boundary -- no runtime checks: an unprovable value keeps the array, which has
+no narrowing conversion and so never reaches a machine-int slot. `W.bigIntType` is SIGNED forms only (the widening
+writes a 32-bit value as one two's-complement limb, so a `u32` >= 2^31 reads back negative); literals emit the
+constant into any machine-int target; `add`/`sub`/`mul` on two machine-int operands with a proven result emit the
+native op; `coerceValue` widens before BOXING, or `typeof x === 'bigint'` reads false (measured).
+
+**A `const` takes its initializer's precise type only where that lands on a SCALAR.** Applied generally it makes
+`[1, 2]` a tuple -- a different representation from the widened `number[]` -- and broke 5 cases (copyWithin x2,
+async x3); TS widens array/object literals for a `const` too. A `let` always takes the widened type.
+
+**Found, pre-existing, now in backend.ts's gap list:** `const a: any = BigInt(5); Number(a)` traps -- `Number(any)`
+picks its conversion statically and casts to the number box, where `a.toString()` dispatches on the runtime type and
+works. Verified failing at HEAD before this work. Next intended representation: string as a `u32` data offset.
