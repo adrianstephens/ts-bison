@@ -186,6 +186,9 @@ declare var Object: {
 	values<T>(o: { [s: string]: T } | ArrayLike<T>): T[];
 	values(o: {}): any[];
 	keys<T>(x: T): string[];
+	// TS's own overloads (lib.es2019.object).
+	fromEntries<T = any>(entries: Iterable<readonly [PropertyKey, T]>): { [k: string]: T };
+	fromEntries(entries: Iterable<readonly any[]>): any;
 	is<A, B>(a: A, b: B): boolean;
 	// TS's own overloads (lib.es2015.core): the result carries every source's members.
 	assign<T extends {}, U>(target: T, source: U): T & U;

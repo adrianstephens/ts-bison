@@ -2657,9 +2657,10 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// `e` itself would (that only ever sees the *top-level* expression `typeOf` was originally called on).
 				if (isConstContext(anno))
 					return T.freeze(recurse(e.expression, constContext(expected)));
-				// The operand is typed as TS types it, against the asserted type: the check pass stamps it (`(m as any).kind` reads `m`).
+				// The check pass types the operand so it carries a stamp (`(m as any).kind` reads `m`). Not against `anno`: that would
+				// drive a generic call's inference from the assertion (`xs.flatMap(...) as C[]`), which the operand's own type must not see.
 				if (stamp)
-					recurse(e.expression, anno);
+					recurse(e.expression);
 				return T.freeze(anno);
 			}
 			case 'satisfies': {
