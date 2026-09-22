@@ -4337,6 +4337,14 @@ async function main() {
 	}
 
 	{
+		// Every `any` operation tests the same runtime representations: a method call reaches a bigint, as a field read already did.
+		const { anyBigintMethod } = await compile(`
+			export function anyBigintMethod(): number { const b: any = 12n; return b.toString().length; }
+		`);
+		check('anyBigintMethod()', anyBigintMethod(), 2);
+	}
+
+	{
 		// `Object.is` is SameValue: `===` except that NaN equals itself and +0 differs from -0 -- decided at run time, since an
 		// operand is often a boxed union value (printer.ts's `Object.is(expr.value, -0)`).
 		const { objectIs } = await compile(`

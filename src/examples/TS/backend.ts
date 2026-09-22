@@ -2385,25 +2385,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 	const worklist:			(()=>void)[] = [];
 	const lateWorklist: 	(()=>void)[] = [];
-	const anyDispatchFuncs	= new Map<string, FuncInfo>();
-	// `ensureAnyIn`'s own cache -- keyed by the property name alone, since its candidate set is exactly
-	// `anyDispatchFuncs`' "every class ever reached" and so depends on nothing else.
-	const anyInFuncs		= new Map<string, FuncInfo>();
-	const instanceTestFuncs	= new Map<string, FuncInfo>();
-	// `ensureAnyField`'s own cache -- same "every class ever reached" candidate set as `anyInFuncs`, so the
-	// field name alone keys it too.
-	const anyFieldFuncs		= new Map<string, FuncInfo>();
-	const anyFieldWriteFuncs = new Map<string, FuncInfo>();
-	const anyEntriesFuncs	= new Map<string, FuncInfo>();
-	// `ensureAnySpreadClone`'s own cache -- keyed by the written keys and the spread's position among them, which is
-	// all a cloner's own body depends on.
-	const anySpreadCloneFuncs = new Map<string, FuncInfo>();
-	// `ensureUnionFieldDispatch`'s own cache -- keyed by field name + the exact, bounded member set (not "every
-	// class ever reached" like `anyDispatchFuncs`), so a union's field access can't succeed via an unrelated class.
-	const unionFieldDispatchFuncs = new Map<string, FuncInfo>();
-	// `ensureUnionIndexDispatch`'s own cache -- same "keyed by the exact, bounded member set" reasoning as
-	// `unionFieldDispatchFuncs`, just for `arr[i]` reads instead of `.property` access.
-	const unionIndexDispatchFuncs = new Map<string, FuncInfo>();
 	// A named function used as a *value*, not called directly: one shared zero-capture wrapper per function
 	// name, not per use site -- populated the first time another expression shape needs it (callback, return...).
 	const functionValueWrappers = new Map<string, FuncInfo>();
@@ -2414,8 +2395,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	const closureCoercionWrappers = new Map<string, { info: FuncInfo; wantStructTypeIndex: number; envTypeIndex: number }>();
 	// `adoptingDecl`'s answer per class, `null` for one that adopts no storage.
 	const adoptingDecls = new Map<ClassInfo, { decl: MethodMember; storage: W.Type & { arr: W.ElementI } } | null>();
-	const anyKeyFuncs = new Map<'get' | 'set', FuncInfo>();
-	let anyIndexFunc: FuncInfo | undefined;
 
 	const closureLiterals: FuncInfo[] = [];
 	const closureTypes		= new Map<string, ClosureTypeInfo>();
@@ -3147,60 +3126,40 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// every other field carried across -- which is what a spread means. Built on the LATE worklist: the candidate set is "every
 	// class that can hold these keys", which only the finished `classes` map knows, exactly as `ensureAnyField` scans it.
 	function ensureAnySpreadClone(slots: (string | undefined)[]): FuncInfo {
-		const key		= slots.map(k => k ?? '...').join(',');
-		const existing	= anySpreadCloneFuncs.get(key);
-		if (existing)
-			return existing;
-		const params	= slots.map(k => k === undefined ? W.REF_ANY : W.REF_ANY_NULLABLE);
-		const { funcIndex, typeIndex } = types.func(toParams2(slots.map((k, i) => ({ key: k ?? '$src', wtype: params[i], tsType: T.ANY }))), toResults(W.REF_ANY));
-		const info: FuncInfo = { params, result: W.REF_ANY, funcIndex, typeIndex };
-		anySpreadCloneFuncs.set(key, info);
-		funcs.set(`<any spread>.${key}`, info);
-
-		lateWorklist.push(() => {
-			const dctx	= new FunctionContext(`spread_${key.replace(/[^A-Za-z0-9]+/g, '_')}`, new Scope(libGlobal), plainReturn(W.REF_ANY), undefined);
-			const locals = slots.map((k, i) => dctx.declareLocal(k === undefined ? '$src' : `$val$${i}`, params[i]));
+		return synthesize(`<any spread>.${slots.map(k => k ?? '...').join(',')}`, () => ({
+			params: slots.map((k, i) => k === undefined ? anyParam('src') : anyParam(`val$${i}`, W.REF_ANY_NULLABLE)), result: W.REF_ANY,
+		}), (dctx, locals, { result }) => {
 			// Only a key written AFTER the spread overrides it -- one written before is what the spread overwrites, so it comes
 			// off the source like any other field. Both are still evaluated at the call site, in written order, as JS does.
 			const spreadAt	= slots.indexOf(undefined);
-			const src		= locals[spreadAt];
 			const vals		= new Map(slots.flatMap((k, i) => k !== undefined && i > spreadAt ? [[k, locals[i]] as const] : []));
 			const written	= slots.flatMap(k => k === undefined ? [] : [k]);
 			// Only a STRUCT is rebuilt field by field: with no written key every class qualifies, a string's or array's storage too.
-			const isStruct = (t: wasm.SubType) => ('type' in t ? t.type : t).kind === 'struct';
-			const candidates = [...new Map([...classes.values()]
-				.filter(c => c.typeIndex !== -1 && isStruct(types.get(c.typeIndex)) && written.every(w => c.fieldIndex.has(w)))
-				.map(c => [c.typeIndex, c] as const)).values()];
-			if (!candidates.length)
+			const isStruct	= (t: wasm.SubType) => ('type' in t ? t.type : t).kind === 'struct';
+			const owners	= distinctHeaps(dynamicReceivers(false).filter(({ cls }) => cls.typeIndex !== -1 && isStruct(types.get(cls.typeIndex)) && written.every(w => cls.fieldIndex.has(w))));
+			if (!owners.length)
 				throw `no reachable class can hold every key of '{...${written.map(w => `, ${w}`).join('')}}' -- a spread of an 'any' rebuilds the class the value turns out to be`;
-			const arm = (i: number): void => {
-				// A value of no candidate class cannot be rebuilt as one, and answering with some other shape would be worse than stopping.
-				if (i >= candidates.length)
-					return void dctx.emit(I.unreachable);
-				const cls = candidates[i];
-				dctx.emit(I.local.get(src.index), I.ref.test(cls.typeIndex));
-				dctx.emitIf(toValType(W.REF_ANY), () => {
-					for (const f of cls.fields) {
-						const val = vals.get(f.name);
-						if (val) {
-							dctx.emit(I.local.get(val.index));
-							coerceTop(W.REF_ANY_NULLABLE, dctx, f.wtype);
-						} else if (f.name.startsWith('#')) {
-							// A spread copies VALUES, so an accessor companion never carries over -- the field's own read already called it.
-							dctx.emitDefaultValue(f.wtype, types, toValType);
-						} else {
-							dctx.emit(I.local.get(src.index), I.ref.cast(cls.typeIndex));
-							emitFieldRead(cls, cls.fieldIndex.get(f.name)!, dctx);
-						}
+			// A value of no candidate class cannot be rebuilt as one, and answering with some other shape would be worse than stopping.
+			emitTypeCascade(dctx, locals[spreadAt], owners.map(({ heap, cls }) => ({ heap, emit: () => {
+				const src = dctx.temp(`$spreadsrc$${heap}`, cls.thisWtype!);
+				dctx.emit(I.local.set(src));
+				for (const f of cls.fields) {
+					const val = vals.get(f.name);
+					if (val !== undefined) {
+						dctx.emit(I.local.get(val));
+						coerceTop(W.REF_ANY_NULLABLE, dctx, f.wtype);
+					} else if (f.name.startsWith('#')) {
+						// A spread copies VALUES, so an accessor companion never carries over -- the field's own read already called it.
+						dctx.emitDefaultValue(f.wtype, types, toValType);
+					} else {
+						dctx.emit(I.local.get(src));
+						emitFieldRead(cls, cls.fieldIndex.get(f.name)!, dctx);
 					}
-					dctx.emit(I.struct.new(cls.typeIndex));
-					coerceTop(cls.thisWtype!, dctx, W.REF_ANY);
-				}, () => arm(i + 1));
-			};
-			arm(0);
-			info.body = dctx.toFuncBody(locals.length, toValType);
+				}
+				dctx.emit(I.struct.new(heap as number));
+				coerceTop(cls.thisWtype!, dctx, result);
+			} })), trap(dctx), result);
 		});
-		return info;
 	}
 
 	// A literal whose SHAPE is a runtime fact: a spread of a union (`{ ...e }`, `e: Expr`), or a written discriminant
@@ -5576,32 +5535,19 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `.call`'s rebinding for a function held as `any` (a union of signatures): which closure type it is, is known only at run
 	// time, so every closure type the program has is a candidate. Built by `lateWorklist`, once that set is final.
 	function ensureAnyRebindThis(): FuncInfo {
-		const key		= '#rebindThis';
-		const existing	= anyDispatchFuncs.get(key);
-		if (existing)
-			return existing;
-		const { funcIndex, typeIndex } = types.func(toParams2([{ key: 'callee', wtype: W.REF_ANY, tsType: T.ANY }, { key: 'this', wtype: W.REF_ANY_NULLABLE, tsType: T.ANY }]), toResults(W.REF_ANY));
-		const info: FuncInfo = { params: [W.REF_ANY, W.REF_ANY_NULLABLE], result: W.REF_ANY, funcIndex, typeIndex };
-		anyDispatchFuncs.set(key, info);
-		funcs.set(`<any dispatch>.${key}`, info);
-		lateWorklist.push(() => {
-			const dctx		= new FunctionContext(key, new Scope(libGlobal), plainReturn(W.REF_ANY), undefined);
-			const callee	= dctx.declareLocal('$callee', W.REF_ANY);
-			const thisVal	= dctx.declareLocal('$this', W.REF_ANY_NULLABLE);
-			const base		= types.closureBase();
-			const arms		= [...closureTypes.values()].reduceRight<wasm.Instr[]>((rest, c) => [
-				I.local.get(callee.index), I.ref.test(c.structTypeIndex),
-				I.if(toValType(W.REF_ANY), rebuildWithThis(c.structTypeIndex, [I.local.get(callee.index), I.ref.cast(c.structTypeIndex)], [I.local.get(thisVal.index)]), rest),
+		return synthesize('<any dispatch>.#rebindThis', () => ({ params: [anyParam('callee'), anyParam('this', W.REF_ANY_NULLABLE)], result: W.REF_ANY }), (dctx, [callee, thisVal]) => {
+			const base = types.closureBase();
+			const arms = [...closureTypes.values()].reduceRight<wasm.Instr[]>((rest, c) => [
+				I.local.get(callee), I.ref.test(c.structTypeIndex),
+				I.if(toValType(W.REF_ANY), rebuildWithThis(c.structTypeIndex, [I.local.get(callee), I.ref.cast(c.structTypeIndex)], [I.local.get(thisVal)]), rest),
 			], [I.unreachable]);
-			dctx.emit(I.local.get(callee.index), I.ref.test(base));
+			dctx.emit(I.local.get(callee), I.ref.test(base));
 			dctx.emitIf(undefined, () => {
-				dctx.emit(I.local.get(callee.index), I.ref.cast(base), I.struct.get(base, 1), I.ref.test(envThis()));
+				dctx.emit(I.local.get(callee), I.ref.cast(base), I.struct.get(base, 1), I.ref.test(envThis()));
 				dctx.emitIf(undefined, () => dctx.emit(...arms, I.return));
 			});
-			dctx.emit(I.local.get(callee.index));
-			info.body = dctx.toFuncBody(2, toValType);
+			dctx.emit(I.local.get(callee));
 		});
-		return info;
 	}
 
 	// `++x`/`x++` (`postfix`): the target read once, stepped, written back; the value is the new one, or the old one kept.
@@ -7289,29 +7235,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (process.env.MDBG && owner)
 						console.error('MDBG2', T.exprKey(obj), '| owner', owner.name, '| narrowed', T.typeKey(ctx.narrowedTypeOf(obj)).slice(0, 80), '| slot', T.typeKey(checkerTypeOf(obj, ctx.scope)).slice(0, 80), '| stmt', ctx.stmtScope ? T.typeKey(checkerTypeOf(obj, ctx.stmtScope)).slice(0, 80) : 'none');
 					if (!owner) {
-						// A real union receiver -- the sibling of `case 'member'`'s own union FIELD dispatch, same `ref.test` cascade but
-						// calling each member's method. Emitted inline rather than as a shared dispatcher (`ensureUnionFieldDispatch`)
-						// because the arguments are ordinary expressions right here: re-emitting them per arm duplicates code but not
-						// evaluation, since exactly one arm ever runs. The receiver goes through a local so it is evaluated once.
+						// A union receiver: each member's method, inline rather than a shared dispatcher since the arguments are expressions here --
+						// re-emitted per arm, but evaluated once, as exactly one arm runs.
 						const methodName = e.callee.property;
 						const unionOwners = unionMethodOwners(obj, methodName, e.arguments, ctx);
 						if (unionOwners) {
-							const args = e.arguments;
 							const result = wtypeOf(e, ctx) ?? want ?? W.REF_ANY;
 							const recv = ctx.declareLocal(`$udisp$${ctx.tempCounter++}`, W.REF_ANY_NULLABLE);
 							emitAs(obj, ctx, W.REF_ANY_NULLABLE);
 							ctx.emit(I.local.set(recv.index));
-							const buildArm = (i: number): wasm.Instr[] => {
-								if (i >= unionOwners.length)
-									return [I.unreachable];
-								const m = unionOwners[i];
-								ctx.emit(I.local.get(recv.index), I.ref.test(m.typeIndex));
-								const _cond = ctx.swapOut();
-								ctx.emit(I.local.get(recv.index), I.ref.cast(m.typeIndex));
-								coerceTop(emitMethodCall(m, methodName, args, ctx, typeArgs), ctx, result);
-								return [..._cond, I.if(result === 'void' ? undefined : toValType(result), ctx.swapOut(), buildArm(i + 1))];
-							};
-							ctx.emit(...buildArm(0));
+							emitTypeCascade(ctx, recv.index, unionOwners.map(m => ({ heap: m.typeIndex, emit: () => coerceTop(emitMethodCall(m, methodName, e.arguments, ctx, typeArgs), ctx, result) })), trap(ctx), result);
 							return result;
 						}
 						// Otherwise a receiver typed or STORED as `any` (an open shape) resolves through a runtime dispatch, as in JS.
@@ -9745,461 +9678,236 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return info;
 	}
 
-	// Every owner (boxed `number`/`boolean`, plus every class ever reached) declaring a real, non-`this`-reassigning, zero-argument `name` -- the candidate set a
-	// dynamic (`any`) dispatch of `name()` cascades over, deduped by physical `heapType`; `!assignsToThis` excludes a method with no boxed-`any` write-back target (`Array<T>.push`/etc).
-	function findAnyDispatchCandidates(name: string, argTs: Type[], ctx: FunctionContext): { heapType: number; isBoxedScalar: boolean; funcInfo: FuncInfo }[] {
-		const found = new Map<number, { heapType: number; isBoxedScalar: boolean; funcInfo: FuncInfo }>();
-		const probe = (owner: ClassInfo | undefined, heapType: number, isBoxedScalar: boolean) => {
-			if (owner && !found.has(heapType) && owner.methodDecls.get(name)?.find(d => d.body && !d.rest && !assignsToThis(d.body) && T.argsFit(T.FixSig(d, T.ANY), argTs, ctx.scope))) {
-				const funcInfo = ensureMethod(owner, name, [], ctx);
-				if (funcInfo)
-					found.set(heapType, { heapType, isBoxedScalar, funcInfo });
-			}
-		};
-		probe(builtinTypeOwner('number'), types.box('f64'), true);
-		probe(builtinTypeOwner('boolean'), types.box('i32'), true);
-		// A string and a `RawArray` are bare wasm arrays with no struct of their own. An `Array<T>` is a struct (it owns a
-		// `RawArray`) and the class loop below covers it -- probing its storage AS an `Array` dispatched on the wrong type.
-		probe(builtinTypeOwner('string'), types.array('i16'), false);
-		for (const [kind, elem] of [['f64', T.NUMBER], ['ref', T.ANY]] as const) {
-			if (types.hasArray(kind))
-				probe(ensureClass('RawArray', [elem]), types.array(kind), false);
-		}
-		for (const cls of classes.values()) {
-			if (cls.typeIndex !== -1)
-				probe(cls, cls.typeIndex, false);
-		}
-		return [...found.values()];
-	}
-
-	// `x[k]` where `x`'s static type is `any` and `k` is a computed string -- the dynamic-key sibling of `ensureAnyField`. One shared function per
-	// direction, since no static name bounds the candidates: a `ref.test` cascade over every class with fields, each arm chaining that class's own names -- which is what a known receiver's `x[k]` compiles to.
-	function ensureAnyKey(kind: 'get' | 'set'): FuncInfo {
-		const existing = anyKeyFuncs.get(kind);
+	// A runtime helper, built once per `key`: reserved at first use so call sites can `call` it, its body built LATE (once every class the program
+	// reaches is known) when its candidates are open-ended, or on the ordinary worklist when they are a bounded set.
+	function synthesize<P extends { params: { key: string; wtype: W.Type; tsType: Type }[]; result: W.Type; info?: Partial<FuncInfo> }>(
+		key: string, prepare: () => P, build: (ctx: FunctionContext, locals: number[], p: P) => void, late = true): FuncInfo {
+		const existing = funcs.get(key);
 		if (existing)
 			return existing;
-
-		const keyWtype	= typeOf(T.STRING)!;
-		const result: W.Type = kind === 'get' ? W.REF_ANY_NULLABLE : 'void';
-		const params	= [{ key: 'recv', wtype: W.REF_ANY, tsType: T.ANY }, { key: 'key', wtype: keyWtype, tsType: T.STRING },
-			...(kind === 'set' ? [{ key: 'value', wtype: W.REF_ANY_NULLABLE, tsType: T.ANY }] : [])];
-		const { funcIndex, typeIndex } = types.func(toParams2(params), toResults(result));
-		const info: FuncInfo = { params: params.map(x => x.wtype), result, funcIndex, typeIndex };
-		anyKeyFuncs.set(kind, info);
-		funcs.set(`<any key ${kind}>`, info);
-
-		lateWorklist.push(() => {
-			const dctx	= new FunctionContext(`key_${kind}`, new Scope(libGlobal), plainReturn(result), undefined);
-			const recv	= dctx.declareLocal('$recv', W.REF_ANY);
-			const keyId: Expr = Identifier('$key');
-			const valId: Expr = Identifier('$value');
-			dctx.declareValue('$key', keyWtype, T.STRING);
-			if (kind === 'set')
-				dctx.declareValue('$value', W.REF_ANY_NULLABLE, T.ANY);
-
-			// Deduped by physical heap type, as the static-name cascades are: several owners can share one.
-			const seen = new Set<number>();
-			const candidates: { heap: wasm.HeapType; arm: () => void }[] = [];
-			for (const cls of classes.values()) {
-				if (cls.typeIndex === -1 || !cls.fields.length || !cls.thisTsType || seen.has(cls.typeIndex))
-					continue;
-				seen.add(cls.typeIndex);
-				// Its own prefix: the arms' assignments name temps `$obj$<counter>` in this same context.
-				const objName		= `$keyobj$${cls.typeIndex}`;
-				const objId: Expr	= Identifier(objName);
-				const isKey			= (f: string): Expr => Binary<Expr, '==='>('===', keyId, Literal(f));
-				candidates.push({ heap: cls.typeIndex, arm: () => {
-					const obj = dctx.declareValue(objName, cls.thisWtype!, cls.thisTsType!);
-					dctx.emit(I.local.get(recv.index), I.ref.cast(cls.typeIndex), I.local.set(obj.index));
-					if (kind === 'get')
-						emitAs(cls.fields.reduce<Expr>((alternate, f) => Conditional<Expr>(
-							isKey(f.name),
-							JS.Member(objId, f.name),
-							alternate,
-						), Identifier('undefined')), dctx, W.REF_ANY_NULLABLE);
-					else
-						cls.fields.forEach(f => emitStmt({ type: 'if',
-							test:		isKey(f.name),
-							consequent:	JS.ExprStmt(Assign<Expr, never>(JS.Member(objId, f.name), valId)),
-						} as Stmt, dctx));
-				} });
-			}
-
-			// A key no candidate declares reads `undefined`, exactly as JS does -- unlike the static-name cascades, whose
-			// name came from source and so must exist somewhere. A write still traps: there is no honest place to put it.
-			function buildArm(i: number): wasm.Instr[] {
-				if (i >= candidates.length) {
-					if (kind === 'set')
-						return [I.unreachable];
-					dctx.emitDefaultValue(W.REF_ANY_NULLABLE, types, toValType);
-					return dctx.swapOut();
-				}
-				const c = candidates[i];
-				dctx.emit(I.local.get(recv.index), I.ref.test(c.heap));
-				const _cond = dctx.swapOut();
-				c.arm();
-				return [..._cond, I.if(kind === 'get' ? toValType(W.REF_ANY_NULLABLE) : undefined, dctx.swapOut(), buildArm(i + 1))];
-			}
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(params.length, toValType);
-		});
+		const p = prepare();
+		const { funcIndex, typeIndex } = types.func(toParams2(p.params), toResults(p.result));
+		const info: FuncInfo = { params: p.params.map(q => q.wtype), result: p.result, funcIndex, typeIndex, ...p.info };
+		funcs.set(key, info);
+		(late ? lateWorklist : worklist).push(W.withCatch(() => {
+			const ctx = new FunctionContext(key, new Scope(libGlobal), plainReturn(p.result), undefined);
+			build(ctx, p.params.map(q => ctx.declareValue(`$${q.key}`, q.wtype, q.tsType).index), p);
+			info.body = ctx.toFuncBody(p.params.length, toValType);
+		}, key));
 		return info;
 	}
+	const anyParam = (key: string, wtype: W.Type = W.REF_ANY) => ({ key, wtype, tsType: T.ANY });
 
-	// `x[i]` with a NUMBER key where `x` is erased: whatever holds elements (a string, a class with an index accessor) reads its own, and
-	// anything else looks `i` up as the string key it is in JS. Out of range, or not an integer, reads `undefined`.
+	// A `ref.test` chain: the first arm whose heap type `recv` passes runs with `recv` cast to it on the stack; a value passing none runs `otherwise`.
+	function emitTypeCascade(ctx: FunctionContext, recv: number, arms: { heap: wasm.HeapType; emit: () => void }[], otherwise: () => void, result?: W.Type): void {
+		const blockType	= result && result !== 'void' ? toValType(result) : undefined;
+		const chain		= (i: number): wasm.Instr[] => {
+			if (i >= arms.length) {
+				otherwise();
+				return ctx.swapOut();
+			}
+			ctx.emit(I.local.get(recv), I.ref.cast(arms[i].heap));
+			arms[i].emit();
+			return [I.local.get(recv), I.ref.test(arms[i].heap), I.if(blockType, ctx.swapOut(), chain(i + 1))];
+		};
+		const before = ctx.swapOut();
+		const instrs = chain(0);
+		ctx.swapOut(before);
+		ctx.emit(...instrs);
+	}
+	const trap = (ctx: FunctionContext) => () => ctx.emit(I.unreachable);
+
+	// Whether `recv` passes any of `heaps`' `ref.test`s; none at all is `false`.
+	function emitTestsAny(ctx: FunctionContext, recv: number, heaps: wasm.HeapType[]): void {
+		if (!heaps.length)
+			ctx.emit(I.i32.const(0));
+		heaps.forEach((heap, i) => ctx.emit(I.local.get(recv), I.ref.test(heap), ...(i ? [I.i32.or] : [])));
+	}
+
+	// Every representation a value in an `any` slot can have, with the class owning its members: bare array storage (gated on its wasm type existing,
+	// else no such value can), every class reached, and -- when asked -- the primitives. Several owners share a heap type, so a use filters, then dedupes.
+	type Receiver = { heap: wasm.HeapType; cls: ClassInfo; boxed?: true };
+	function dynamicReceivers(primitives: boolean): Receiver[] {
+		const out: Receiver[] = [];
+		const add = (cls: ClassInfo | undefined, heap: wasm.HeapType | undefined, boxed?: true) => {
+			if (cls && heap !== undefined)
+				out.push({ heap, cls, boxed });
+		};
+		if (primitives) {
+			add(builtinTypeOwner('string'), types.array('i16'));
+			add(builtinTypeOwner('bigint'), types.array('i32'));
+			add(builtinTypeOwner('number'), types.box('f64'), true);
+			add(builtinTypeOwner('boolean'), types.box('i32'), true);
+		}
+		for (const [kind, elem] of [['f64', T.NUMBER], ['ref', T.ANY]] as const) {
+			if (types.hasArray(kind))
+				add(ensureClass('RawArray', [elem]), types.array(kind));
+		}
+		// `-1` is `ensureClass`'s no-struct sentinel: an array-backed class still has its storage's heap type to test, a scalar-backed one none.
+		for (const cls of classes.values())
+			add(cls, cls.typeIndex !== -1 ? cls.typeIndex : W.isArr(cls.thisWtype) || W.isIndexed(cls.thisWtype) ? heapTypeIndexOf(cls.thisWtype) : undefined);
+		return out;
+	}
+	const distinctHeaps = <R extends { heap: wasm.HeapType }>(rs: R[]) => rs.filter((r, i) => rs.findIndex(s => s.heap === r.heap) === i);
+	const depthOf = (c: ClassInfo): number => c.superClass ? 1 + depthOf(c.superClass) : 0;
+	const inherits = (c: ClassInfo, ancestor: ClassInfo): boolean => !!c.superClass && (c.superClass === ancestor || inherits(c.superClass, ancestor));
+
+	// The owners of a real, non-`this`-reassigning `name` fitting `argTs` -- what a dynamic (`any`) call of `name` tests. `!assignsToThis` excludes a method
+	// with no boxed-`any` write-back target (`Array<T>.push`).
+	function findAnyDispatchCandidates(name: string, argTs: Type[], ctx: FunctionContext) {
+		return distinctHeaps(dynamicReceivers(true).filter(r => r.cls.methodDecls.get(name)?.some(d => d.body && !d.rest && !assignsToThis(d.body) && T.argsFit(T.FixSig(d, T.ANY), argTs, ctx.scope))))
+			.flatMap(r => {
+				const funcInfo = ensureMethod(r.cls, name, [], ctx);
+				return funcInfo ? [{ ...r, funcInfo }] : [];
+			});
+	}
+
+	// `x[k]` where `x` is `any` and `k` a computed string: each class with fields chains its own names, as a known receiver's `x[k]` compiles.
+	// A key no candidate declares reads `undefined`, as JS does; a write traps, since there is no honest place to put it.
+	function ensureAnyKey(kind: 'get' | 'set'): FuncInfo {
+		return synthesize(`<any key ${kind}>`, () => ({
+			params: [anyParam('recv'), { key: 'key', wtype: typeOf(T.STRING)!, tsType: T.STRING }, ...(kind === 'set' ? [anyParam('value', W.REF_ANY_NULLABLE)] : [])],
+			result: kind === 'get' ? W.REF_ANY_NULLABLE : 'void' as W.Type,
+		}), (dctx, [recv], { result }) => {
+			const keyId: Expr	= Identifier('$key');
+			const isKey			= (f: string): Expr => Binary<Expr, '==='>('===', keyId, Literal(f));
+			const owners		= distinctHeaps(dynamicReceivers(false).filter(r => r.cls.typeIndex !== -1 && r.cls.fields.length && r.cls.thisTsType));
+			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => {
+				const objName		= `$keyobj$${heap}`;
+				const objId: Expr	= Identifier(objName);
+				dctx.emit(I.local.set(dctx.declareValue(objName, cls.thisWtype!, cls.thisTsType!).index));
+				if (kind === 'get')
+					emitAs(cls.fields.reduce<Expr>((alternate, f) => Conditional<Expr>(isKey(f.name), JS.Member(objId, f.name), alternate), Identifier('undefined')), dctx, W.REF_ANY_NULLABLE);
+				else
+					cls.fields.forEach(f => emitStmt({ type: 'if', test: isKey(f.name), consequent: JS.ExprStmt(Assign<Expr, never>(JS.Member(objId, f.name), Identifier('$value'))) } as Stmt, dctx));
+			} })), kind === 'set' ? trap(dctx) : () => dctx.emitDefaultValue(W.REF_ANY_NULLABLE, types, toValType), result);
+		});
+	}
+
+	// `x[i]` with a NUMBER key where `x` is erased: whatever holds elements (a string, a class with an index accessor) reads its own, and anything else
+	// looks `i` up as the string key it is in JS. Out of range, or not an integer, reads `undefined`.
 	function ensureAnyIndex(): FuncInfo {
-		if (anyIndexFunc)
-			return anyIndexFunc;
-		const result	= W.REF_ANY_NULLABLE;
-		const params	= [{ key: 'recv', wtype: W.REF_ANY, tsType: T.ANY }, { key: 'idx', wtype: 'f64' as const, tsType: T.NUMBER }];
-		const { funcIndex, typeIndex } = types.func(toParams2(params), toResults(result));
-		const info: FuncInfo = anyIndexFunc = { params: params.map(x => x.wtype), result, funcIndex, typeIndex };
-		funcs.set('<any index get>', info);
-
-		lateWorklist.push(() => {
-			const dctx	= new FunctionContext('index_get', new Scope(libGlobal), plainReturn(result), undefined);
-			const recv	= dctx.declareLocal('$recv', W.REF_ANY);
+		return synthesize('<any index get>', () => ({ params: [anyParam('recv'), { key: 'idx', wtype: 'f64' as W.Type, tsType: T.NUMBER }], result: W.REF_ANY_NULLABLE }), (dctx, [recv], { result }) => {
 			const idxId: Expr = Identifier('$idx');
-			dctx.declareValue('$idx', 'f64', T.NUMBER);
-			const strW	= typeOf(T.STRING)!;
-			const elementOf = (heap: number, wtype: W.Type, tsType: Type) => ({ heap, arm: () => {
+			const elementOf = (heap: wasm.HeapType, wtype: W.Type, tsType: Type) => ({ heap, emit: () => {
 				const name = `$indexed$${heap}`;
-				const obj = dctx.declareValue(name, wtype, tsType);
-				dctx.emit(I.local.get(recv.index), I.ref.cast(heap), I.local.set(obj.index));
+				dctx.emit(I.local.set(dctx.declareValue(name, wtype, tsType).index));
 				const bounds: Expr[] = [Binary<Expr, '>='>('>=', idxId, Literal(0)), Binary<Expr, '<'>('<', idxId, JS.Member(Identifier(name), 'length')),
 					Binary<Expr, '==='>('===', Binary<Expr, '%'>('%', idxId, Literal(1)), Literal(0))];
 				emitAs(Conditional<Expr>(bounds.reduce((a, b) => Binary<Expr, '&&'>('&&', a, b)), JS.Index(Identifier(name), idxId), Identifier('undefined')), dctx, result);
 			} });
 			// A string's storage is also the heap type of a class that owns its methods; the string arm reads it.
-			const seen = new Set([types.array('i16')]);
-			const candidates = [
-				elementOf(types.array('i16'), strW, T.STRING),
-				...[...classes.values()].filter(cls => cls.typeIndex !== -1 && !seen.has(cls.typeIndex) && seen.add(cls.typeIndex)
-					&& (cls.methodDecls.has('__get') || !!cls.inlineMethods?.has('__get')) && !!T.lookupMember(cls.thisTsType, 'length', libGlobal))
-					.map(cls => elementOf(cls.typeIndex, cls.thisWtype!, cls.thisTsType)),
-			];
-			function buildArm(i: number): wasm.Instr[] {
-				if (i >= candidates.length) {
-					dctx.emit(I.local.get(recv.index), I.local.set(dctx.declareValue('$recvAny', W.REF_ANY, T.ANY).index));
-					emitAs(JS.Index(Identifier('$recvAny'), JS.Call(Identifier('String'), [idxId])), dctx, result);
-					return dctx.swapOut();
-				}
-				dctx.emit(I.local.get(recv.index), I.ref.test(candidates[i].heap));
-				const _cond = dctx.swapOut();
-				candidates[i].arm();
-				return [..._cond, I.if(toValType(result), dctx.swapOut(), buildArm(i + 1))];
-			}
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(params.length, toValType);
+			const strings	= types.array('i16');
+			const indexable	= distinctHeaps(dynamicReceivers(false).filter(r => r.heap !== strings && (r.cls.methodDecls.has('__get') || !!r.cls.inlineMethods?.has('__get'))
+				&& !!T.lookupMember(r.cls.thisTsType, 'length', libGlobal)));
+			emitTypeCascade(dctx, recv, [elementOf(strings, typeOf(T.STRING)!, T.STRING), ...indexable.map(r => elementOf(r.heap, r.cls.thisWtype!, r.cls.thisTsType))],
+				() => emitAs(JS.Index(Identifier('$recv'), JS.Call(Identifier('String'), [idxId])), dctx, result), result);
 		});
-		return info;
 	}
 
-	// `x.name` where `x`'s static type is genuinely `any` -- the FIELD sibling of `ensureAnyDispatch`, and the same `ref.test` cascade `ensureUnionFieldDispatch` runs
-	// over a union, just over "every class ever reached" instead of a bounded member set (`guard()`'s own `set.has(node.type)` is the shape). Always yields `REF_ANY`:
-	// the candidates' own field types legitimately differ, and every consumer of a dynamic read already has to `coerceTop` its way back out of one.
+	// `x.name` where `x` is genuinely `any`: a `ref.test` over every representation that declares `name`. Always `REF_ANY`, since the candidates' own
+	// types differ; a receiver declaring nothing is an object lacking it and reads `undefined`, while a NULL receiver, which JS throws on, traps.
 	function ensureAnyField(name: string): FuncInfo {
-		const existing = anyFieldFuncs.get(name);
-		if (existing)
-			return existing;
-
-		// A field that was never written reads `undefined`, so the result is nullable -- as `any` itself is.
-		const { funcIndex, typeIndex } = types.func(toParams2([{key: 'recv', wtype: W.REF_ANY, tsType: T.ANY}]), toResults(W.REF_ANY_NULLABLE));
-		const info: FuncInfo = { params: [W.REF_ANY], result: W.REF_ANY_NULLABLE, funcIndex, typeIndex };
-		anyFieldFuncs.set(name, info);
-		funcs.set(`<any field>.${name}`, info);
-
-		lateWorklist.push(() => {
-			const dctx = new FunctionContext(`field_${name}`, new Scope(libGlobal), plainReturn(W.REF_ANY_NULLABLE), undefined);
-			const recv = dctx.declareLocal('$recv', W.REF_ANY);
-
-			// Deduped by physical HEAP type, not by `ClassInfo` -- several owners can share one, and a
-			// repeated arm is dead code.
-			const seen = new Set<wasm.HeapType>();
-			const candidates: { heap: wasm.HeapType; read: () => void }[] = [];
-			// Boxed by the member's DECLARED type, not its physical width: `String.length` is `get length(): number` over an `array.len`, and a literal's
-			// `{length: n}` may store an integer local as `i32`; boxed as-is either is an i32 box, while every consumer reads a `number` back by casting to the
-			// f64 box, and that cast traps -- anything entering an `any` slot must be in its logical type's canonical form. `T.lookupMember`, not the decl: an
-			// `__asm` accessor keeps no declaration at all (it becomes an `inlineMethods` entry, and `String.length` is exactly one).
+		return synthesize(`<any field>.${name}`, () => ({ params: [anyParam('recv')], result: W.REF_ANY_NULLABLE }), (dctx, [recv], { result }) => {
+			// Boxed by the member's DECLARED type: `String.length` is an `array.len` and a literal's `{length: n}` may be an `i32`, but anything entering
+			// an `any` slot must be its logical type's canonical form, or the reader's `f64`-box cast traps. `T.lookupMember`: an `__asm` accessor has no decl.
 			const canonicalOf = (cls: ClassInfo, physical: W.Type): W.Type => {
 				const declared	= cls.thisTsType && T.lookupMember(cls.thisTsType, name, dctx.scope);
 				const canonical	= declared && typeof physical === 'string' && T.isNumberLike(declared, dctx.scope) ? 'f64' : (declared && typeOf(declared)) || physical;
 				return canonical === 'void' ? physical : canonical;
 			};
-			const probe = (cls: ClassInfo | undefined, heap: wasm.HeapType | undefined) => {
-				if (!cls || heap === undefined || seen.has(heap))
-					return;
+			const boxed = (physical: W.Type, want: W.Type) => {
+				coerceTop(physical, dctx, want);
+				coerceTop(want, dctx, result);
+			};
+			const readOf = ({ heap, cls }: Receiver) => {
 				const idx = cls.fieldIndex.get(name);
 				if (idx !== undefined && cls.typeIndex !== -1) {
-					const physical	= cls.fields[idx].wtype;
-					const want		= typeof physical === 'string' ? canonicalOf(cls, physical) : physical;
-					seen.add(heap);
-					candidates.push({ heap, read: () => {
+					const physical = cls.fields[idx].wtype;
+					return [{ heap, emit: () => {
 						emitFieldRead(cls, idx, dctx);
-						coerceTop(physical, dctx, want);
-						coerceTop(want, dctx, W.REF_ANY_NULLABLE);
-					} });
-				} else if (cls.getterNames?.has(name)) {
-					const sig = methodSig(cls, accessorKey('get', name), dctx);
-					if (sig) {
-						const want = canonicalOf(cls, sig.result);
-						seen.add(heap);
-						candidates.push({ heap, read: () => {
-							emitMethodCall(cls, accessorKey('get', name), [], dctx);
-							coerceTop(sig.result, dctx, want);
-							coerceTop(want, dctx, W.REF_ANY_NULLABLE);
-						} });
-					}
+						boxed(physical, typeof physical === 'string' ? canonicalOf(cls, physical) : physical);
+					} }];
 				}
+				const sig = cls.getterNames?.has(name) ? methodSig(cls, accessorKey('get', name), dctx) : undefined;
+				return sig ? [{ heap, emit: () => {
+					emitMethodCall(cls, accessorKey('get', name), [], dctx);
+					boxed(sig.result, canonicalOf(cls, sig.result));
+				} }] : [];
 			};
-
-			// The builtin owners FIRST, exactly as `findAnyDispatchCandidates` seeds `number`/`boolean`: none of them is ever in `classes` unless reached as a class, and
-			// a `string` in an `any` slot is the commonest dynamic receiver -- `e.message.length` reported "no reachable class declares a field 'length'" only because
-			// `String.length` is a getter on a class with no struct of its own, so neither this loop nor the `typeIndex !== -1` test below could ever see it.
-			probe(builtinTypeOwner('string'), types.array('i16'));
-			probe(builtinTypeOwner('bigint'), types.array('i32'));
-			probe(builtinTypeOwner('number'), types.box('f64'));
-			probe(builtinTypeOwner('boolean'), types.box('i32'));
-			// Bare storage (a `RawArray`) in an `any` slot has no struct of its own, so the class loop below never sees it; an
-			// `Array<T>` IS a struct and is covered there. Gated on the storage type ALREADY existing -- else no such value can.
-			for (const [kind, elem] of [['f64', T.NUMBER], ['ref', T.ANY]] as const) {
-				if (types.hasArray(kind))
-					probe(ensureClass('RawArray', [elem]), types.array(kind));
-			}
-			for (const cls of classes.values()) {
-				// `-1` is `ensureClass`'s no-struct-of-its-own sentinel, but not untestable: an array-backed class (`Array<number>` is `arr:f64`, a typed-array view its
-				// own element kind) has a real heap type to `ref.test` against; only a scalar-backed owner has none, and the boxed probes above cover those.
-				const w = cls.thisWtype;
-				probe(cls, cls.typeIndex !== -1 ? cls.typeIndex
-					: W.isArr(w) || W.isIndexed(w) ? heapTypeIndexOf(w)
-					: undefined);
-			}
+			const arms = distinctHeaps(dynamicReceivers(true).flatMap(readOf));
 			// Gated like the arrays: with no closure type, no function value can be in an `any` slot.
 			const closureField = CLOSURE_FIELDS.get(name);
 			if (closureField !== undefined && closureTypes.size) {
 				const base = types.closureBase();
-				candidates.push({ heap: base, read: () => {
+				arms.push({ heap: base, emit: () => {
 					dctx.emit(I.struct.get(base, closureField));
-					coerceTop('u32', dctx, 'f64');
-					coerceTop('f64', dctx, W.REF_ANY_NULLABLE);
+					boxed('u32', 'f64');
 				} });
 			}
-			// A receiver matching nothing -- every receiver, when no reachable struct declares the field -- is a real object that simply lacks it, and JS reads
-			// that as `undefined`, which the nullable result already represents. A NULL receiver is the separate case JS throws on, and keeps trapping.
-			const missing: wasm.Instr[] = [
-				I.local.get(recv.index), I.ref.is_null,
-				I.if(toValType(W.REF_ANY_NULLABLE), [I.unreachable], [I.ref.null(heapTypeIndexOf(W.REF_ANY_NULLABLE))]),
-			];
-			function buildArm(i: number): wasm.Instr[] {
-				if (i >= candidates.length)
-					return missing;
-				const c = candidates[i];
-				dctx.emit(I.local.get(recv.index), I.ref.test(c.heap));
-				const _cond = dctx.swapOut();
-				dctx.emit(I.local.get(recv.index), I.ref.cast(c.heap));
-				c.read();
-				return [..._cond, I.if(toValType(W.REF_ANY_NULLABLE), dctx.swapOut(), buildArm(i + 1))];
-			}
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(1, toValType);
+			emitTypeCascade(dctx, recv, arms, () => dctx.emit(I.local.get(recv), I.ref.is_null,
+				I.if(toValType(result), [I.unreachable], [I.ref.null(heapTypeIndexOf(result))])), result);
 		});
-		return info;
 	}
 
-	// `x.name = v` where `x`'s static type is a UNION or `any` -- the WRITE sibling of `ensureAnyField`, and the same `ref.test` cascade. Only struct-backed
-	// candidates: a field write needs a real `struct.set` target, so a boxed scalar or an array-backed owner is not one (neither can gain a field, and neither is ever
-	// an expando receiver -- `collectExpandoFields` only ever names a `ref`). The value arrives boxed as `REF_ANY`, which is what every expando field holds.
+	// `x.name = v` where `x` is a union or `any`: the write side of `ensureAnyField`, over the struct-backed owners only (a field write needs a real
+	// `struct.set`). The value arrives boxed, as every expando field holds it. A receiver matching nothing traps: dropping a write silently is worse.
 	function ensureAnyFieldWrite(name: string): FuncInfo {
-		const existing = anyFieldWriteFuncs.get(name);
-		if (existing)
-			return existing;
-
-		const { funcIndex, typeIndex } = types.func(toParams2([
-			{ key: 'recv', wtype: W.REF_ANY, tsType: T.ANY },
-			{ key: 'value', wtype: W.REF_ANY_NULLABLE, tsType: T.ANY },
-		]), toResults('void'));
-		const info: FuncInfo = { params: [W.REF_ANY, W.REF_ANY_NULLABLE], result: 'void', funcIndex, typeIndex };
-		anyFieldWriteFuncs.set(name, info);
-		funcs.set(`<any field write>.${name}`, info);
-
-		lateWorklist.push(() => {
-			const dctx	= new FunctionContext(`field_set_${name}`, new Scope(libGlobal), plainReturn('void'), undefined);
-			const recv	= dctx.declareLocal('$recv', W.REF_ANY);
-			const value	= dctx.declareLocal('$value', W.REF_ANY_NULLABLE);
-
-			const seen = new Set<wasm.HeapType>();
-			const candidates: { heap: wasm.HeapType; typeIndex: number; index: number; wtype: W.Type; cls: ClassInfo }[] = [];
-			for (const cls of classes.values()) {
-				const idx = cls.fieldIndex.get(name);
-				if (idx === undefined || cls.typeIndex === -1 || seen.has(cls.typeIndex))
-					continue;
-				seen.add(cls.typeIndex);
-				candidates.push({ heap: cls.typeIndex, typeIndex: cls.typeIndex, index: idx, wtype: cls.fields[idx].wtype, cls });
-			}
-			if (!candidates.length)
+		return synthesize(`<any field write>.${name}`, () => ({ params: [anyParam('recv'), anyParam('value', W.REF_ANY_NULLABLE)], result: 'void' as W.Type }), (dctx, [recv, value]) => {
+			const owners = distinctHeaps(dynamicReceivers(false).filter(r => r.cls.typeIndex !== -1 && r.cls.fieldIndex.has(name)));
+			if (!owners.length)
 				throw `no reachable class declares a field '${name}' -- a dynamic write on 'any' needs at least one real candidate`;
-
-			// A receiver matching nothing traps, same as the read cascade: there is no honest place to put
-			// the value, and silently dropping a write is the one outcome that could corrupt a program.
-			function buildArm(i: number): wasm.Instr[] {
-				if (i >= candidates.length)
-					return [I.unreachable];
-				const c = candidates[i];
-				dctx.emit(I.local.get(recv.index), I.ref.test(c.heap));
-				const _cond = dctx.swapOut();
-				// Through the candidate's own receiver type, so a key with a setter (`emitFieldWrite`) calls it here too.
-				const obj = dctx.declareLocal(`$wobj$${c.typeIndex}`, c.cls.thisWtype!);
-				dctx.emit(I.local.get(recv.index), I.ref.cast(c.heap), I.local.set(obj.index));
-				emitFieldWrite(c.cls, c.index, obj.index, value.index, W.REF_ANY_NULLABLE, dctx);
-				return [..._cond, I.if(undefined, dctx.swapOut(), buildArm(i + 1))];
-			}
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(2, toValType);
+			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => {
+				// Through the owner's own receiver type, so a key with a setter (`emitFieldWrite`) calls it here too.
+				const obj = dctx.temp(`$wobj$${heap}`, cls.thisWtype!);
+				dctx.emit(I.local.set(obj));
+				emitFieldWrite(cls, cls.fieldIndex.get(name)!, obj, value, W.REF_ANY_NULLABLE, dctx);
+			} })), trap(dctx));
 		});
-		return info;
 	}
 
-	// `'k' in x` where `x`'s static type is genuinely `any`: with no runtime property metadata, "has `k`" is exactly "is one of the classes that declare `k`" -- a
-	// `ref.test` over every reachable one, OR-ed. A method or getter counts (JS finds a prototype member too), and so does an OPTIONAL field, for the same reason the
-	// union case above gives. Null fails every test and so answers `false`, which is what `k in undefined` should be (real JS throws; there is no throwing to do here).
-	// Shared function + `lateWorklist` for the same reason `ensureAnyDispatch` needs them: the candidate set is every class ever reached, final only once `worklist` has drained.
-	// `instanceof` a generic class: `ref.test` over every instantiation of it reached, so the function is built late, once that set is final.
+	// `instanceof` a generic class: a `ref.test` over every instantiation of it reached.
 	function ensureInstanceTest(cls: ClassInfo): FuncInfo {
-		const key		= homeKey(cls.homeModule ?? '.', cls.decl.name!);
-		const existing	= instanceTestFuncs.get(key);
-		if (existing)
-			return existing;
-
-		const { funcIndex, typeIndex } = types.func(toParams2([{key: 'recv', wtype: W.REF_ANY_NULLABLE, tsType: T.ANY}]), toResults('i32'));
-		const info: FuncInfo = { params: [W.REF_ANY_NULLABLE], result: 'i32', funcIndex, typeIndex };
-		instanceTestFuncs.set(key, info);
-		funcs.set(`<instanceof>.${key}`, info);
-
-		lateWorklist.push(() => {
-			const dctx		= new FunctionContext(`instanceof_${cls.decl.name}`, new Scope(libGlobal), plainReturn('i32'), undefined);
-			const recv		= dctx.declareLocal('$recv', W.REF_ANY_NULLABLE);
-			const members	= [...classes.values()].filter(c => c.typeIndex !== -1 && c.decl.name === cls.decl.name && c.homeModule === cls.homeModule);
-			members.forEach((c, i) => {
-				dctx.emit(I.local.get(recv.index), I.ref.test(c.typeIndex));
-				if (i)
-					dctx.emit(I.i32.or);
-			});
-			info.body = dctx.toFuncBody(1, toValType);
-		});
-		return info;
+		return synthesize(`<instanceof>.${homeKey(cls.homeModule ?? '.', cls.decl.name!)}`, () => ({ params: [anyParam('recv', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [recv]) =>
+			emitTestsAny(dctx, recv, [...classes.values()].filter(c => c.typeIndex !== -1 && c.decl.name === cls.decl.name && c.homeModule === cls.homeModule).map(c => c.typeIndex)));
 	}
 
+	// `'k' in x` where `x` is `any`: with no runtime property metadata, "has `k`" is "is an object representation declaring `k`" -- a field, getter or
+	// method, as JS finds prototype members too. A primitive or null fails every test and answers `false` (real JS throws; there is no throwing to do here).
 	function ensureAnyIn(name: string): FuncInfo {
-		const existing = anyInFuncs.get(name);
-		if (existing)
-			return existing;
-
-		const { funcIndex, typeIndex } = types.func(toParams2([{key: 'recv', wtype: W.REF_ANY_NULLABLE, tsType: T.ANY}]), toResults('i32'));
-		const info: FuncInfo = { params: [W.REF_ANY_NULLABLE], result: 'i32', funcIndex, typeIndex };
-		anyInFuncs.set(name, info);
-		funcs.set(`<any in>.${name}`, info);
-
-		lateWorklist.push(() => {
-			const dctx = new FunctionContext(`in_${name}`, new Scope(libGlobal), plainReturn('i32'), undefined);
-			const recv = dctx.declareLocal('$recv', W.REF_ANY_NULLABLE);
-			// `-1` is `ensureClass`'s scalar-backed sentinel -- no physical heap type, so no `ref.test` target.
-			const declaring = [...classes.values()].filter(c => c.typeIndex !== -1
-				&& (c.fieldIndex.has(name) || c.getterNames?.has(name) || c.methodDecls.has(name)));
-			if (!declaring.length) {
-				dctx.emit(I.i32.const(0));
-			} else {
-				declaring.forEach((c, i) => {
-					dctx.emit(I.local.get(recv.index), I.ref.test(c.typeIndex));
-					if (i)
-						dctx.emit(I.i32.or);
-				});
-			}
-			info.body = dctx.toFuncBody(1, toValType);
-		});
-		return info;
+		return synthesize(`<any in>.${name}`, () => ({ params: [anyParam('recv', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [recv]) =>
+			emitTestsAny(dctx, recv, distinctHeaps(dynamicReceivers(false).filter(({ cls }) => cls.fieldIndex.has(name) || cls.getterNames?.has(name) || cls.methodDecls.has(name))).map(r => r.heap)));
 	}
 
-	// `Object.keys/values/entries(x)` where `x`'s static type names no field list at all (the `object` keyword, a narrowed `unknown`) or names a class that is extended
-	// somewhere: what fields exist is a property of the receiver's REAL runtime type, so this is the same `ref.test` cascade `ensureAnyDispatch`/`ensureVirtualDispatch`
-	// already use. Deepest-first for the reason `ensureVirtualDispatch` gives: a subclass instance passes its base's own `ref.test` too, so a shallower arm tested first
-	// would answer with the base's shorter field list. Candidates are every reachable STRUCT-backed class; an array-, string- or boxed-scalar-backed one has no struct
-	// fields to read and is excluded, and so is `Map`, whose real answer is its own `keys`/`values`/`entries` method returning a `K[]`/`V[]` whose element KIND (`f64` for
-	// `Map<number,_>`) has no conversion to this function's single `any[]` result type. Both fall through to the final arm and trap rather than answer with a struct's internal fields.
+	// `Object.keys/values/entries(x)` where what fields exist is the receiver's RUNTIME type's (no field list, or a class extended somewhere). Deepest
+	// first, as a subclass passes its base's `ref.test` too. Only struct-backed classes have fields to list; `Map`'s `K[]`/`V[]` has no `any[]` form.
 	function ensureAnyEntries(which: 'entries' | 'keys' | 'values'): FuncInfo {
-		const existing = anyEntriesFuncs.get(which);
-		if (existing)
-			return existing;
-
-		const result = W.ARRAY.ref;
-		const { funcIndex, typeIndex } = types.func(toParams2([{key: 'recv', wtype: W.REF_ANY, tsType: T.ANY}]), toResults(result));
-		const info: FuncInfo = { params: [W.REF_ANY], result, funcIndex, typeIndex };
-		anyEntriesFuncs.set(which, info);
-		funcs.set(`<any ${which}>`, info);
-
-		lateWorklist.push(() => {
-			const dctx	= new FunctionContext(`any_${which}`, new Scope(libGlobal), plainReturn(result), undefined);
-			const recv	= dctx.declareLocal('$recv', W.REF_ANY);
-			const depthOf = (c: ClassInfo) => {
-				let d = 0;
-				for (let p = c.superClass; p; p = p.superClass)
-					++d;
-				return d;
-			};
-			const candidates = [...classes.values()]
-				.filter(c => c.typeIndex !== -1 && c.decl.name !== 'Map' && W.isRef(c.thisWtype))
-				.sort((a, b) => depthOf(b) - depthOf(a));
-
-			const buildArm = (i: number): wasm.Instr[] => {
-				if (i >= candidates.length)
-					return [I.unreachable];
-				const c = candidates[i];
-				dctx.emit(I.local.get(recv.index), I.ref.test(c.typeIndex));
-				const _cond = dctx.swapOut();
-				dctx.emit(I.local.get(recv.index), I.ref.cast(c.typeIndex));
-				emitEntriesOf(c, which, dctx);
-				return [..._cond, I.if(toValType(result), dctx.swapOut(), buildArm(i + 1))];
-			};
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(1, toValType);
+		return synthesize(`<any ${which}>`, () => ({ params: [anyParam('recv')], result: W.ARRAY.ref }), (dctx, [recv], { result }) => {
+			const owners = distinctHeaps(dynamicReceivers(false).filter(({ cls }) => cls.typeIndex !== -1 && cls.decl.name !== 'Map' && W.isRef(cls.thisWtype))
+				.sort((a, b) => depthOf(b.cls) - depthOf(a.cls)));
+			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => void emitEntriesOf(cls, which, dctx) })), trap(dctx), result);
 		});
-		return info;
 	}
 
-	// JS `===` when either side is a boxed `any`: a string or boxed primitive compares by VALUE, anything else by
-	// identity. Only kinds whose wasm type exists are tested -- a value of an absent kind can't be in the slot.
-	let anyStrictEqFunc: FuncInfo | undefined;
+	// JS `===` when either side is a boxed `any`: a string or boxed primitive compares by VALUE, anything else by identity. Only kinds whose wasm type
+	// exists are tested -- a value of an absent kind can't be in the slot.
 	function ensureAnyStrictEq(): FuncInfo {
-		if (anyStrictEqFunc)
-			return anyStrictEqFunc;
-		const param = (key: string) => ({ key, wtype: W.REF_ANY_NULLABLE, tsType: T.ANY });
-		const { funcIndex, typeIndex } = types.func(toParams2([param('a'), param('b')]), toResults('i32'));
-		const info: FuncInfo = anyStrictEqFunc = { params: [W.REF_ANY_NULLABLE, W.REF_ANY_NULLABLE], result: 'i32', funcIndex, typeIndex };
-		funcs.set('<any ===>', info);
-
-		lateWorklist.push(() => {
-			const dctx	= new FunctionContext('any_strict_eq', new Scope(libGlobal), plainReturn('i32'), undefined);
-			const a		= dctx.declareLocal('$a', W.REF_ANY_NULLABLE);
-			const b		= dctx.declareLocal('$b', W.REF_ANY_NULLABLE);
+		return synthesize('<any ===>', () => ({ params: [anyParam('a', W.REF_ANY_NULLABLE), anyParam('b', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [a, b]) => {
 			const arms: { heap: number; compare: wasm.Instr[] }[] = [];
 			if (types.hasArray('i16')) {
 				const heap = types.array('i16');
-				arms.push({ heap, compare: [I.local.get(a.index), I.ref.cast(heap), I.local.get(b.index), I.ref.cast(heap), I.call(ensureMethod(builtinTypeOwner('string')!, 'eq', [], dctx)!.funcIndex)] });
+				arms.push({ heap, compare: [I.local.get(a), I.ref.cast(heap), I.local.get(b), I.ref.cast(heap), I.call(ensureMethod(builtinTypeOwner('string')!, 'eq', [], dctx)!.funcIndex)] });
 			}
 			for (const [kind, eq] of [['f64', I.f64.eq], ['i32', I.i32.eq], ['i64', I.i64.eq]] as const) {
 				if (types.hasBox(kind)) {
 					const heap = types.box(kind);
 					const read = (l: number) => [I.local.get(l), I.ref.cast(heap), I.struct.get(heap, 0)];
-					arms.push({ heap, compare: [...read(a.index), ...read(b.index), eq] });
+					arms.push({ heap, compare: [...read(a), ...read(b), eq] });
 				}
 			}
-			const buildArm = (i: number): wasm.Instr[] => i >= arms.length
-				? [I.local.get(a.index), I.ref.cast('eq', true), I.local.get(b.index), I.ref.cast('eq', true), I.ref.eq]
-				: [I.local.get(a.index), I.ref.test(arms[i].heap), I.local.get(b.index), I.ref.test(arms[i].heap), I.i32.and, I.if('i32', arms[i].compare, buildArm(i + 1))];
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(2, toValType);
+			dctx.emit(...arms.reduceRight<wasm.Instr[]>((rest, arm) => [I.local.get(a), I.ref.test(arm.heap), I.local.get(b), I.ref.test(arm.heap), I.i32.and, I.if('i32', arm.compare, rest)],
+				[I.local.get(a), I.ref.cast('eq', true), I.local.get(b), I.ref.cast('eq', true), I.ref.eq]));
 		});
-		return info;
 	}
 
 	// Whether a `got` value converts to `want` physically. `any` on either side boxes or casts; two structs only upcast; closures by the wrapper's own rule.
@@ -10212,84 +9920,47 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				|| (W.isRef(got) && W.isRef(want) && isSubclassOf(got.ref, want.ref)))));
 	}
 
-	// A dynamic-dispatch cascade for a call through a callee whose type is `any` (core.ts `params[0](...)`): the function it holds is known only at run time, so a
-	// dispatch per call shape tests it against every closure type the program has, converts each argument to that type's parameter (one the call leaves out must take
-	// `undefined`), and the result to what the call wants. None traps. Reserved immediately so call sites can `call` it right away; the body is built by `lateWorklist`,
-	// drained only once `worklist` has fully emptied, which is what guarantees the candidate set is final.
+	// A call through an `any` callee (core.ts `params[0](...)`): tested against every closure type the program has, each argument converted to that type's
+	// parameter (one the call leaves out takes `undefined`) and the result to what the call wants. Only candidates the arguments and result fit.
 	function ensureAnyCallDispatch(argWtypes: W.Type[], want: W.Type): FuncInfo {
-		const key = `#call(${argWtypes.map(W.typeKey).join(',')})=>${W.typeKey(want)}`;
-		const existing = anyDispatchFuncs.get(key);
-		if (existing)
-			return existing;
-
-		const { funcIndex, typeIndex } = types.func(toParams2([{ key: 'callee', wtype: W.REF_ANY, tsType: T.ANY },
-			...argWtypes.map((wtype, i) => ({ key: `arg${i}`, wtype, tsType: T.ANY }))]), toResults(want));
-		const info: FuncInfo = { params: [W.REF_ANY, ...argWtypes], result: want, funcIndex, typeIndex };
-		anyDispatchFuncs.set(key, info);
-		funcs.set(`<any dispatch>.${key}`, info);
-		lateWorklist.push(() => {
-			// Only candidates every argument converts to physically: a branch that cannot compile is never the callee of a correct program.
-			// The result too: a callee whose result cannot become what the call wants is never the one a correct program calls.
+		return synthesize(`<any dispatch>.#call(${argWtypes.map(W.typeKey).join(',')})=>${W.typeKey(want)}`, () => ({
+			params: [anyParam('callee'), ...argWtypes.map((wtype, i) => anyParam(`arg${i}`, wtype))], result: want,
+		}), (dctx, [callee, ...args]) => {
 			const candidates = [...closureTypes.values()].filter(c => !c.sig.hasRest && c.sig.params.length >= argWtypes.length
 				&& argWtypes.every((w, i) => fits(w, c.sig.params[i])) && (want === 'void' || fits(c.sig.result, want))
-				&& c.sig.params.slice(argWtypes.length).every(p => (W.isNullable(p) || W.isAny(p))));
+				&& c.sig.params.slice(argWtypes.length).every(p => W.isNullable(p) || W.isAny(p)));
 			if (!candidates.length)
 				throw `no closure type in the program takes ${argWtypes.length} such argument(s) -- a call through 'any' needs at least one real candidate`;
-			const dctx = new FunctionContext(key, new Scope(libGlobal), plainReturn(want), undefined);
-			const callee = dctx.declareLocal('$callee', W.REF_ANY);
-			const argLocals = argWtypes.map((w, i) => dctx.declareLocal(`$arg$${i}`, w));
-
-			function buildArm(i: number): wasm.Instr[] {
-				if (i >= candidates.length)
-					return [I.unreachable];
-				const c = candidates[i];
-				dctx.emit(I.local.get(callee.index), I.ref.test(c.structTypeIndex));
-				const _cond = dctx.swapOut();
-				dctx.emit(I.local.get(callee.index), I.ref.cast(c.structTypeIndex));
-				emitClosureCall({ closure: c.sig, nullable: false }, () => c.sig.params.forEach((p, j) => {
-					if (j < argLocals.length) {
-						dctx.emit(I.local.get(argLocals[j].index));
+			emitTypeCascade(dctx, callee, candidates.map(c => ({ heap: c.structTypeIndex, emit: () => {
+				const result = emitClosureCall({ closure: c.sig, nullable: false }, () => c.sig.params.forEach((p, j) => {
+					if (j < args.length) {
+						dctx.emit(I.local.get(args[j]));
 						coerceTop(argWtypes[j], dctx, p);
 					} else {
 						emitAs(Identifier('undefined'), dctx, p);
 					}
 				}), dctx);
 				// A `void` call discards whatever the callee returns, as JS does.
-				if (want === 'void' && c.sig.result !== 'void')
+				if (want === 'void' && result !== 'void')
 					dctx.emit(I.drop);
 				else
-					coerceTop(c.sig.result, dctx, want);
-				return [..._cond, I.if(want === 'void' ? undefined : toValType(want), dctx.swapOut(), buildArm(i + 1))];
-			}
-
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(1 + argLocals.length, toValType);
+					coerceTop(result, dctx, want);
+			} })), trap(dctx), want);
 		});
-		return info;
 	}
 
-	// A method call on an `any`/`unknown` receiver: which class's method runs is known only at run time, so a dispatch per call shape tests the receiver against
-	// every reachable owner of `name` (strings and arrays too), converts each argument from its own static representation to that candidate's parameter, and the
-	// result to what the call wants. None traps.
+	// A method call on an `any`/`unknown` receiver: tested against every reachable owner of `name` (strings and arrays too), each argument converted from
+	// its static representation to that owner's parameter, and the result to what the call wants.
 	function ensureAnyDispatch(name: string, argWtypes: W.Type[], argTs: Type[], want: W.Type, ctx: FunctionContext): FuncInfo {
-		const key = `${name}(${argWtypes.map(W.typeKey).join(',')})=>${W.typeKey(want)}`;
-		const existing = anyDispatchFuncs.get(key);
-		if (existing)
-			return existing;
-
-		const { funcIndex, typeIndex } = types.func(toParams2([{key: 'recv', wtype: W.REF_ANY, tsType: T.ANY},
-			...argWtypes.map((wtype, i) => ({ key: `arg${i}`, wtype, tsType: argTs[i] }))]), toResults(want));
-		const info: FuncInfo = { params: [W.REF_ANY, ...argWtypes], result: want, funcIndex, typeIndex };
-
-		anyDispatchFuncs.set(key, info);
-		funcs.set(`<any dispatch>.${key}`, info);
-		lateWorklist.push(() => {
+		return synthesize(`<any dispatch>.${name}(${argWtypes.map(W.typeKey).join(',')})=>${W.typeKey(want)}`, () => ({
+			params: [anyParam('recv'), ...argWtypes.map((wtype, i) => ({ key: `arg${i}`, wtype, tsType: argTs[i] }))], result: want,
+		}), (dctx, [recv, ...args]) => {
 			// A candidate whose result cannot become what the call wants is never the one a correct program calls.
 			const methods = findAnyDispatchCandidates(name, argTs, ctx).filter(c => want === 'void' || fits(c.funcInfo.result, want));
 			// A method written in an object literal (or a class's arrow field) is a closure held in a field of that name.
 			const held = [...classes.values()].flatMap(cls => {
 				const idx	= cls.fieldIndex.get(name);
-				const wt	= idx === undefined || cls.typeIndex === -1 || methods.some(m => m.heapType === cls.typeIndex) ? undefined : cls.fields[idx].wtype;
+				const wt	= idx === undefined || cls.typeIndex === -1 || methods.some(m => m.heap === cls.typeIndex) ? undefined : cls.fields[idx].wtype;
 				if (!W.isClosure(wt))
 					return [];
 				const sig	= closureSigOf(wt);
@@ -10297,12 +9968,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			});
 			if (!methods.length && !held.length)
 				throw `no reachable class (or 'number'/'boolean'/'string'/array) declares a '${name}' callable with ${argTs.length} such argument(s) -- a dynamic dispatch on 'any' needs at least one real candidate`;
-			const dctx = new FunctionContext(key, new Scope(libGlobal), plainReturn(want), undefined);
-			const recv = dctx.declareLocal('$recv', W.REF_ANY);
-			const argLocals = argWtypes.map((w, i) => dctx.declareLocal(`$arg$${i}`, w));
 			const pushArgs = (params: W.Type[], missing: (j: number) => void) => params.forEach((p, j) => {
-				if (j < argLocals.length) {
-					dctx.emit(I.local.get(argLocals[j].index));
+				if (j < args.length) {
+					dctx.emit(I.local.get(args[j]));
 					coerceTop(argWtypes[j], dctx, p);
 				} else {
 					missing(j);
@@ -10310,268 +9978,112 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			});
 			// A `void` call discards whatever the callee returns, as JS does (`m.set(k, v);` returns the map).
 			const dropOrCoerce = (result: W.Type) => want === 'void' && result !== 'void' ? dctx.emit(I.drop) : coerceTop(result, dctx, want);
-			const arms: { heapType: number; call: () => void }[] = [
-				...methods.map(c => ({ heapType: c.heapType, call: () => {
-					if (c.isBoxedScalar)
-						dctx.emit(I.struct.get(c.heapType, 0));
+			emitTypeCascade(dctx, recv, [
+				...methods.map(c => ({ heap: c.heap, emit: () => {
+					if (c.boxed)
+						dctx.emit(I.struct.get(c.heap as number, 0));
 					// A trailing parameter the call leaves out takes its default (an optional one's implicit `undefined`).
 					pushArgs(c.funcInfo.params, j => {
 						const d = c.funcInfo.defaults?.[j];
 						if (!d)
-							throw `'${name}' needs more than ${argLocals.length} argument(s)`;
+							throw `'${name}' needs more than ${args.length} argument(s)`;
 						emitAs(d, dctx, c.funcInfo.params[j]);
 					});
 					dctx.emit(I.call(c.funcInfo.funcIndex));
 					dropOrCoerce(c.funcInfo.result);
 				} })),
-				...held.map(({ cls, idx, wt, sig }) => ({ heapType: cls.typeIndex, call: () => {
+				...held.map(({ cls, idx, wt, sig }) => ({ heap: cls.typeIndex, emit: () => {
 					const callable: W.ClosureType = { ...wt, nullable: false };
 					dctx.emit(I.struct.get(cls.typeIndex, idx));
 					coerceTop(wt, dctx, callable);
 					dropOrCoerce(emitClosureCall(callable, () => pushArgs(sig.params, j => emitAs(Identifier('undefined'), dctx, sig.params[j])), dctx));
 				} })),
-			];
-
-			function buildArm(i: number): wasm.Instr[] {
-				if (i >= arms.length)
-					return [I.unreachable];
-				dctx.emit(I.local.get(recv.index), I.ref.test(arms[i].heapType));
-				const _cond = dctx.swapOut();
-				dctx.emit(I.local.get(recv.index), I.ref.cast(arms[i].heapType));
-				arms[i].call();
-				return [..._cond, I.if(want === 'void' ? undefined : toValType(want), dctx.swapOut(), buildArm(i + 1))];
-			}
-
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(1 + argLocals.length, toValType);
+			], trap(dctx), want);
 		});
-		return info;
 	}
 
-	// A real dynamic-dispatch cascade for `recv.name` (a plain field read, not a call) where `recv`'s static type is a genuine union of >=2 different object shapes
-	// (`typeOf`'s own union case boxes this as `any`, the same physical representation `ensureAnyDispatch` already uses) -- found via a generic callback resolving
-	// its own type param to a real union, contextually (`Rule([...], $ => ({...}))`-shaped calls, once their own `T` resolves to a union like
-	// `SpreadExpr | OtherExpr` rather than an anonymous shape). Unlike `ensureAnyDispatch`, `members` is the union's own exact, bounded set -- the checker already
-	// verified every member declares this field, so this never needs a fallback "no candidate matched" arm the way `ensureAnyDispatch` does; a receiver failing every
-	// `ref.test` here would mean the checker was wrong, an internal inconsistency, not a real program to guard against. A plain-array-typed member (`number[]`,
-	// `boolean[]`, ...) has TWO real, valid physical forms at runtime: its own natural element-typed representation (`ownerFor`'s own `Array<number>`, a real `f64`
-	// array) when the value came from a precisely-typed local/field, OR the ref-kind, boxed-`any`-element representation (`Array<any>`) when built as a literal
-	// directly in a boxed-`any` position -- `case 'array'`'s own rule, found via `dwg/src/crc16.ts`'s `updateBuffer([1,2,3])` passed into a `Uint8Array | number[]`
-	// parameter (traps at runtime, `ref.test`-ing only the `f64`-array form the literal never took). `expandArrayMembers` adds both, deduped by `typeIndex`.
+	// A union member typed as a plain array has TWO physical forms: its element kind's `Array<T>` when it came from a precisely-typed slot, or `Array<any>`
+	// when built as a literal in a boxed-`any` position (`case 'array'`'s rule; dwg's `updateBuffer([1,2,3])` into `Uint8Array | number[]`). Both are members.
 	function expandArrayMembers(members: readonly ClassInfo[]): ClassInfo[] {
-		const seen = new Set<number>();
-		const out: ClassInfo[] = [];
-		const add = (m: ClassInfo) => { if (!seen.has(m.typeIndex)) { seen.add(m.typeIndex); out.push(m); } };
-		for (const m of members) {
-			add(m);
-			if (m.decl.name === 'Array') {
-				const anyForm = ensureClass('Array', [T.ANY]);
-				if (anyForm)
-					add(anyForm);
-			}
-		}
-		return out;
+		const all = members.flatMap(m => m.decl.name === 'Array' ? [m, ensureClass('Array', [T.ANY])] : [m]).filter(m => !!m);
+		return all.filter((m, i) => all.findIndex(n => n.typeIndex === m.typeIndex) === i);
 	}
 
+	// `recv.name` where `recv` is a union of >=2 object shapes (boxed as `any`), over the union's own bounded members. A member declaring neither a field
+	// nor a getter `name` is one the checker's narrowing excluded, so it is left out; a receiver matching no arm traps rather than read a missing field.
 	function ensureUnionFieldDispatch(members: readonly ClassInfo[], name: string, resultTsType: Type | undefined): FuncInfo {
 		members = expandArrayMembers(members);
-		const key = `${name}=>[${members.map(m => m.typeIndex).join(',')}]`;
-		const existing = unionFieldDispatchFuncs.get(key);
-		if (existing)
-			return existing;
-
-		// Scratch ctx, live for this whole function's life (not just the deferred body below) -- a getter-backed member (`.length` on `Array<T>`, e.g. `Uint8Array | number[]`)
-		// needs `ensureMethod` run right now, synchronously, same as any other method-resolving call site, to learn its real result type before `result` (and so this
-		// dispatcher's own signature) can be decided; `onReturn` is swapped in below but never read -- `buildArm` emits its own raw branching directly, never through `ctx.onReturn`.
-		const dctx = new FunctionContext(key, new Scope(libGlobal), plainReturn(W.REF_ANY), undefined);
-
-		// Each member's own field or `get` accessor. A member that has NEITHER is dropped rather than rejected: the checker allowed this access, so either every
-		// member has the property or it NARROWED the receiver first (`u.k === 'b' ? u.b : ...`, and every discriminated union in a real program). Codegen doesn't track
-		// narrowing, so it still sees the whole union here -- but a member the narrowing excluded cannot be the runtime value, so leaving it out of the cascade is
-		// exactly right; a receiver matching no arm reaches `buildArm`'s own trailing `unreachable` and traps, rather than reading a field that isn't there.
-		const memberFields = members.map(m => {
-			// A member declares `name` as a real field, or as a getter (`Array<T>.length` is inline asm, so `methodSig` rather than `ensureMethod` -- the
-			// same "either shape" dispatch index-syntax `get`/`set` already needs).
-			const idx = m.fieldIndex.get(name);
-			if (idx !== undefined)
-				return { cls: m, kind: 'field' as const, fieldIdx: idx, wtype: m.fields[idx].wtype };
-			if (m.getterNames?.has(name)) {
-				const sig = methodSig(m, accessorKey('get', name), dctx);
-				if (sig)
-					return { cls: m, kind: 'getter' as const, wtype: sig.result };
-			}
-			return undefined;
-		}).filter(f => !!f);
-
-		if (!memberFields.length)
-			throw `internal: no member of the union type has a field '${name}'`;
-
-		// The dispatch's own result type comes from the property's real checker type on the union (`T.lookupMember`'s own 'union' case unions each constituent's own
-		// property type together) -- NOT from comparing each member's raw *physical* wtype, which can legitimately differ even when every member's own declared TS type
-		// is identical (`Uint8Array.length`'s internally-narrowed `i32` field storage vs. `Array<T>.length`'s getter, raw asm result `u32` -- both really just `number`).
-		// Getting this wrong doesn't just pick a clumsier representation: a per-member `coerceTop(f.wtype, dctx, REF_ANY)` boxes strictly by *physical* wtype (an `i32`-kind
-		// box), while the caller's own `coerceTop(REF_ANY, ctx, wantWtype)` unboxes strictly by *wanted* type (here `f64`'s box kind) -- two different box shapes, so the
-		// caller's `ref.cast` traps at runtime. Falls back to `REF_ANY` only if the property type genuinely couldn't be resolved here (shouldn't happen -- the one real
-		// call site already required `owners.every(o => ...)` to succeed, which needs the same property to exist on every member). An OPTIONAL field may be absent, and
-		// the checker keeps optionality as a modifier rather than folding `| undefined` into the property's type (`addField`'s own comment) -- so the result is widened
-		// here the way `addField` widens the field itself, or each arm unboxed an absent `l.optional` with `ref.as_non_null`.
-		const declared	= resultTsType && typeOf(resultTsType) || W.REF_ANY;
-		const absent	= memberFields.some(f => f.kind === 'field' && f.cls.fields[f.fieldIdx].optional);
-		const result	= absent && declared !== 'void' ? types.nullable(declared) : declared;
-		dctx.onReturn = plainReturn(result);
-
-		const { funcIndex, typeIndex } = types.func(toParams2([{ key: 'recv', wtype: W.REF_ANY, tsType: T.ANY }]), toResults(result));
-		const info: FuncInfo = { params: [W.REF_ANY], result, funcIndex, typeIndex };
-		unionFieldDispatchFuncs.set(key, info);
-		funcs.set(`<union field dispatch>.${key}`, info);
-
-		worklist.push(W.withCatch(() => {
-			const recv = dctx.declareLocal('$recv', W.REF_ANY);
-
-			function buildArm(i: number): wasm.Instr[] {
-				if (i >= memberFields.length)
-					return [I.unreachable];
-				const f = memberFields[i];
-				dctx.emit(I.local.get(recv.index), I.ref.test(f.cls.typeIndex));
-				const _cond = dctx.swapOut();
-				dctx.emit(I.local.get(recv.index), I.ref.cast(f.cls.typeIndex));
-				if (f.kind === 'getter')
-					emitMethodCall(f.cls, accessorKey('get', name), [], dctx);
-				else
-					emitFieldRead(f.cls, f.fieldIdx, dctx);
-				coerceUnionArm(f.wtype, dctx, result);
-				return [..._cond, I.if(result === 'void' ? undefined : toValType(result), dctx.swapOut(), buildArm(i + 1))];
-			}
-
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(1, toValType);
-		}, key));
-		return info;
+		return synthesize(`<union field dispatch>.${name}=>[${members.map(m => m.typeIndex).join(',')}]`, () => {
+			// A getter's result type must be known now, to decide this function's signature.
+			const scratch		= new FunctionContext(name, new Scope(libGlobal), plainReturn(W.REF_ANY), undefined);
+			const memberFields	= members.flatMap(m => {
+				const idx = m.fieldIndex.get(name);
+				if (idx !== undefined)
+					return [{ cls: m, getter: false, fieldIdx: idx, wtype: m.fields[idx].wtype }];
+				const sig = m.getterNames?.has(name) ? methodSig(m, accessorKey('get', name), scratch) : undefined;
+				return sig ? [{ cls: m, getter: true, fieldIdx: -1, wtype: sig.result }] : [];
+			});
+			if (!memberFields.length)
+				throw `internal: no member of the union type has a field '${name}'`;
+			// The property's CHECKER type, not the members' physical ones, which differ where the TS types agree (`Uint8Array.length`'s `i32` field vs
+			// `Array<T>.length`'s `u32` getter) and would box inconsistently. An optional field may be absent, so it widens as `addField` widens the field.
+			const declared	= resultTsType && typeOf(resultTsType) || W.REF_ANY;
+			const absent	= memberFields.some(f => !f.getter && f.cls.fields[f.fieldIdx].optional);
+			return { params: [anyParam('recv')], result: absent && declared !== 'void' ? types.nullable(declared) : declared, memberFields };
+		}, (dctx, [recv], { result, memberFields }) => emitTypeCascade(dctx, recv, memberFields.map(f => ({ heap: f.cls.typeIndex, emit: () => {
+			if (f.getter)
+				emitMethodCall(f.cls, accessorKey('get', name), [], dctx);
+			else
+				emitFieldRead(f.cls, f.fieldIdx, dctx);
+			coerceUnionArm(f.wtype, dctx, result);
+		} })), trap(dctx), result), false);
 	}
 
-	// `arr[i]` on a real union of indexable classes (e.g. `Uint8Array | number[]`) -- same per-member `ref.test`/`ref.cast` dispatch shape as `ensureUnionFieldDispatch`,
-	// just always through each member's own `get(i)` method rather than a field/getter: every indexable class in this compiler (a typed-array view, or the real `Array<T>`
-	// struct a plain `number[]`/`boolean[]`/etc. resolves to via `ownerFor`'s own 'array' case) shares this one convention, so there's no separate "raw array" arm to handle
-	// the way `case 'index'`'s own single-receiver path still needs one.
+	// `arr[i]` on a union of indexable classes (`Uint8Array | number[]`): each member's own `__get(i)`, the one convention every indexable class shares.
+	// The result compares the members' `__get` results physically: the checker types a union receiver's indexed access as plain `any`.
 	function ensureUnionIndexDispatch(members: readonly ClassInfo[]): FuncInfo {
 		members = expandArrayMembers(members);
-		const key = `[]=>[${members.map(m => m.typeIndex).join(',')}]`;
-		const existing = unionIndexDispatchFuncs.get(key);
-		if (existing)
-			return existing;
-
-		// Same scratch-ctx-live-for-the-whole-function reasoning as `ensureUnionFieldDispatch`: `get`'s own result type must be known synchronously.
-		const dctx = new FunctionContext(key, new Scope(libGlobal), plainReturn(W.REF_ANY), undefined);
-
-		// Each member's own `__get(i)` -- its one real call site already required every member to have one.
-		const memberGets = members.map(m => {
-			const sig = methodSig(m, '__get', dctx);
-			if (!sig)
-				throw `internal: '${m.name}' (a member of a union type) has no '__get' method`;
-			return { cls: m, wtype: sig.result };
-		});
-		// `combineUnionWtypes`, not the checker's own indexing type (unlike `ensureUnionFieldDispatch`'s `T.lookupMember`-based result): `checkerTypeOf`
-		// on a union receiver's indexed access resolves to plain `any`, not `u8 | number`, so this compares each member's real `get(i)` result physically.
-		const result = W.combineUnion(memberGets.map(m => m.wtype));
-		dctx.onReturn = plainReturn(result);
-
-		const { funcIndex, typeIndex } = types.func(
-			toParams2([{ key: 'recv', wtype: W.REF_ANY, tsType: T.ANY }, { key: 'idx', wtype: 'i32', tsType: T.NUMBER }]),
-			toResults(result)
-		);
-		const info: FuncInfo = { params: [W.REF_ANY, 'i32'], result, funcIndex, typeIndex };
-		unionIndexDispatchFuncs.set(key, info);
-		funcs.set(`<union index dispatch>.${key}`, info);
-
-		worklist.push(W.withCatch(() => {
-			const recv = dctx.declareLocal('$recv', W.REF_ANY);
-			dctx.declareValue('$idx', 'i32', T.NUMBER);
-
-			function buildArm(i: number): wasm.Instr[] {
-				if (i >= memberGets.length)
-					return [I.unreachable];
-				const m = memberGets[i];
-				dctx.emit(I.local.get(recv.index), I.ref.test(m.cls.typeIndex));
-				const _cond = dctx.swapOut();
-				dctx.emit(I.local.get(recv.index), I.ref.cast(m.cls.typeIndex));
-				emitMethodCall(m.cls, '__get', [Identifier('$idx')], dctx);
-				coerceUnionArm(m.wtype, dctx, result);
-				return [..._cond, I.if(result === 'void' ? undefined : toValType(result), dctx.swapOut(), buildArm(i + 1))];
-			}
-
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(2, toValType);
-		}, key));
-		return info;
+		return synthesize(`<union index dispatch>.[]=>[${members.map(m => m.typeIndex).join(',')}]`, () => {
+			const scratch		= new FunctionContext('[]', new Scope(libGlobal), plainReturn(W.REF_ANY), undefined);
+			const memberGets	= members.map(m => {
+				const sig = methodSig(m, '__get', scratch);
+				if (!sig)
+					throw `internal: '${m.name}' (a member of a union type) has no '__get' method`;
+				return { cls: m, wtype: sig.result };
+			});
+			return { params: [anyParam('recv'), { key: 'idx', wtype: 'i32' as W.Type, tsType: T.NUMBER }], result: W.combineUnion(memberGets.map(m => m.wtype)), memberGets };
+		}, (dctx, [recv], { result, memberGets }) => emitTypeCascade(dctx, recv, memberGets.map(m => ({ heap: m.cls.typeIndex, emit: () => {
+			emitMethodCall(m.cls, '__get', [Identifier('$idx')], dctx);
+			coerceUnionArm(m.wtype, dctx, result);
+		} })), trap(dctx), result), false);
 	}
 
-	// A real dynamic-dispatch cascade for `recv.name(...args)` where `recv`'s *static* type (`owner`) has at least one reachable subclass overriding `name` (`emitMethodCall`
-	// only ever routes here when `hasDeclaredOverride` says so -- every other call stays a plain direct `call`). Same shape as `ensureAnyDispatch` (reserve a funcIndex
-	// immediately so call sites can `call` it right away; build the real cascade body once `lateWorklist` guarantees every reachable class has been discovered) --
-	// generalized to a real receiver type (not just `any`) and real method arguments (not just zero-arg). One assumption this doesn't verify: every override shares
-	// `owner`'s own resolved param/result `WasmType`s (real TS requires override signatures to stay compatible with the base's, taken here to mean "the same shape").
+	// `recv.name(...args)` where a reachable subclass of `recv`'s static type overrides `name` (`emitMethodCall` routes here only when `hasDeclaredOverride` says
+	// so). Overrides deepest-first, as a subclass instance passes every ancestor's `ref.test`; none matching is `owner`'s own resolution. Assumed, not
+	// verified: every override shares `owner`'s param/result wasm types (TS keeps override signatures compatible).
 	function ensureVirtualDispatch(owner: ClassInfo, name: string, ctx: FunctionContext): FuncInfo {
-		const key = `${owner.name}.${name}<virtual>`;
-		const existing = anyDispatchFuncs.get(key);
-		if (existing)
-			return existing;
-		// `[]`: safe even for a real-arg method -- `resolveOverload` only consults `args` to disambiguate a genuine overload set (`decls.length > 1`); a
-		// plain, non-overloaded method (the only kind this function supports, per the header comment) returns its one declaration unconditionally.
-		const base = ensureMethod(owner, name, [], ctx);
-		if (!base)
-			throw `internal: virtual dispatch requested for unknown method '${owner.name}.${name}'`;
-
-		const { funcIndex, typeIndex } = types.func([{ type: toValType(owner.thisWtype!), id: 'this' }, ...toParams(base.params)], toResults(base.result));
-		const info: FuncInfo = { params: base.params, result: base.result, funcIndex, typeIndex, defaults: base.defaults, hasRest: base.hasRest };
-		anyDispatchFuncs.set(key, info);
-		funcs.set(`<virtual dispatch>.${key}`, info);
-
-		lateWorklist.push(() => {
-			// Every *reachable* (already `ensureClass`'d, unlike `directSubclasses`' whole-source-text set) class transitively extending `owner` that overrides `name` with a real
-			// body, deepest-first: `ref.test` recognizes a value as a subtype of *every* ancestor's own struct type too (a grandchild instance passes `ref.test $Child` as well
-			// as `ref.test $GrandChild`), so a shallower arm would wrongly stop at an ancestor's override even when the receiver's real, more-derived class has its own.
-			const found: { depth: number; cls: ClassInfo }[] = [];
-			for (const cls of classes.values()) {
-				if (cls === owner || cls.typeIndex === -1 || !cls.methodDecls.get(name)?.some(d => d.body))
-					continue;
-				let depth = 0;
-				for (let p: ClassInfo | undefined = cls; p; p = p.superClass, depth++) {
-					if (p === owner) {
-						found.push({ depth, cls });
-						break;
-					}
-				}
-			}
-			const candidates = found.sort((a, b) => b.depth - a.depth).map(({ cls }) => ({ cls, funcInfo: ensureMethod(cls, name, [], ctx)! }));
-			const dctx = new FunctionContext(key, new Scope(libGlobal), plainReturn(base.result), undefined);
-			const recv = dctx.declareLocal('$recv', owner.thisWtype!);
-			// Already-evaluated argument values (pushed against `owner`'s own signature, not knowing yet which concrete override will run) -- forwarded
-			// as-is to whichever `call` actually fires, never re-evaluated.
-			const argLocals = base.params.map((p, i) => dctx.declareLocal(`$arg$${i}`, p));
-
-			const buildArm = (i: number): wasm.Instr[] => {
-				if (i >= candidates.length) {
-					// No override matched -- the receiver really is `owner` itself or a non-overriding subclass. `ensureMethod(owner, ...)` already resolved
-					// `base` by walking up to whichever ancestor defines `name`; call it directly.
-					dctx.emit(I.local.get(recv.index));
-					argLocals.forEach(l => dctx.emit(I.local.get(l.index)));
-					dctx.emit(I.call(base.funcIndex));
-					return dctx.swapOut();
-				}
-				const c = candidates[i];
-				dctx.emit(I.local.get(recv.index), I.ref.test(c.cls.typeIndex));
-				const _cond = dctx.swapOut();
-				dctx.emit(I.local.get(recv.index), I.ref.cast(c.cls.typeIndex));
-				argLocals.forEach(l => dctx.emit(I.local.get(l.index)));
-				dctx.emit(I.call(c.funcInfo.funcIndex));
-				coerceTop(c.funcInfo.result, dctx, base.result);
-				return [..._cond, I.if(base.result === 'void' ? undefined : toValType(base.result), dctx.swapOut(), buildArm(i + 1))];
+		return synthesize(`<virtual dispatch>.${owner.name}.${name}<virtual>`, () => {
+			// `[]` is safe for a real-arg method: `resolveOverload` reads `args` only to pick among a genuine overload set, which this does not support.
+			const base = ensureMethod(owner, name, [], ctx);
+			if (!base)
+				throw `internal: virtual dispatch requested for unknown method '${owner.name}.${name}'`;
+			return {
+				params: [anyParam('recv', owner.thisWtype!), ...base.params.map((wtype, i) => anyParam(`arg$${i}`, wtype))], result: base.result, base,
+				info: { params: base.params, defaults: base.defaults, hasRest: base.hasRest },
 			};
-
-			dctx.emit(...buildArm(0));
-			info.body = dctx.toFuncBody(1 + argLocals.length, toValType);
+		}, (dctx, [recv, ...args], { base }) => {
+			const call = (f: FuncInfo) => dctx.emit(...args.map(a => I.local.get(a)), I.call(f.funcIndex));
+			const overrides = [...classes.values()].filter(c => c.typeIndex !== -1 && inherits(c, owner) && c.methodDecls.get(name)?.some(d => d.body))
+				.sort((a, b) => depthOf(b) - depthOf(a));
+			emitTypeCascade(dctx, recv, overrides.map(cls => ({ heap: cls.typeIndex, emit: () => {
+				const f = ensureMethod(cls, name, [], ctx)!;
+				call(f);
+				coerceTop(f.result, dctx, base.result);
+			} })), () => {
+				dctx.emit(I.local.get(recv));
+				call(base);
+			}, base.result);
 		});
-		return info;
 	}
 
 
