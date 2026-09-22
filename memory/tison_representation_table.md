@@ -54,7 +54,15 @@ records: (1) a method call on the cheap form still dispatches to the owning clas
 array, materialise a string offset via `array.new_data`); (3) anything entering an `any` slot is boxed in the type's
 ONE canonical form, or the reader's cast traps.
 
-- **bigint as `i32`/`u32`/`i64`/`u64`** when the value provably fits (a literal, a range, an `i64`-annotated slot).
-  Needs the pseudo-types to stop being `number`-only: `i64`/`u64` currently carry `class: 'Number'`.
+**These are STACK representations, not annotations** (the user's clarification, 2026-09-22). The pseudo-types
+(`i32`, `u64`, …) are a separate, existing mechanism: an explicit type that FORCES a slot's representation. What is
+missing is the value's own choice as it flows: in `let v: bigint = 1n + 2n`, the operands and the sum can be held as
+`u32` and widen to the magnitude array only where they meet `v`'s annotated slot; in `const v = 1n + 2n`, `v` is
+typed `bigint` but its binding can simply KEEP the `u32` the expression produced.
+
+- **bigint as `i32`/`u32`/`i64`/`u64`** wherever the value provably fits (literals, a range, the result of an
+  operation on such values), widened only at a boundary: an annotated slot, a param/field, a return, an `any` box.
+  A reassigned `let` needs a common representation up front, the way `collectRangeWidenings` already picks one for
+  a numeric `let`.
 - **string as a `u32` data offset** for interned/literal strings: pass-through, comparison and printing can read the
   segment; anything that indexes or mutates materialises first.
