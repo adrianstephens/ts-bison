@@ -9098,13 +9098,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// `FunctionContext extends W.FunctionContext` are two classes.
 		const tag	= classDecl?.type === 'class_decl' ? moduleTag(stmtHomeModule.get(classDecl)) : '';
 		const key	= (typeArgs?.length ? `${name}<${typeArgs.map(t => layoutArgKey(t, global)).join(',')}>` : name) + tag;
-		// A non-generic top-level class is seeded into `classes` *eagerly* (`TStoWasm`'s seeding pass), so `typeIndex === -1` means "reserved but not yet processed"
-		// -- unlike `ensureObjectShape`, which nothing pre-seeds. A generic class is never pre-seeded: only its template lives in `userGenericClassDecls`, and each
-		// instantiation is cached lazily here on first reference.
+		// A non-generic top-level class is seeded into `classes` eagerly, unprocessed; a generic one is cached here per instantiation. `thisWtype` is set once
+		// the representation is decided, which is also what stops re-entry -- not `typeIndex`, which stays -1 for good on a scalar-backed class (`Number`).
 		let info = classes.get(key);
 		if (info && otherDeclaration(info, name, declScope))
 			info = undefined;
-		if (info && info.typeIndex !== -1)
+		if (info?.thisWtype)
 			return info;
 
 		if (!info) {
