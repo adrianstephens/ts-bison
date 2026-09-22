@@ -4337,6 +4337,18 @@ async function main() {
 	}
 
 	{
+		// An `any` argument fits every overload, so the one the checker picks would convert as if the value were its declared
+		// type. Codegen takes the candidate that accepts them all -- the one written to tell them apart at run time.
+		const { anyNumber } = await compile(`
+			export function anyNumber(): number {
+				const b: any = BigInt(5), s: any = '42', t: any = true, n: any = 3.5;
+				return Number(b) + Number(s) + Number(t) + Number(n);
+			}
+		`);
+		check('Number() on an any dispatches on the runtime type', anyNumber(), 5 + 42 + 1 + 3.5);
+	}
+
+	{
 		// A bigint whose range the checker PROVED fits a machine int is held as one -- no limb array, no `BigInt.add` -- and widens
 		// only at a boundary. Nothing is checked at run time: an unprovable value keeps the array (`bigMachineLet`'s reassignment).
 		const { bigMachine, bigMachineWide, bigMachineLet, bigMachineAny } = await compile(`

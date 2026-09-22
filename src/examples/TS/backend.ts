@@ -110,9 +110,6 @@ import * as WAT from '../wat-parser';
 //      'ToInt32'/'ToUint32' (always 0 for a non-finite value, true modulo-2^32 wraparound for a huge
 //      finite one) -- saturates to 0/i32::MIN/i32::MAX instead ('coerceTop', 'i32.trunc_sat_f64_s'/'_u')
 //      -- well-defined and never trapping, just not bit-perfect for these edge values
-//    - 'Number(x)' where x is 'any' and holds a bigint: the conversion is chosen statically, so it casts to the
-//      number box and traps on the limb array ('const a: any = BigInt(5); Number(a)'). A method call on the same
-//      value dispatches on its runtime type and works ('a.toString()') -- this needs the same dynamic dispatch.
 //  - Destructuring:
 //    - a rest property inside an *object* pattern ('{a, ...rest}' -- needs a genuinely new object type
 //      holding an arbitrary 'all fields except these' shape, not modeled yet)
@@ -9508,12 +9505,28 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 	}
 
+	// `resolveOverload` for CODEGEN: the checker picks the first overload an argument fits, and `any` fits every one of them --
+	// fine for checking, a miscompile here, since the value's real type is only known at run time and the chosen overload then
+	// converts as if it were the declared one (`Number(a)` on an `any` holding a bigint cast to the number box and trapped). An
+	// argument that is statically `any` therefore takes the candidate whose parameter accepts every OTHER candidate's -- the one
+	// written to tell them apart at run time (`Number(value: number | bigint | string | boolean)`). None such: the checker's choice.
+	function overloadForArgs(label: string, decls: MethodMember[], args: Expr[], ctx: FunctionContext, typeArgs?: Type[]): MethodMember {
+		const chosen	= resolveOverload(label, decls, args, ctx.scope, typeArgs);
+		const dynamic	= args.map((a, i) => T.isAny(ctx.narrowedTypeOf(a)) ? i : -1).filter(i => i >= 0);
+		if (!dynamic.length || decls.length < 2)
+			return chosen;
+		const paramAt	= (d: MethodMember, i: number) => T.paramTypeAt(T.FixSig(d, T.ANY), i, ctx.scope);
+		const bodied	= decls.filter(d => d.body && d.params.length >= args.length);
+		const widest	= bodied.find(d => dynamic.every(i => bodied.every(o => T.isAssignable(paramAt(o, i) ?? T.ANY, paramAt(d, i) ?? T.ANY, ctx.scope))));
+		return widest ?? chosen;
+	}
+
 	function ensureCtor(cls: ClassInfo, args: Expr[], callerCtx: FunctionContext): FuncInfo {
 		const decls = cls.methodDecls.get('constructor');
 		if (!decls)
 			throw `class '${cls.name}' needs an explicit constructor`;
 
-		return ensureCtorDecl(cls, resolveOverload(`${cls.name}'s constructor`, decls, args, callerCtx.scope));
+		return ensureCtorDecl(cls, overloadForArgs(`${cls.name}'s constructor`, decls, args, callerCtx));
 	}
 
 	// One constructor overload's compiled function, however it was chosen: by a call's arguments, or as `adoptingDecl`'s.
@@ -9656,7 +9669,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// wherever `(ref A)` is declared, no cast needed -- this is why a non-overridden inherited method stays a single, plain `call`.
 		if (!decls)
 			return owner.superClass && ensureMethod(owner.superClass, name, args, callerCtx, typeArgs);
-		let decl = resolveOverload(fullName, decls, args, callerCtx.scope, typeArgs);
+		let decl = overloadForArgs(fullName, decls, args, callerCtx, typeArgs);
 		// Qualified so it can share `funcs` with plain top-level functions (bare identifiers can't contain
 		// '.') without colliding; only suffixed when there's a real overload set to disambiguate.
 		let key = decls.length > 1 ? `${fullName}#${decls.indexOf(decl)}` : fullName;
