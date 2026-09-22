@@ -1084,7 +1084,7 @@ function noteAssignExpr(e: Expr, into: Set<string>) {
 // `collectFreeVars`'s own closure-boundary stop, needed there for correctness) -- a captured `let` mutated only via
 // a closure write keeps today's (possibly too-narrow) behavior.
 function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Type>, Type> {
-	interface OpenTarget { d: JS.Var<Type>; range?: T.NumRange; touched: boolean }
+	interface OpenTarget { d: JS.Var<Type>; base: 'number' | 'bigint'; range?: T.NumRange; touched: boolean }
 	const open: OpenTarget[] = [];
 	const result = new Map<JS.Var<Type>, Type>();
 	let loopDepth = 0;
@@ -1102,8 +1102,8 @@ function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Type>, Ty
 		if (typeof d.name !== 'string' || d.typeAnnotation || !d.init)
 			return;
 		const seed = T.toRange(checkerTypeOf(d.init, scope));
-		if (seed && seed.base === 'number')
-			open.push({ d, range: seed, touched: false });
+		if (seed)
+			open.push({ d, base: seed.base, range: seed, touched: false });
 	}
 	function looped<T>(fn: ()=>T): T {
 		loopDepth++;
@@ -1117,7 +1117,7 @@ function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Type>, Ty
 		while (open.length > mark) {
 			const o = open.pop()!;
 			if (o.touched)
-				result.set(o.d, o.range ? T.rangeToType(o.range) : T.NUMBER);
+				result.set(o.d, o.range ? T.rangeToType(o.range) : o.base === 'bigint' ? T.BIGINT : T.NUMBER);
 		}
 		return r;
 	}
@@ -1151,13 +1151,16 @@ function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Type>, Ty
 				const o = findOpen(e.target.name);
 				if (o) {
 					const op = e.operator;
-					const isExempt = ((op === '+' || op === '-') && isSmallIntLit(e.value))
+					// The exemption is for NUMBERS only: it assumes a counter stays inside i32, and a bigint that left its
+					// machine-int range would wrap where JS has arbitrary precision. An unprovable bigint reassignment
+					// widens to no range at all, which is the magnitude array.
+					const isExempt = o.base === 'number' && (((op === '+' || op === '-') && isSmallIntLit(e.value))
 						|| (!op
 							&& e.value.type === 'binary'
 							&& (e.value.operator === '+' || e.value.operator === '-')
 							&& e.value.left.type === 'identifier' && e.value.left.name === e.target.name
 							&& isSmallIntLit(e.value.right)
-						);
+						));
 					if (!isExempt)
 						contribute(o,
 							!op ? (loopDepth > 0 && exprMentionsName(e.target.name, e.value) ? undefined : T.toRange(checkerTypeOf(e.value, scope)))
