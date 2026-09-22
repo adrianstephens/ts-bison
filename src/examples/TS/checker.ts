@@ -1215,6 +1215,8 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 export interface FlowSlot { type: Type; element?: boolean }
 
 export const flowSlotOf = (e: Expr): FlowSlot | undefined => (e as { flowSlot?: FlowSlot }).flowSlot;
+// The type the check pass gave `e`, precise (unwidened) and narrowed where it stands; `??=`, so the first real check wins.
+export const checkedTypeOf = (e: Expr): Type | undefined => (e as { checkedType?: Type }).checkedType;
 
 // `??=`: the first real (unmuted) check wins, the same reasoning as `fn.scope ??=`. The slot's own scope travels with it,
 // stamped onto the refs that carry none (`T.stampScope`), since the reader has only the VALUE's scope to resolve in.
@@ -1401,7 +1403,7 @@ function hoist(stmts: Stmt[], scope: Scope) {
 const AUTO_ARRAY			= TS.ArrayType(T.ANY);
 const isEmptyArrayLiteral	= (e?: Expr) => e?.type === 'array' && !e.elements.length;
 
-function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation = d.typeAnnotation, err?: Err) {
+function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation = d.typeAnnotation, err?: Err, stamp = false) {
 	if (typeof d.name === 'string') {
 		// A wasm-level pseudo-type annotation (`i32`/etc, see `T.WASM_PSEUDO_TYPES`) must survive
 		// resolution intact -- every real consumer (backend.ts's `builtinTypes`) matches it *by name*,
@@ -1422,7 +1424,7 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 			// value -- silently binding to a same-named type in an IMPORTING module. Only a bare ref was stamped before.
 			: typeAnnotation ? T.resolve(scope, T.stampScope(typeAnnotation, scope), undefined, stopAtPseudoType)
 			: isEmptyArrayLiteral(d.init) ? AUTO_ARRAY
-			: d.init ? T.widenNullish(typeOf(d.init, scope, widen, undefined, undefined, err), scope) : T.ANY);
+			: d.init ? T.widenNullish(typeOf(d.init, scope, widen, undefined, undefined, err, stamp), scope) : T.ANY);
 		// TS 4.4 aliased conditions: a `const`'s initializer stays true for its whole lifetime, so narrowing the const
 		// also narrows through what its initializer itself would narrow (`narrow()`'s `case 'identifier'` reads this).
 		if (!widen && d.init)
@@ -1437,7 +1439,7 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 				scope.addNarrowing(d.name, T.combineTypes(kept));
 		}
 	} else {
-		const t = typeAnnotation ?? (d.init && T.widenNullish(typeOf(d.init, scope, widen, undefined, undefined, err), scope));
+		const t = typeAnnotation ?? (d.init && T.widenNullish(typeOf(d.init, scope, widen, undefined, undefined, err, stamp), scope));
 		if (t)
 			bindPattern(scope, d.name, t, d.init, !widen, err);
 		else
@@ -1741,13 +1743,14 @@ function instantiate(sig: TS.CallSig, argTs: (Type | undefined)[], typeArgs: Typ
 
 // `widen: false` gives an expression's precise type -- what an assignability check compares, as TS checks a fresh literal.
 type typeOf = (e: Expr, scope: Scope, expected?: Type, widen?: boolean)=>Type;
-export function typeOf1(err?: Err): typeOf {
-	return (e, scope, expected, widen = true) => typeOf(e, scope, widen, expected, undefined, err);
+export function typeOf1(err?: Err, stamp = true): typeOf {
+	return (e, scope, expected, widen = true) => typeOf(e, scope, widen, expected, undefined, err, stamp);
 }
 
 // `expected`: the contextual type this expression is checked against, when known -- lets a generic call whose type params aren't
 // determined by its arguments (`new Promise<T>(...)`) infer them from where the result is going, like TS's own contextual typing.
-export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yieldCollector?: Type[], err?: Err): Type {
+// `stamp`: this is the check pass (`typeOf1`), not a trial or a later query, so each node it types records that type (`checkedTypeOf`).
+export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yieldCollector?: Type[], err?: Err, stamp = false): Type {
 	// `recurse` always computes `e`'s *precise* type -- widening is never threaded through the walk, only applied once,
 	// at the very bottom, to whatever this whole call ultimately produces -- only the single bootstrap call at the bottom passes the real one through.
 
@@ -1783,6 +1786,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 		if (cached !== undefined)
 			return cached;
 		const result = recurseUncached(e, expected);
+		if (stamp && !narrowing && !scope.isGenericTemplate())
+			(e as { checkedType?: Type }).checkedType ??= result;
 		if (!byExpected)
 			recurseCache.set(e, byExpected = new Map());
 		byExpected.set(expected, result);
@@ -1940,23 +1945,23 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						switch (p.type) {
 							case 'method':
 								applyContextualParams(p.params, expectedMember, scope);
-								checkFunctionBody(p, p.body, scope, hasMod(p, 'async'), hasMod(p, 'generator'), hasMod(p, 'generator'), err);
+								checkFunctionBody(p, p.body, scope, hasMod(p, 'async'), hasMod(p, 'generator'), hasMod(p, 'generator'), err, undefined, stamp);
 								if (key !== undefined)
 									push(TS.TypeMethod(p.key, T.FixSig(p, T.ANY)));
 								break;
 							case 'get':
-								checkFunctionBody(p, p.body, scope, false, false, false, err);
+								checkFunctionBody(p, p.body, scope, false, false, false, err, undefined, stamp);
 								push(TS.TypeProperty(p.key, p.returnType ?? T.ANY));
 								break;
 							case 'set':
-								checkFunctionBody(p, p.body, scope, false, false, false, err);
+								checkFunctionBody(p, p.body, scope, false, false, false, err, undefined, stamp);
 								break;
 							case 'field': {
 								// A literal stays literal where its context expects one (TS's isLiteralOfContextualType): `{ kind: "mod" }` as a `Mod`.
 								// A value `as const` reaches is itself in the const context, and does not widen.
 								const valueConst = isConstContext(expected) ? constContextOf(p.value!, expected.typeArgs?.[0] && key !== undefined ? contextualMember(expected.typeArgs[0], key, scope) : undefined) : undefined;
-								const _t = isConstContext(expected) && valueConst ? typeOf(p.value!, scope, false, valueConst, yieldCollector, err)
-									: widenForContext(typeOf(p.value!, scope, false, expectedMember, yieldCollector, err), expectedMember, scope);
+								const _t = isConstContext(expected) && valueConst ? typeOf(p.value!, scope, false, valueConst, yieldCollector, err, stamp)
+									: widenForContext(typeOf(p.value!, scope, false, expectedMember, yieldCollector, err, stamp), expectedMember, scope);
 								if (key !== undefined)
 									push(TS.TypeProperty(p.key, _t));
 								break;
@@ -1969,12 +1974,12 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 
 			case 'function': {
 				const csig = applyContextualParams(e.params, expected, scope);
-				checkFunctionBody(e, e.body, ownThis(new Scope(scope)), hasMod(e, 'async'), hasMod(e, 'generator'), hasMod(e, 'generator'), err, shapedHint(csig?.returnType, scope));
+				checkFunctionBody(e, e.body, ownThis(new Scope(scope)), hasMod(e, 'async'), hasMod(e, 'generator'), hasMod(e, 'generator'), err, shapedHint(csig?.returnType, scope), stamp);
 				return TS.FunctionType(T.FixSig(e, T.ANY, e.returnType));
 			}
 			case 'arrow': {
 				const csig = applyContextualParams(e.params, expected, scope);
-				checkFunctionBody(e, e.body, scope, hasMod(e, 'async'), false, false, err, shapedHint(csig?.returnType, scope));
+				checkFunctionBody(e, e.body, scope, hasMod(e, 'async'), false, false, err, shapedHint(csig?.returnType, scope), stamp);
 				return TS.FunctionType(T.FixSig(e, T.ANY, e.returnType));
 			}
 
@@ -2561,7 +2566,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					const rightExpected = e.operator === '??' ? T.nonNullable(lt, scope) : undefined;
 					const rightScope	= e.operator === '&&' ? narrow(e.left, scope, true) : e.operator === '||' ? narrow(e.left, scope, false) : scope;
 					stampBranch(e.right, rightScope, scope);
-					const rt	= typeOf(e.right, rightScope, false, rightExpected, yieldCollector, err);
+					const rt	= typeOf(e.right, rightScope, false, rightExpected, yieldCollector, err, stamp);
 					return T.combineTypes([T.logicalLeftPart(lt, e.operator, scope), rt]);
 				}
 				const rt = recurse(e.right);
@@ -2603,8 +2608,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// Precise per branch (`widen: false`) -- `typeOf`'s own final wrap widens the combined result once, if
 				// the caller wants that, same reasoning as the logical-operator case above.
 				return T.combineTypes([
-					typeOf(e.consequent, thenScope, false, expected, yieldCollector, err),
-					typeOf(e.alternate, elseScope, false, expected, yieldCollector, err)
+					typeOf(e.consequent, thenScope, false, expected, yieldCollector, err, stamp),
+					typeOf(e.alternate, elseScope, false, expected, yieldCollector, err, stamp)
 				]);
 			}
 
@@ -2636,7 +2641,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 			}
 
 			case 'class':
-				return checkClass(e as TS.Class, scope, err);
+				return checkClass(e as TS.Class, scope, err, stamp);
 
 			case 'as': {
 				const anno = e.typeAnnotation;
@@ -2670,7 +2675,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 // of its own. Purely an inference hint -- it shapes the body's own types (an array literal against a
 // tuple becomes a tuple) and never produces an assignability diagnostic, which is what `expected`, the
 // DECLARED return type, is for.
-function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefined, scope: Scope, async: boolean, skipReturn?: boolean, generator?: boolean, err?: Err, contextualReturn?: Type) {
+function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefined, scope: Scope, async: boolean, skipReturn?: boolean, generator?: boolean, err?: Err, contextualReturn?: Type, stampTypes = false) {
 	if (!body)
 		return;
 
@@ -2754,7 +2759,7 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 		// => number = (a, b) => ...`) typed its own params as `any`, so `Array.sort` could not be called
 		// without an explicit comparator at all.
 		// Checked precise; an unannotated parameter's own type is the widened one, as TS infers it.
-		const precise	= p.default && typeOf(p.default, inner, false, anno, undefined, err);
+		const precise	= p.default && typeOf(p.default, inner, false, anno, undefined, err, stampTypes);
 		const dt		= precise && T.widenLiterals(precise);
 		if (err && precise && anno && !checkFlow(p.default, precise, anno, inner, (p as any).pos, inner, err))
 			err(SEVERITY.ERROR, (p as any).pos)`Default value of type '${show().type(precise)}' is not assignable to parameter type '${show().type(anno)}'`;
@@ -2809,12 +2814,12 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 
 	if (Array.isArray(body)) {
 		if (expected) {
-			checkBlock(body, inner, typeOf1(err), (s, scope, typeOf1, checkStmt1) => {
+			checkBlock(body, inner, typeOf1(err, stampTypes), (s, scope, typeOf1, checkStmt1) => {
 				stamp(s, scope);
 				checkStmt(s, scope, typeOf1, checkStmt1, err);
 				if (s.type === 'return' && s.argument) {
 					const argument = s.argument;
-					const t = typeOf(argument, scope, false, expected, undefined, err);
+					const t = typeOf(argument, scope, false, expected, undefined, err, stampTypes);
 					if (err) {
 						if (!checkFlow(argument, T.unwrapIfAsync(t, scope, async), expected, scope, (argument as any).pos, scope, err))
 							err(SEVERITY.ERROR, (argument as any).pos)`Type '${show().type(t)}' is not assignable to declared return type '${show().type(expected)}'`;
@@ -2825,7 +2830,7 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 			});
 
 		} else if (isPredicate) {
-			checkBlock(body, inner, typeOf1(err), (s, scope, typeOf1, checkStmt1) => {
+			checkBlock(body, inner, typeOf1(err, stampTypes), (s, scope, typeOf1, checkStmt1) => {
 				stamp(s, scope);
 				checkStmt(s, scope, typeOf1, checkStmt1, err);
 			});
@@ -2835,12 +2840,12 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 			const	returns: {s: (Stmt & {type: 'return'}), type?: Type}[] = [];
 			const	yields		= generator ? [] as Type[] : undefined;
 			checkBlock(body, inner,
-				(e: Expr, scope: Scope, expected?: Type, widen = true) => typeOf(e, scope, widen, expected, yields, err),
+				(e: Expr, scope: Scope, expected?: Type, widen = true) => typeOf(e, scope, widen, expected, yields, err, stampTypes),
 				(s, scope, typeOf1, checkStmt1) => {
 					stamp(s, scope);
 					checkStmt(s, scope, typeOf1, checkStmt1, err);
 					if (s.type === 'return')
-						returns.push({s, type: s.argument && widenForContext(typeOf(s.argument, scope, false, inferHint, undefined, err), inferHint, scope)});
+						returns.push({s, type: s.argument && widenForContext(typeOf(s.argument, scope, false, inferHint, undefined, err, stampTypes), inferHint, scope)});
 				}
 			);
 
@@ -2872,7 +2877,7 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 		// Stamped like a block body's statements, so towasm's closure sees what this saw (a capture narrowed outside it).
 		if (!noStamp && !narrowing)
 			(body as any).scope ??= inner;
-		const t = typeOf(body, inner, false, expected ?? inferHint, undefined, err);
+		const t = typeOf(body, inner, false, expected ?? inferHint, undefined, err, stampTypes);
 		if (expected) {
 			if (err && !checkFlow(body as Expr, T.unwrapIfAsync(t, inner, async), expected, inner, (body as any).pos, inner, err))
 				err(SEVERITY.ERROR, (body as any).pos)`Type '${show().type(t)}' is not assignable to declared return type '${show().type(expected)}'`;
@@ -2882,7 +2887,7 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 		}
 	}
 }
-function checkClass(c: TS.Class, scope: Scope, err?: Err) {
+function checkClass(c: TS.Class, scope: Scope, err?: Err, stamp = false) {
 	const { instance, value, superType } = classShapes(c, scope);
 	const { inst: instScope, stat: statScope } = classBodyScopes(c, scope, instance, value, superType);
 
@@ -2891,7 +2896,7 @@ function checkClass(c: TS.Class, scope: Scope, err?: Err) {
 			case 'field':
 				if (m.value) {
 					const inner = hasMod(m, 'static') ? statScope : instScope;
-					const t		= typeOf(m.value, inner, false, m.typeAnnotation, undefined, err);
+					const t		= typeOf(m.value, inner, false, m.typeAnnotation, undefined, err, stamp);
 					if (m.typeAnnotation && err) {
 						if (!checkFlow(m.value, t, m.typeAnnotation, inner, (m as any).pos, inner, err))
 							err(SEVERITY.ERROR, (m as any).pos)`Type '${show().type(t)}' is not assignable to type '${show().type(m.typeAnnotation)}'`;
@@ -2901,13 +2906,13 @@ function checkClass(c: TS.Class, scope: Scope, err?: Err) {
 				}
 				break;
 			case 'method':
-				checkFunctionBody(m, m.body, hasMod(m, 'static') ? statScope : instScope, hasMod(m, 'async'), m.key === 'constructor' || hasMod(m, 'generator'), hasMod(m, 'generator'), err);
+				checkFunctionBody(m, m.body, hasMod(m, 'static') ? statScope : instScope, hasMod(m, 'async'), m.key === 'constructor' || hasMod(m, 'generator'), hasMod(m, 'generator'), err, undefined, stamp);
 				break;
 			case 'get':
-				checkFunctionBody(m, m.body, hasMod(m, 'static') ? statScope : instScope, false, false, false, err);
+				checkFunctionBody(m, m.body, hasMod(m, 'static') ? statScope : instScope, false, false, false, err, undefined, stamp);
 				break;
 			case 'set':
-				checkFunctionBody(m, m.body, hasMod(m, 'static') ? statScope : instScope, false, true, false, err);
+				checkFunctionBody(m, m.body, hasMod(m, 'static') ? statScope : instScope, false, true, false, err, undefined, stamp);
 				break;
 			case 'static_block':
 				checkBlock(m.body, new Scope(statScope), typeOf1(err), checkStmt1(err));
@@ -3114,7 +3119,7 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 					}
 				}
 				if (!stmt.ambient)
-					hoistVar(scope, d, stmt.kind !== 'const', undefined, err);
+					hoistVar(scope, d, stmt.kind !== 'const', undefined, err, true);
 			}
 			break;
 		}
@@ -3160,7 +3165,7 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 				const elemT = stmt.kind === 'in' ? (typeOf(stmt.right, inner), T.STRING) : iterationOrReport(typeOf(stmt.right, inner), inner, getPos(stmt.right)!, err, stmt.kind === 'of await').yield;
 				if (stmt.init.type === 'var_decl') {
 					for (const d of stmt.init.declarations)
-						hoistVar(inner, d, true, d.typeAnnotation ?? elemT, err);
+						hoistVar(inner, d, true, d.typeAnnotation ?? elemT, err, true);
 				} else {
 					typeOf(stmt.init, inner);
 				}
@@ -3222,11 +3227,11 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 
 		case 'function_decl':
 			if (stmt.body)
-				checkFunctionBody(stmt, stmt.body, ownThis(flowContainer(scope)), hasMod(stmt, 'async'), hasMod(stmt, 'generator'), hasMod(stmt, 'generator'), err);
+				checkFunctionBody(stmt, stmt.body, ownThis(flowContainer(scope)), hasMod(stmt, 'async'), hasMod(stmt, 'generator'), hasMod(stmt, 'generator'), err, undefined, true);
 			break;
 
 		case 'class_decl':
-			checkClass(stmt, scope, err);
+			checkClass(stmt, scope, err, true);
 			break;
 
 		case 'export_decl':

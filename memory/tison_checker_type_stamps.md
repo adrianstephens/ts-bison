@@ -32,3 +32,20 @@ substituted as declared types already are); the checker evaluates some expressio
 resolution, contextual typing trials with different `expected`), so a stamp must be the check pass's final
 answer, not the last trial's; synthesized nodes the backend builds (`Identifier('$key')` in runtime helpers)
 never met the checker and need their type supplied at construction.
+
+## Step 1 done: the checker stamps (2026-09-22)
+
+`checkedTypeOf(e)` (checker.ts) is the type the CHECK PASS gave `e`: precise (unwidened), narrowed where it stands,
+first real check wins. `stamp` is threaded, not global: `typeOf1` (the check pass's typeOf) passes it, and so do
+`checkFunctionBody`/`checkClass`/`hoistVar` when their caller stamps -- so a closure body walked by an overload TRIAL
+(`candidateFits`, the arg trial) never stamps, and neither do `narrow`'s re-walks, hoist-time typing, return-type
+inference or generic templates. No mutation: `T.stampScope` on every result was tried and removed (it tags shared
+type objects). Corpus A/B identical on every count; difftest unchanged.
+
+**Measured** (`assistant/stamp-agreement.js`, a `-r` preload over difftest's 2213 programs; `stamp-coverage.ts` lists a
+program's unstamped nodes): the backend makes **504,664** typeOf queries (~228 per program). 266k agree with the
+stamp, 49k disagree, 190k hit unstamped nodes. Disagreements: `this` stamp vs the concrete class (37k -- substitute
+`this`); a narrowed stamp vs a query that lost the narrowing (`Tok` vs `Tok | undefined`, `number` vs `any`: the stamp
+is BETTER, ~10k); a type param stamp in a generic body vs the instantiation's type (substitute); `number` vs the
+backend's range-widened `i32` (representation, constraint 1). Unstamped: 125k are lib class bodies reached via
+`ensureClass` (generic templates, or bodies the backend clones per instantiation) -- the next thing to explain.
