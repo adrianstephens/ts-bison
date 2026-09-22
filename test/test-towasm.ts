@@ -4337,6 +4337,22 @@ async function main() {
 	}
 
 	{
+		// Each distinct string literal is materialized ONCE into a global, not per evaluation (a literal in a loop allocated a
+		// fresh array every iteration). Sharing one array is unobservable: a JS string is a value and `===` compares contents.
+		const { sharedLiterals } = await compile(`
+			export function sharedLiterals(): number {
+				let n = 0;
+				for (let i = 0; i < 3; i++) {
+					const s = "ab";
+					n += s.length + (s === "ab" ? 1 : 0) + (s === "zz" ? 100 : 0) + ("a" + "b" === s ? 10 : 0);
+				}
+				return n;
+			}
+		`);
+		check('a literal is materialized once, still a value', sharedLiterals(), 39);
+	}
+
+	{
 		// An `any` argument fits every overload, so the one the checker picks would convert as if the value were its declared
 		// type. Codegen takes the candidate that accepts them all -- the one written to tell them apart at run time.
 		const { anyNumber } = await compile(`

@@ -264,7 +264,7 @@ interface ReturnHandler {
 // `declareParams` applies the default in the callee, which is where JS evaluates it anyway.
 interface ResolvedParam { key: BindingTarget; wtype: W.Type; tsType: Type; calleeDefault?: { value: Expr; tsType: Type } }
 
-interface Global extends W.Local {init: Expr, mut: boolean}
+interface Global extends W.Local {init?: Expr, initInstrs?: wasm.Instr[], mut: boolean, stringData?: { offset: number; length: number }}
 
 class FunctionContext extends W.FunctionContext {
 	// Set when this FuncCtx is a nested `function_decl`'s own body that's allowed to call itself by name: a call to `name` resolves to a direct, statically-known `call funcIndex` (reusing the same env).
@@ -3822,10 +3822,17 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	//  Expression lowering -- every case leaves exactly one value on the stack
 	// ===================================================================
 
+	// `array.new_data`'s two `i32` operands are a byte offset and an *element* count into the module's one shared passive data
+	// segment -- `intern`'s return value and `s.length` already match both. It is a CONSTANT expression, so each distinct string
+	// is materialized once into a global rather than per evaluation: a literal in a loop allocated a fresh array every iteration.
+	// Sharing one array is unobservable -- a JS string is a value, and `===` on strings compares contents (`String.eq`).
 	function emitStringConst(s: string, ctx: FunctionContext): void {
-		// `array.new_data`'s two `i32` operands are a byte offset and an *element* count into the module's
-		// one shared passive data segment -- `internString`'s return value and `s.length` already match both, no conversion needed.
-		ctx.emit(I.i32.const(data.intern(s)), I.i32.const(s.length), I.array.new_data(types.array('i16'), 0));
+		const offset	= data.intern(s);
+		const name		= `#str$${offset}$${s.length}`;
+		if (!globals.has(name))
+			globals.set(name, { wtype: W.ARRAY.i16, index: globals.size, mut: true, stringData: { offset, length: s.length },
+				initInstrs: [I.array.new_fixed(types.array('i16'), 0)] });
+		ctx.emit(I.global.get(globals.get(name)!.index));
 	}
 
 	// Looked up by name against `classes` rather than taking `ClassInfo`s, since `coerceTop`'s callers only ever have the bare
@@ -10502,7 +10509,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		(mod.exports ??= []).push({ name: 'memory', kind: 'memory', index: 0 });
 	}
 	
-	mod.globals			= Array.from(globals.entries()).map(([name, {init, wtype, mut}]) => {
+	mod.globals			= Array.from(globals.entries()).map(([name, {init, initInstrs, wtype, mut}]) => {
+		if (initInstrs)
+			return {type: { mut, type: toValType(wtype) }, init: initInstrs};
 		if (init) {
 			const type = { mut, type: toValType(wtype) };
 			if (T.isNullLiteral(init)) {
@@ -10520,6 +10529,18 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		throw `global '${name}' needs a compile-time-constant initializer`;
 	});
+
+	// `array.new_data` is not a constant expression (V8 rejects it), so each string global starts as an empty array and the
+	// start function fills it once, before any top-level statement runs. Still one materialization per program, not per use.
+	const strings = [...globals.values()].flatMap(g => g.stringData
+		? [I.i32.const(g.stringData.offset), I.i32.const(g.stringData.length), I.array.new_data(types.array('i16'), 0), I.global.set(g.index)]
+		: []);
+	if (strings.length) {
+		const top = funcs.get('__toplevel')!.body;
+		if (!top)
+			throw 'internal: the start function must be compiled before its string globals are filled';
+		top.body = [...strings, ...top.body];
+	}
 
 	mod.datas			= [{ mode: 'passive', bytes: data.bytes }];
 	if (tags.length)
