@@ -290,12 +290,6 @@ class FunctionContext extends W.FunctionContext {
 	// The contextual type of the CALL being compiled, for a generic method's instantiation (`ensureMethod`); every call sets it afresh, so a nested one never reads its parent's.
 	callContext?:		Type;
 
-	// Updated by `emitStmt`'s own entry point, from each statement's own `(stmt as any).scope` checker stamp (`scopeOfStmt`'s comment) -- `scope` itself stays the one static, whole-function scope set at construction.
-	// Consulted only by the two real union-member-dispatch fallbacks (`case 'member'`/`case 'index'`) that need a receiver's real *narrowed* type (`switch (m.type) { case 'm1': m.a ...}`).
-	// Every other lookup still goes through `scope` directly, since a lib generic method body's own stamp reflects its unresolved template type params, not the concrete per-instantiation substitution `scope` carries.
-	// (`case 'var_decl'`'s own longstanding bypass, just above, hit this same tension first.)
-	stmtScope?: Scope;
-	get typeScope(): Scope { return this.stmtScope ?? this.scope; }
 
 	constructor(name: string, public scope: Scope, public onReturn: ReturnHandler, public owner?: ClassInfo, public homeModule = '.') {
 		super(name);
@@ -335,18 +329,19 @@ class FunctionContext extends W.FunctionContext {
 		const unwrapped = unwrapAs(e);
 		const t = this.narrowedValueTypeOf(unwrapped);
 		// A value typed `never` (an exhausted switch's `default:`, tocode.ts `(type as any).type`) has no type but the asserted one.
-		return unwrapped !== e && !T.unionMembers(t, this.scope).length ? checkerTypeOf(e, this.typeScope) : t;
+		return unwrapped !== e && !T.unionMembers(t, this.scope).length ? this.typeAt(e) : t;
 	}
 
 	// Where `e`'s physical type is decided. A call has no slot: its value is what the instance built, and a generic
 	// instance is chosen with the NARROWED arguments (`box(v)` inside `if (v === null)` builds `{value: null}`).
-	// Nor does an array literal: its storage is its elements' as narrowed (`p.t ? [p.t] : []` is a `number[]`).
-	physicalScope(e: Expr): Scope {
-		return e.type === 'call' || e.type === 'new' || e.type === 'array' ? this.typeScope : this.scope;
+	// Nor does an array literal: its storage is its elements' as narrowed (`p.t ? [p.t] : []` is a `number[]`) --
+	// which is what the checker gave the node, so those read their stamp; everything else reads its slot.
+	physicalTypeOf(e: Expr): Type {
+		return e.type === 'call' || e.type === 'new' || e.type === 'array' ? this.typeAt(e) : checkerTypeOf(e, this.scope);
 	}
 
 	narrowedValueTypeOf(unwrapped: Expr): Type {
-		const base = checkerTypeOf(unwrapped, this.physicalScope(unwrapped));
+		const base = this.physicalTypeOf(unwrapped);
 		// `any` counts as well as a real union: a field read off a NARROWED union receiver (`w.body` inside `if (w.kind === 'w')`)
 		// has no baseline, since `ctx.scope` still sees the whole union, on which `body` doesn't exist.
 		if (!(T.isAny(base) || T.resolve(this.scope, base).type === 'union'))
@@ -361,21 +356,10 @@ class FunctionContext extends W.FunctionContext {
 		return t && this.owner?.thisTsType ? T.substituteThisType(t, this.owner.thisTsType) : t;
 	}
 
-	// Emit `fn` with `ctx.stmtScope` refined by `test` holding (or failing), for a ternary's or logical operator's own branch.
-	// Narrowing reaches codegen only through `stmtScope`, and the checker stamped a scope on STATEMENTS alone -- so a receiver
-	// narrowed by the very expression being emitted (`p ? p.typeArgs![0] : x`) was invisible and every read through it fell
-	// back to `any`. `typeScope`, not `scope`, so a branch inside an already-narrowed statement composes rather than resets.
-	// `branch`'s own stamp (`stampBranch`, checker.ts) comes first: re-deriving reaches the same scope only when `ctx.typeScope`
-	// is the one the checker used, which a substituted generic body's deliberately is NOT (see `substituteTypeParams`) -- and
-	// where that stamp is correctly absent, this falls back to the same re-derivation.
-	inNarrowed<R>(branch: Expr, test: Expr, sense: boolean, fn: () => R): R {
-		const saved = this.stmtScope;
-		this.stmtScope = (branch as any).scope as Scope ?? narrow(test, this.typeScope, sense);
-		try {
-			return fn();
-		} finally {
-			this.stmtScope = saved;
-		}
+	// `e`'s checked type, widened as `checkerTypeOf` widens; a node synthesized after the check pass has no stamp and is typed where it stands.
+	typeAt(e: Expr, widen = true): Type {
+		const t = this.stampedTypeOf(e);
+		return t ? (widen ? T.widenLiterals(t) : t) : checkerTypeOf(e, this.scope, widen);
 	}
 
 	// A `NS.name` read: qualified by a namespace import rather than by a local binding.
@@ -403,12 +387,6 @@ class FunctionContext extends W.FunctionContext {
 		}
 	}
 
-	// Like `checkerTypeOf(e, ctx.scope)`, but when a receiver's unnarrowed type is a real union, prefer the enclosing
-	// statement's `ctx.stmtScope` when it actually narrows that union (`switch (m.type) { case 'm1': m.a }` needs it).
-	// `ctx.scope` is the baseline and wins whenever it isn't a union -- `stmtScope`'s stamped type can otherwise diverge
-	// for reasons unrelated to narrowing (a synthetic, towasm-only identifier the checker never stamped reads bare `any`;
-	// a lib generic body's stamp reflects its template, not the concrete per-instantiation substitution `ctx.scope` has;
-	// the checker can fully structuralize where `ctx.scope` keeps its clean nominal `ref`) -- only mattering once a union is.
 	// A type guard call (`x is P`, not `asserts`) its argument's type settles: `true` when every value of that type is a `P`,
 	// `false` when none can be, `undefined` when only the value can tell. Decided by the checker's own comparability.
 	staticGuard(test: Expr): boolean | undefined {
@@ -418,7 +396,7 @@ class FunctionContext extends W.FunctionContext {
 		}
 		if (test.type !== 'call')
 			return undefined;
-		const scope	= this.typeScope;
+		const scope	= this.scope;
 		const fn	= T.resolveOwn(checkerTypeOf(test.callee, scope), scope);
 		if (fn.type !== 'function' || fn.typeParams?.length)
 			return undefined;
@@ -2186,9 +2164,9 @@ function primitivePart(t: TS.IntersectionType, scope: Scope): Type | undefined {
 // its own `[Symbol.iterator]` is for a value known only as an `Iterable`.
 function iteratesByProtocol(e: Expr, ctx: FunctionContext): T.IterationTypes | undefined {
 	const t = ctx.narrowedTypeOf(e);
-	if (T.unionMembers(t, ctx.typeScope).every(m => arrayPartOf(m, ctx.typeScope)) || !T.lookupMember(t, '[Symbol.iterator]', ctx.typeScope))
+	if (T.unionMembers(t, ctx.scope).every(m => arrayPartOf(m, ctx.scope)) || !T.lookupMember(t, '[Symbol.iterator]', ctx.scope))
 		return undefined;
-	const it = T.iterationTypes(t, ctx.typeScope);
+	const it = T.iterationTypes(t, ctx.scope);
 	if (!it)
 		throw `'${T.typeKey(t)}' has '[Symbol.iterator]()' but its iterator has no 'next()'`;
 	return it;
@@ -2204,7 +2182,7 @@ function expandTupleSpreads(args: Expr[], ctx: FunctionContext): Expr[] {
 	return args.flatMap(a => {
 		if (a.type !== 'spread' || !reemittable(a.operand))
 			return [a];
-		const t = T.resolve(ctx.typeScope, ctx.narrowedTypeOf(a.operand));
+		const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(a.operand));
 		if (t.type !== 'tuple')
 			return [a];
 		return t.elements.map((_, i): Expr => JS.Index(a.operand, Literal(i)));
@@ -2219,7 +2197,7 @@ function expandTupleSpreads(args: Expr[], ctx: FunctionContext): Expr[] {
 // An index read TS types as possibly `undefined` (`args[1]` on `[A] | [A, B]`, an optional tuple element, `(T | undefined)[]`):
 // JS reads past the end as `undefined`, where `array.get` traps, so such a read is bounds-checked.
 function readsPastEnd(e: Expr, ctx: FunctionContext): boolean {
-	return T.unionMembers(T.resolve(ctx.typeScope, ctx.narrowedTypeOf(e)), ctx.typeScope).some(m => T.isNullish(m, ctx.typeScope));
+	return T.unionMembers(T.resolve(ctx.scope, ctx.narrowedTypeOf(e)), ctx.scope).some(m => T.isNullish(m, ctx.scope));
 }
 
 // A numeric/bitwise binary op's instructions as data (`Inline`), keyed by `BINARY_OP_NAMES`'s method name
@@ -2956,7 +2934,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// nullable. `narrowedTypeOf` only fills in where `ctx.scope` has no answer at all: a read off a receiver narrowed out
 		// of `T | undefined` (`if (!r) return; r.min`) comes back `any` there.
 		const unwrapped	= unwrapAs(e);
-		const base		= checkerTypeOf(unwrapped, ctx.physicalScope(unwrapped));
+		const base		= ctx.physicalTypeOf(unwrapped);
 		if (!T.isAny(base))
 			return typeOf(base);
 		// A narrowing to just null/undefined (`a = undefined`) says nothing about the slot, which is still `any`; `void` is not
@@ -2977,9 +2955,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const arr: Expr = Identifier(arrName), r: Expr = Identifier(rName);
 		emitStmt(JS.VarDecl('const', JS.Var(arrName, { type: 'array', elements: [] } as Expr, TS.ArrayType(it.yield))), ctx);
 		emitStmt(JS.For(
-			JS.VarDecl('let', JS.Var(rName, nextCall(iterator, it, ctx.typeScope))),
+			JS.VarDecl('let', JS.Var(rName, nextCall(iterator, it, ctx.scope))),
 			JS.JSUnary('!', JS.Member(r, 'done')),
-			Assign<Expr, never>(r, nextCall(iterator, it, ctx.typeScope)),
+			Assign<Expr, never>(r, nextCall(iterator, it, ctx.scope)),
 			{ type: 'expression' as const, expression: JS.Call(JS.Member(arr, 'push'), [JS.Member(r, 'value')]) },
 		), ctx);
 		return arr;
@@ -3033,7 +3011,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			declare(iterator, JS.Call(JS.Member(tmp, '[Symbol.iterator]'), []));
 			for (const el of target.elements) {
 				const r = temp();
-				declare(r, nextCall(iterator, it, ctx.typeScope));	// a hole still advances
+				declare(r, nextCall(iterator, it, ctx.scope));	// a hole still advances
 				if (!el)
 					continue;
 				const got = JS.Member(r, 'value');
@@ -3200,7 +3178,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (!e.properties.slice(0, i).every(q => q.type === 'spread' ? pure(q.operand) : q.type === 'field' && (!q.value || pure(q.value))))
 				break;
 			if (p.type === 'spread') {
-				const members	= T.unionMembers(T.resolve(ctx.typeScope, ctx.narrowedTypeOf(p.operand)), ctx.typeScope).filter(m => !T.isNullish(m, ctx.typeScope));
+				const members	= T.unionMembers(T.resolve(ctx.scope, ctx.narrowedTypeOf(p.operand)), ctx.scope).filter(m => !T.isNullish(m, ctx.scope));
 				const owners	= members.map(m => ownerFor(m));
 				// A member held as `any` (an OPEN shape) has no struct to test for, so it can only be the arm no other test picked:
 				// one such member is the `else`, two are indistinguishable at run time.
@@ -3223,8 +3201,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 			if (p.type === 'field' && p.value && typeof p.key === 'string') {
 				// Unwidened: the question is which LITERALS it can hold (`narrowedTypeOf` widens, for physical representation).
-				const precise	= checkerTypeOf(unwrapAs(p.value), ctx.stmtScope ?? ctx.scope, false);
-				const values	= T.unionMembers(T.resolve(ctx.typeScope, precise), ctx.typeScope).map(m => T.resolveOwn(m, ctx.typeScope));
+				const precise	= ctx.typeAt(unwrapAs(p.value), false);
+				const values	= T.unionMembers(T.resolve(ctx.scope, precise), ctx.scope).map(m => T.resolveOwn(m, ctx.scope));
 				// Each arm's discriminant as a real literal EXPRESSION. A literal type and a literal expression are
 				// both `Common.Literal`, but a type carries `fresh`/`frozen` that only widening reads, and a template
 				// literal's parts are TYPES -- which has no runtime value to compare, so it can't be an arm at all.
@@ -3302,10 +3280,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (!declared)
 				return true;
 			if (explicit.has(k))
-				return T.isAssignable(checkerTypeOf(unwrapAs(value), ctx.scope), declared, ctx.typeScope);
+				return T.isAssignable(checkerTypeOf(unwrapAs(value), ctx.scope), declared, ctx.scope);
 			// Per member: a key only some members of a union carry has no common type to look up.
-			return T.unionMembers(ctx.narrowedTypeOf(value), ctx.typeScope).every(m => {
-				const got = T.lookupMember(m, k, ctx.typeScope);
+			return T.unionMembers(ctx.narrowedTypeOf(value), ctx.scope).every(m => {
+				const got = T.lookupMember(m, k, ctx.scope);
 				return !got || holdsLayout(declared, got);
 			});
 		});
@@ -3397,7 +3375,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	function indexAccessor(cls: ClassInfo, receiver: Expr, kind: 'get' | 'set', ctx: FunctionContext): string | undefined {
 		if (methodSig(cls, `__${kind}`, ctx))
 			return `__${kind}`;
-		return indexSignatureValueType(T.resolve(ctx.typeScope, ctx.narrowedTypeOf(receiver))) && methodSig(cls, kind, ctx) ? kind : undefined;
+		return indexSignatureValueType(T.resolve(ctx.scope, ctx.narrowedTypeOf(receiver))) && methodSig(cls, kind, ctx) ? kind : undefined;
 	}
 
 	// A class read by POSITION, as JS's array-likes are: an index getter keyed by a number, and a real `length` (a field or
@@ -3657,8 +3635,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// return (`{ sig: { params, result }, typeIndex }`). Resolved by TYPE, which settles declared-vs-anonymous the same way a
 	// named target does -- `matchObjectShape` cannot, since several declared shapes may carry the same field NAMES.
 	function contextualShapeOwner(e: JS.ObjectExpr<Type>, ctx: FunctionContext): ClassInfo | undefined {
-		const target	= ctx.contextualReturn && T.nonNullable(ctx.contextualReturn, ctx.typeScope);
-		const shape		= target && T.resolveObjectType(target, ctx.typeScope);
+		const target	= ctx.contextualReturn && T.nonNullable(ctx.contextualReturn, ctx.scope);
+		const shape		= target && T.resolveObjectType(target, ctx.scope);
 		if (!shape || indexSignatureValueType(shape))
 			return undefined;
 		// Only where the context accounts for every key WRITTEN here: a literal carrying more than it declares (`{...}` into a
@@ -3673,7 +3651,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// A literal whose CONTEXT is an index-signature type is the dynamic object `typeOf` routes one to (`Map<string, V>`). Read through
 	// the context, not `want`: an optional parameter's `Record<...> | undefined` boxes to `any`, which names no shape at all.
 	function contextualDynamicOwner(ctx: FunctionContext): ClassInfo | undefined {
-		const target	= ctx.contextualReturn && T.nonNullable(ctx.contextualReturn, ctx.typeScope);
+		const target	= ctx.contextualReturn && T.nonNullable(ctx.contextualReturn, ctx.scope);
 		const value		= target && indexSignatureValueType(T.resolve(global, target));
 		return value ? ensureClass('Map', [TS.RefType('string'), value]) : undefined;
 	}
@@ -3747,11 +3725,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `m` -- a partial answer would be a silent wrong dispatch, so anything less falls through to the caller's own error.
 	// Deduped by `typeIndex`: several members can share one physical type, and a repeated `ref.test` arm is dead code.
 	function unionMethodOwners(obj: Expr, name: string, args: Expr[], ctx: FunctionContext): ClassInfo[] | undefined {
-		const t = T.resolve(ctx.typeScope, ctx.narrowedTypeOf(obj));
+		const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(obj));
 		if (t.type !== 'union')
 			return undefined;
-		const owners = T.unionMembers(t, ctx.typeScope).filter(m => !T.isNullish(m, ctx.typeScope))
-			.flatMap(m => flattenOwners(m, ctx.typeScope) ?? [undefined]);
+		const owners = T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope))
+			.flatMap(m => flattenOwners(m, ctx.scope) ?? [undefined]);
 		if (owners.length < 2 || !owners.every(o => o && o.typeIndex !== -1 && methodSig(o, name, ctx)))
 			return undefined;
 		const seen = new Set<number>();
@@ -4237,7 +4215,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (e.type === 'binary' && (e.operator === '&&' || e.operator === '||')) {
 			emitTruthy(e.left, ctx);
 			const isAnd	= e.operator === '&&';
-			const test	= () => ctx.inNarrowed(e.right, e.left, isAnd, () => emitTruthy(e.right, ctx));
+			const test	= () => emitTruthy(e.right, ctx);
 			ctx.emitIf('i32', isAnd ? test : () => ctx.emit(I.i32.const(1)), isAnd ? () => ctx.emit(I.i32.const(0)) : test);
 			return;
 		}
@@ -4470,8 +4448,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const wantForArg = (i: number, a: Expr): W.Type => {
 			const declared = resolvedParams?.[i]?.tsType;
 			if (declared && (a.type === 'arrow' || a.type === 'function')) {
-				const r = T.resolveOwn(declared, ctx.typeScope);
-				const fn = r.type === 'union' ? r.types.find(t => T.resolveOwn(t, ctx.typeScope).type === 'function') : undefined;
+				const r = T.resolveOwn(declared, ctx.scope);
+				const fn = r.type === 'union' ? r.types.find(t => T.resolveOwn(t, ctx.scope).type === 'function') : undefined;
 				const wt = fn && typeOf(fn);
 				if (W.isClosure(wt))
 					return wt;
@@ -4541,7 +4519,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (kind === 'i16' || kind === 'i8')
 				throw `'${label}' rest param: a 'string[]'/packed-byte-array element is not supported`;
 			const restTs = resolvedParams?.[fixedCount]?.tsType;
-			emitArrayElements(args.slice(fixedCount), ctx, kind === 'ref' ? W.REF_ANY_NULLABLE : kind, kind, types.array(kind), restTs && (k => T.restArgType(restTs, k, ctx.typeScope)));
+			emitArrayElements(args.slice(fixedCount), ctx, kind === 'ref' ? W.REF_ANY_NULLABLE : kind, kind, types.array(kind), restTs && (k => T.restArgType(restTs, k, ctx.scope)));
 			coerceTop(W.ARRAY[kind], ctx, restArrWtype);
 		}
 	}
@@ -5068,7 +5046,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// `r[k] = ret`): the assignment goes to whichever field the key names, and a key naming none writes nothing, since a
 			// struct has no slot to grow.
 			const byNameOwner = classOfForIndexing(target.object, ctx);
-			if (byNameOwner && byNameOwner.typeIndex !== -1 && byNameOwner.fields.length && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.typeScope)) {
+			if (byNameOwner && byNameOwner.typeIndex !== -1 && byNameOwner.fields.length && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.scope)) {
 				const n			= ctx.tempCounter++;
 				const objId		= Identifier(`#keyobj$${n}`);
 				const keyId		= Identifier(`#key$${n}`);
@@ -5098,7 +5076,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 
 			// The WRITE half of `ensureAnyKey`, reached the same way its read half is.
-			if ((T.isAny(ctx.narrowedTypeOf(target.object)) || physicallyAny(target.object, ctx)) && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.typeScope)) {
+			if ((T.isAny(ctx.narrowedTypeOf(target.object)) || physicallyAny(target.object, ctx)) && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.scope)) {
 				const n			= ctx.tempCounter++;
 				const keyWtype	= typeOf(T.STRING)!;
 				const objLocal	= ctx.declareValue(`#anykeyobj$${n}`, W.REF_ANY, T.ANY);
@@ -5238,7 +5216,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// A defaulted parameter resolves as a declaration's does (`resolveParam`), typed by the contextual signature
 		// when unannotated, with the earlier parameters in scope for its default.
-		const earlier = new Set<string>(), defaultScope = new Scope(ctx.typeScope);
+		const earlier = new Set<string>(), defaultScope = new Scope(ctx.scope);
 		const noteEarlier = (p: JS.Param<Type>, r: ResolvedParam) => {
 			if (typeof p.key === 'string') {
 				earlier.add(p.key);
@@ -5336,7 +5314,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// Captured now: the body compiles later, once this literal's own context (`Rule<CallSig>`'s action) is gone.
 		// The checker's own contextual type wins: it saw the chosen OVERLOAD, where `ctx` only has the implementation's.
 		const contextFn		= (e as { contextualType?: Type }).contextualType ?? ctx.contextualReturn;
-		const fnContext		= contextFn && T.resolve(ctx.typeScope, contextFn);
+		const fnContext		= contextFn && T.resolve(ctx.scope, contextFn);
 		// This function's OWN declared return type is the literal's context: `return { type: kind, ...sig }` against a declared
 		// union picks the member it names (`matchContextualUnionMember`), where an untargeted literal matches every same-shaped
 		// class in the program and shape matching then refuses to guess. One the checker only INFERRED yields to the caller's context,
@@ -5352,7 +5330,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// Not where a parameter or the body re-binds the name (printer.ts `function typeArgs(typeArgs?: Type[])`): those references
 		// are to that binding, and a local for the function itself would collide with it.
 		const selfType = allowSelfCall && e.name && !ownBoundNames(paramNames(e.params, e.rest), body).has(e.name) && namesSelfAsValue(body, e.name)
-			? (e as { scope?: Scope }).scope?.value(e.name) ?? checkerTypeOf({ ...e, type: 'function' } as Expr, ctx.typeScope)
+			? (e as { scope?: Scope }).scope?.value(e.name) ?? checkerTypeOf({ ...e, type: 'function' } as Expr, ctx.scope)
 			: undefined;
 
 		worklist.push(W.withCatchAt(() => {
@@ -5477,7 +5455,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `obj.m` read, not called: a closure over `envThis(obj)`, whose code calls `this.m(...)` as any call site would --
 	// overloads and overrides included. Called with no receiver, the null `this` traps where JS would throw.
 	function emitMethodValue(e: Expr & { type: 'member' }, cls: ClassInfo, ctx: FunctionContext): W.Type {
-		const fnType	= T.resolve(ctx.typeScope, ctx.narrowedTypeOf(e));
+		const fnType	= T.resolve(ctx.scope, ctx.narrowedTypeOf(e));
 		const w			= typeOf(fnType);
 		if (fnType.type !== 'function' || !W.isClosure(w))
 			throw `method '${e.property}' as a value needs a function type, got '${T.typeKey(fnType)}'`;
@@ -5511,7 +5489,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 	const isFunctionTyped = (e: Expr, ctx: FunctionContext) =>
-		T.unionMembers(ctx.narrowedTypeOf(e), ctx.typeScope).every(m => T.resolveOwn(m, ctx.typeScope).type === 'function');
+		T.unionMembers(ctx.narrowedTypeOf(e), ctx.scope).every(m => T.resolveOwn(m, ctx.scope).type === 'function');
 
 	// `f.call(t, ...args)`: `f` with `t` as its `this` -- a method value's `envThis` refilled -- then called as `f(...args)`.
 	function emitFunctionCallMethod(fn: Expr, [thisArg, ...args]: Expr[], ctx: FunctionContext, want?: W.Type): W.Type {
@@ -5583,7 +5561,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (wtype === 'i64')
 			return void ctx.emit(I.i64.const(1n), I.i64[method]);
 		const big = builtinTypeOwner('bigint')!;
-		if (T.typeofName(t, ctx.typeScope) === 'bigint')
+		if (T.typeofName(t, ctx.scope) === 'bigint')
 			return void emitMethodCall(big, method, [Literal(1n)], ctx);
 		if (!W.isAny(wtype)) {
 			// A nullable primitive gets a specific, actionable message: narrowing it to non-null would need per-read tracking codegen does for no type.
@@ -5980,7 +5958,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// are the same access in TS, so a dot read must route to `get` too. Before the getter and field checks below, since the
 				// receiver's TS type exposes no `Map` member at all -- `env.size` must read the `'size'` KEY, not the map's own count.
 				// A real `Map`-typed value is unaffected: its type is a `ref`, for which `indexSignatureValueType` is undefined.
-				if (cls && !isOptionalChainLink(e) && indexSignatureValueType(T.resolve(ctx.typeScope, ctx.narrowedTypeOf(e.object))) && methodSig(cls, 'get', ctx)) {
+				if (cls && !isOptionalChainLink(e) && indexSignatureValueType(T.resolve(ctx.scope, ctx.narrowedTypeOf(e.object))) && methodSig(cls, 'get', ctx)) {
 					emitAs(e.object, ctx, cls.thisWtype!);
 					return emitMethodCall(cls, 'get', [Literal(e.property)], ctx);
 				}
@@ -6014,11 +5992,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// `classOf` couldn't resolve a single owner -- one real reason, besides a genuinely unknown field, is a receiver
 					// whose static type is a union of different object shapes (`unionClassMembers`), boxed as `any` by `typeOf`.
 
-					const t = T.resolve(ctx.typeScope, ctx.narrowedTypeOf(e.object));
+					const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(e.object));
 					if (t.type === 'union') {
-						const owners = T.unionMembers(t, ctx.typeScope).filter(m => !T.isNullish(m, ctx.typeScope)).flatMap(m => flattenOwners(m, ctx.typeScope) ?? [undefined]);
+						const owners = T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).flatMap(m => flattenOwners(m, ctx.scope) ?? [undefined]);
 						if (owners.length > 1 && owners.every(o => o && o.typeIndex !== -1)) {
-							const info = ensureUnionFieldDispatch(owners as ClassInfo[], e.property, T.lookupMember(T.nonNullable(t, ctx.typeScope), e.property, ctx.typeScope));
+							const info = ensureUnionFieldDispatch(owners as ClassInfo[], e.property, T.lookupMember(T.nonNullable(t, ctx.scope), e.property, ctx.scope));
 							if (isOptionalChainLink(e)) {
 								emitAs(e.object, ctx, W.REF_ANY_NULLABLE);
 								const resultWtype = types.nullable(info.result);
@@ -6063,7 +6041,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					}
 					// Every non-nullish member a closure: the value is a closure struct, which stores `CLOSURE_FIELDS` itself.
 					const closureField = CLOSURE_FIELDS.get(e.property);
-					const recvMembers = closureField !== undefined ? T.unionMembers(T.resolve(ctx.typeScope, ctx.narrowedTypeOf(e.object)), ctx.typeScope).filter(m => !T.isNullish(m, ctx.typeScope)) : [];
+					const recvMembers = closureField !== undefined ? T.unionMembers(T.resolve(ctx.scope, ctx.narrowedTypeOf(e.object)), ctx.scope).filter(m => !T.isNullish(m, ctx.scope)) : [];
 					if (recvMembers.length && recvMembers.every(m => W.isClosure(typeOf(m)))) {
 						const base = types.closureBase();
 						if (isOptionalChainLink(e)) {
@@ -6088,16 +6066,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					}
 					// A genuinely dynamic receiver still has a real answer -- see `ensureAnyField`. One stored as `any` (an open shape) is the same
 					// question at run time, though its checker type names a shape.
-					if (T.isAny(T.resolveOwn(ctx.narrowedTypeOf(e.object), ctx.typeScope)) || physicallyAny(e.object, ctx)) {
+					if (T.isAny(T.resolveOwn(ctx.narrowedTypeOf(e.object), ctx.scope)) || physicallyAny(e.object, ctx)) {
 						emitAs(e.object, ctx, W.REF_ANY);
 						ctx.emit(I.call(ensureAnyField(e.property).funcIndex));
 						return W.REF_ANY_NULLABLE;
 					}
 					// A field the receiver's own shape does not declare but its NARROWED type does (`'type' in c` narrows `c` to a `Class`
 					// that has one): the runtime struct decides, as `in` itself answered. A field missing from the declared type too is an error.
-					const refined = ctx.stmtScope && checkerTypeOf(unwrapAs(e.object), ctx.stmtScope);
-					if (refined && T.lookupMember(refined, e.property, ctx.typeScope)
-						&& !T.lookupMember(checkerTypeOf(unwrapAs(e.object), ctx.scope), e.property, ctx.typeScope)) {
+					const refined = ctx.stampedTypeOf(unwrapAs(e.object));
+					if (refined && T.lookupMember(refined, e.property, ctx.scope)
+						&& !T.lookupMember(checkerTypeOf(unwrapAs(e.object), ctx.scope), e.property, ctx.scope)) {
 						emitAs(e.object, ctx, W.REF_ANY);
 						ctx.emit(I.call(ensureAnyField(e.property).funcIndex));
 						return W.REF_ANY_NULLABLE;
@@ -6177,9 +6155,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// Not a single class with its own `get(i)`, nor a single raw array kind: a real union of indexable classes (`Uint8Array | number[]`, `updateBuffer`'s `b[i]` in
 					// `dwg/src/crc16.ts`). Every member resolves to a `get(i)`-owning `ClassInfo` via `ownerFor` -- a plain `number[]`/`boolean[]` included, via its own 'array' case,
 					// same as a genuine typed-array view -- exactly `case 'member'`'s `ensureUnionFieldDispatch` shape through `get(i)` instead of a field/getter (see `ensureUnionIndexDispatch`).
-					const t = T.resolve(ctx.typeScope, ctx.narrowedTypeOf(e.object));
+					const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(e.object));
 					if (t.type === 'union') {
-						const owners = T.unionMembers(t, ctx.typeScope).filter(m => !T.isNullish(m, ctx.typeScope)).map(m => ownerFor(m));
+						const owners = T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).map(m => ownerFor(m));
 						if (owners.length > 1 && owners.every(o => o && o.typeIndex !== -1 && methodSig(o, '__get', ctx))) {
 							emitAs(e.object, ctx, W.REF_ANY);
 							emitAs(e.index, ctx, 'i32');
@@ -6191,7 +6169,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// A computed STRING key on a struct (`walker.ts`'s `mapObject`, `node[k]` with `k: keyof N`): JS looks the property up by name at run time, which is that comparison
 					// over the class's own field names -- synthesized, so the ordinary member reads and conditional lowering compile it. A key naming no field reads `undefined`, as JS does.
 					const byName = classOfForIndexing(e.object, ctx);
-					if (byName && byName.typeIndex !== -1 && byName.fields.length && T.isAssignable(ctx.narrowedTypeOf(e.index), T.STRING, ctx.typeScope)) {
+					if (byName && byName.typeIndex !== -1 && byName.fields.length && T.isAssignable(ctx.narrowedTypeOf(e.index), T.STRING, ctx.scope)) {
 						const n			= ctx.tempCounter++;
 						const objId		= Identifier(`#keyobj$${n}`);
 						const keyId		= Identifier(`#key$${n}`);
@@ -6208,13 +6186,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					}
 					// A computed key on an ERASED receiver -- typed `any`, or a union of differing structs boxed as one -- has no single struct to chain
 					// over, so every class's own arm is picked by `ref.test` at run time: `x[k]` as JS reads it (the checker's own `throughSources`).
-					if ((T.isAny(ctx.narrowedTypeOf(e.object)) || physicallyAny(e.object, ctx)) && T.isAssignable(ctx.narrowedTypeOf(e.index), T.STRING, ctx.typeScope)) {
+					if ((T.isAny(ctx.narrowedTypeOf(e.object)) || physicallyAny(e.object, ctx)) && T.isAssignable(ctx.narrowedTypeOf(e.index), T.STRING, ctx.scope)) {
 						emitAs(e.object, ctx, W.REF_ANY);
 						emitAs(e.index, ctx, typeOf(T.STRING)!);
 						ctx.emit(I.call(ensureAnyKey('get').funcIndex));
 						return W.REF_ANY_NULLABLE;
 					}
-					if ((T.isAny(ctx.narrowedTypeOf(e.object)) || physicallyAny(e.object, ctx)) && T.isNumberLike(ctx.narrowedTypeOf(e.index), ctx.typeScope)) {
+					if ((T.isAny(ctx.narrowedTypeOf(e.object)) || physicallyAny(e.object, ctx)) && T.isNumberLike(ctx.narrowedTypeOf(e.index), ctx.scope)) {
 						emitAs(e.object, ctx, W.REF_ANY);
 						emitAs(e.index, ctx, 'f64');
 						ctx.emit(I.call(ensureAnyIndex().funcIndex));
@@ -6402,7 +6380,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// it has none. A member stored as `any` (an open shape) has no struct to test for, so then each key its type names is read at run time, by name.
 							const parts		= T.unionMembers(spreadT, ctx.scope);
 							const solid		= parts.filter(m => !T.isNullish(m, ctx.scope));
-							const owners	= spreadT.type === 'union' ? solid.flatMap(m => flattenOwners(m, ctx.typeScope) ?? [undefined]) : [];
+							const owners	= spreadT.type === 'union' ? solid.flatMap(m => flattenOwners(m, ctx.scope) ?? [undefined]) : [];
 							const unionCls	= owners.length && owners.every((o): o is ClassInfo => !!o && o.typeIndex !== -1) ? owners : undefined;
 							const shapes	= solid.map(m => T.resolveObjectType(m, ctx.scope));
 							const dynamic	= !unionCls && solid.length && shapes.every((m): m is TS.ObjectType => !!m) ? shapes : undefined;
@@ -6772,7 +6750,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							if (!isAnd)
 								ctx.emit(I.i32.eqz);
 							ctx.emitIf(undefined, () => {
-								if (ctx.inNarrowed(right, left, isAnd, () => emitExpr(right, ctx, 'void')) !== 'void')
+								if (emitExpr(right, ctx, 'void') !== 'void')
 									ctx.emit(I.drop);
 							});
 							return 'void';
@@ -6803,7 +6781,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							ctx.emit(I.local.get(leftLocal.index));
 							coerceTop(leftWtype, ctx, wtype);
 						};
-						const emitRight = () => ctx.inNarrowed(right, left, isAnd, () => emitAs(right, ctx, wtype));
+						const emitRight = () => emitAs(right, ctx, wtype);
 						ctx.emitIf(toValType(wtype), isAnd ? emitRight : keepLeft, isAnd ? keepLeft : emitRight);
 						return wtype;
 					}
@@ -6868,8 +6846,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const key = left.type === 'literal' && typeof left.value === 'string' ? left.value : undefined;
 						// `T.unionMembers`, not a `.types` walk: `resolve` leaves a union's own members alone, so `typeof LIB_DECLS[number] | undefined` hides a further nested
 						// union behind one of them -- see that helper's own comment.
-						const flat = key === undefined ? [] : T.unionMembers(checkerTypeOf(unwrapAs(right), ctx.typeScope), ctx.typeScope)
-							.filter(m => !T.isNullish(m, ctx.typeScope));
+						const flat = key === undefined ? [] : T.unionMembers(checkerTypeOf(unwrapAs(right), ctx.scope), ctx.scope)
+							.filter(m => !T.isNullish(m, ctx.scope));
 						if (key !== undefined && flat.length > 1) {
 							const owners = flat.map(m => ownerFor(m));
 							const state = owners.map(o => {
@@ -6936,10 +6914,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// places whose declared type says it cannot (a missing key on `{[k: string]: V}`); a constant there would turn a loud error into a silent wrong one.
 							if (operator.length === 3) {
 								const kind	= T.nullLiteralKind(leftIsNull ? left : right)!;
-								const t		= T.resolve(ctx.typeScope, ctx.narrowedTypeOf(valueExpr));
-								const members = T.isAny(t) ? [] : t.type === 'union' ? T.unionMembers(t, ctx.typeScope) : [t];
+								const t		= T.resolve(ctx.scope, ctx.narrowedTypeOf(valueExpr));
+								const members = T.isAny(t) ? [] : t.type === 'union' ? T.unionMembers(t, ctx.scope) : [t];
 								const has	= (want: 'null' | 'undefined') => !members.length || members.some(m => {
-									const r = T.resolveOwn(m, ctx.typeScope);
+									const r = T.resolveOwn(m, ctx.scope);
 									return want === 'null'
 										? r.type === 'literal' && r.value === null
 										: r.type === 'ref' && (r.name === 'undefined' || r.name === 'void');
@@ -6986,9 +6964,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 						if (method === 'add') {
 							const definitelyString = (x: Expr) => {
-								const t = T.resolve(ctx.typeScope, ctx.narrowedTypeOf(x));
-								const ms = T.unionMembers(t, ctx.typeScope);
-								return ms.length > 0 && ms.every(m => T.isStringLike(m, ctx.typeScope));
+								const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(x));
+								const ms = T.unionMembers(t, ctx.scope);
+								return ms.length > 0 && ms.every(m => T.isStringLike(m, ctx.scope));
 							};
 							const ls = definitelyString(left), rs = definitelyString(right);
 							if (ls !== rs)
@@ -7056,8 +7034,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					throw 'conditional expression has an unsupported type';
 				emitTruthy(e.test, ctx);
 				ctx.emitIf(toValType(wtype),
-					() => ctx.inNarrowed(e.consequent, e.test, true, () => emitAs(e.consequent, ctx, wtype)),
-					() => ctx.inNarrowed(e.alternate, e.test, false, () => emitAs(e.alternate, ctx, wtype)));
+					() => emitAs(e.consequent, ctx, wtype),
+					() => emitAs(e.alternate, ctx, wtype));
 				return wtype;
 			}
 
@@ -7244,7 +7222,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					}
 					const owner = ownerOf(obj, ctx);
 					if (process.env.MDBG && owner)
-						console.error('MDBG2', T.exprKey(obj), '| owner', owner.name, '| narrowed', T.typeKey(ctx.narrowedTypeOf(obj)).slice(0, 80), '| slot', T.typeKey(checkerTypeOf(obj, ctx.scope)).slice(0, 80), '| stmt', ctx.stmtScope ? T.typeKey(checkerTypeOf(obj, ctx.stmtScope)).slice(0, 80) : 'none');
+						console.error('MDBG2', T.exprKey(obj), '| owner', owner.name, '| narrowed', T.typeKey(ctx.narrowedTypeOf(obj)).slice(0, 80), '| slot', T.typeKey(checkerTypeOf(obj, ctx.scope)).slice(0, 80));
 					if (!owner) {
 						// A union receiver: each member's method, inline rather than a shared dispatcher since the arguments are expressions here --
 						// re-emitted per arm, but evaluated once, as exactly one arm runs.
@@ -7437,7 +7415,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 	function emitStmt(s: Stmt, ctx: FunctionContext): void {
-		ctx.stmtScope = (s as any).scope as Scope ?? ctx.stmtScope;
 		switch (s.type) {
 			case 'empty':
 				return;
@@ -7526,7 +7503,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 					tsType ??= checkerTypeOf(d.init, stmtScope);
 					// Unstamped = synthesized after the check pass, or a generic template's stamp suppressed/stripped.
-					// `narrowedTypeOf`, not `ctx.typeScope`: a narrowed scope turns a nominal `Map<K,V>` structural.
+					// `narrowedTypeOf`, not `ctx.scope`: a narrowed scope turns a nominal `Map<K,V>` structural.
 					if (T.isAny(tsType) && !stamped)
 						tsType = ctx.narrowedTypeOf(d.init);
 
@@ -7688,9 +7665,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							emitStmt(JS.Block<Stmt>(
 								JS.VarDecl('const', JS.Var(`#for${n}$it`, JS.Call(JS.Member(s.right, '[Symbol.iterator]'), []))),
 								JS.For(
-									JS.VarDecl('let', JS.Var(`#for${n}$r`, nextCall(itId, it, ctx.typeScope))),
+									JS.VarDecl('let', JS.Var(`#for${n}$r`, nextCall(itId, it, ctx.scope))),
 									JS.JSUnary('!', JS.Member(rId, 'done')),
-									Assign<Expr, never>(rId, nextCall(itId, it, ctx.typeScope)),
+									Assign<Expr, never>(rId, nextCall(itId, it, ctx.scope)),
 									JS.Block<Stmt>(JS.VarDecl(s.init.kind, JS.Var(v.name, JS.Member(rId, 'value'), v.typeAnnotation ?? it.yield)), s.body),
 								),
 							), ctx);
