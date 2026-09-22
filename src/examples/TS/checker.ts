@@ -1987,8 +1987,12 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 			case 'member': {
 				const key		= assignmentTargets.has(e) ? undefined : T.pathKey(e);
 				const refined	= key && scope.value(key);	// dotted keys live only in narrowings
-				if (refined)
+				if (refined) {
+					// The narrowed path answers without the receiver, which the check pass still types, so it carries a stamp too.
+					if (stamp)
+						recurse(e.object);
 					return refined;
+				}
 				const objT	= recurse(e.object);
 				// `Uint8Array`/`Int32Array`/`Uint32Array`/etc are aliases to `TypedArray<T>` (`lib.d.ts`) --
 				// checked here by name, on the *unresolved* `objT`, before `T.resolve` expands the alias into

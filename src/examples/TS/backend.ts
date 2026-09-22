@@ -5,7 +5,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import * as W from '../wasm-codegen';
 import { Literal, Identifier, Binary, Assign, Conditional, Member, hasMod, Module as CModule } from '../common';
-import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf } from './checker';
+import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf, checkedTypeOf } from './checker';
 import { Walker, walker, walkerB } from './walker';
 import { makeAsm as makeAsm0 } from '../wasm-codegen';
 import { foldConstants, BuildStateMachine, collectHoistedLocals, StateMachine, SuspendBoundary } from './transform';
@@ -348,12 +348,17 @@ class FunctionContext extends W.FunctionContext {
 	narrowedValueTypeOf(unwrapped: Expr): Type {
 		const base = checkerTypeOf(unwrapped, this.physicalScope(unwrapped));
 		// `any` counts as well as a real union: a field read off a NARROWED union receiver (`w.body` inside `if (w.kind === 'w')`)
-		// has no baseline, since `ctx.scope` still sees the whole union, on which `body` doesn't exist. Every divergence the
-		// union-only guard protected against needs `ctx.scope` to have a real answer, so an `any` baseline can't reach one.
-		if (!this.stmtScope || !(T.isAny(base) || T.resolve(this.scope, base).type === 'union'))
+		// has no baseline, since `ctx.scope` still sees the whole union, on which `body` doesn't exist.
+		if (!(T.isAny(base) || T.resolve(this.scope, base).type === 'union'))
 			return base;
-		const narrowed = checkerTypeOf(unwrapped, this.stmtScope);
-		return T.isAny(narrowed) ? base : backToDeclaredMembers(narrowed, base, this.scope);
+		const narrowed = this.stampedTypeOf(unwrapped);
+		return !narrowed || T.isAny(narrowed) ? base : backToDeclaredMembers(narrowed, base, this.scope);
+	}
+
+	// The type the checker gave `e` where it stands, narrowed; a method's polymorphic `this` read as the class this body is compiled for.
+	stampedTypeOf(e: Expr): Type | undefined {
+		const t = checkedTypeOf(e);
+		return t && this.owner?.thisTsType ? T.substituteThisType(t, this.owner.thisTsType) : t;
 	}
 
 	// Emit `fn` with `ctx.stmtScope` refined by `test` holding (or failing), for a ternary's or logical operator's own branch.
@@ -1932,11 +1937,11 @@ function substituteTypeParams(map: ReadonlyMap<string, Type>): Walker {
 		(m, process) => unstamped(process(m))
 	);
 }
-// Mutates `built`.
-function unstamped<N>(built: N): N {
-	delete (built as { scope?: unknown }).scope;
-	delete (built as { checkedType?: unknown }).checkedType;
-	return built;
+// A fresh node even where nothing was substituted: the walk hands an untouched node back as itself, and an instance re-check
+// stamps its types ON the node, so two instances sharing one would each read the other's.
+function unstamped<N extends object>(built: N): N {
+	const { scope, checkedType, ...rest } = built as N & { scope?: unknown; checkedType?: unknown };
+	return rest as N;
 }
 
 // A guard can refine a union member past anything physical (`Lit<string>` out of `Lit<string | number>`),
@@ -10018,7 +10023,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// nor a getter `name` is one the checker's narrowing excluded, so it is left out; a receiver matching no arm traps rather than read a missing field.
 	function ensureUnionFieldDispatch(members: readonly ClassInfo[], name: string, resultTsType: Type | undefined): FuncInfo {
 		members = expandArrayMembers(members);
-		return synthesize(`<union field dispatch>.${name}=>[${members.map(m => m.typeIndex).join(',')}]`, () => {
+		// Keyed by the result as well: it is the call site's type, so one narrowed to non-null must not serve a site where the field can be null.
+		return synthesize(`<union field dispatch>.${name}:${resultTsType ? T.typeKey(resultTsType) : ''}=>[${members.map(m => m.typeIndex).join(',')}]`, () => {
 			// A getter's result type must be known now, to decide this function's signature.
 			const scratch		= new FunctionContext(name, new Scope(libGlobal), plainReturn(W.REF_ANY), undefined);
 			const memberFields	= members.flatMap(m => {
