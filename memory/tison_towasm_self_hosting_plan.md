@@ -82,6 +82,20 @@ watch the error move. Use the survey only to confirm the cluster moved.
 one row by one is evidence you fixed a symptom, not a cause — pull the cluster's sibling sites out of
 the JSON first and require them all to go away.
 
+## 2026-09-21: A BASELINE TAKEN ON A MOVING TREE -- 52 false regressions
+
+The run labelled `bac7204` reported backend.ts's 52 probes compiling; the next clean run showed all 52
+"REGRESSED". None did: on clean `bac7204` the survey's own worker fails all 52 (`local 'fixed'`), and
+`17e0101` then `f100dae` each moved them one blocker further, to the overload-set field `get<T>`
+(binary's `interop.d.ts`, an intersection of two function types). The baseline run had lasted ~40 min
+while three commits landed and 8 files sat dirty -- and a worker loads the compiler when IT starts, so its
+slices measured different, partly uncommitted compilers. It stamped only the HEAD at the END.
+
+**Fix (instrument)**: the survey hashes `tison/src` at start and end and lists dirty paths; a run whose
+hash moved, or that measured uncommitted `src/` files, prints **NOT A BASELINE**, and the next run's delta
+says its baseline is noise. **Rule**: don't commit to `src/` while a survey runs, and read a REGRESSED line
+only against a run with no such banner. Bisect with the survey's own worker in a worktree, not by guessing.
+
 ## 2026-09-10 (later): THE SURVEY WAS NONDETERMINISTIC -- an import-cycle race (`935a4e1`)
 
 **Symptom**: probe-decl and the survey disagreed on js-parser.ts at the same commit (`'param 'lex' needs
