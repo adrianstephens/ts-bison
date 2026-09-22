@@ -4337,6 +4337,24 @@ async function main() {
 	}
 
 	{
+		// A resumable function registers under its MODULE-qualified name, as an ordinary one does: two modules declaring the same
+		// generator (or async function) otherwise overwrote each other, leaving a reserved funcIndex with no body -- a malformed
+		// module. Its body also resolves in its own module's scope, so a module-local name it calls is found there.
+		const { sameNameGenerators } = await compileMulti({
+			gen: `const STEP = 3;
+				function bump(n: number): number { return n + STEP; }
+				export function* counter(): Generator<number, number, undefined> { let n = bump(0); yield n; n = bump(n); return n; }`,
+			main: `import { counter as imported } from './gen';
+				function* counter(): Generator<number, number, undefined> { yield 100; return 100; }
+				export function sameNameGenerators(): number {
+					const mine = counter(), theirs = imported();
+					return mine.next(undefined).value + theirs.next(undefined).value;
+				}`,
+		}, 'main');
+		check('same-named generators in two modules', sameNameGenerators(), 103);
+	}
+
+	{
 		// Each distinct string literal is materialized ONCE into a global, not per evaluation (a literal in a loop allocated a
 		// fresh array every iteration). Sharing one array is unobservable: a JS string is a value and `===` compares contents.
 		const { sharedLiterals } = await compile(`

@@ -8451,7 +8451,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		closureLiterals.push(stepInfo);
 
 		worklist.push(W.withCatch(() => {
-			const fnCtx			= new FunctionContext(name, new Scope(libGlobal), plainReturn(resultWtype), undefined, homeModule);
+			const fnCtx			= new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(resultWtype), undefined, homeModule);
 			// Param order must match `ensureClosureType`'s real wasm signature exactly (env, then `sig.params`) -- the cast-down frame local is declared
 			// *after* both real params, as one more genuine local, same as an ordinary closure literal's own `#env` (`emitClosureLiteral`).
 			const envParam		= fnCtx.declareLocal('#envParam', { typeIndex: envBase, nullable: false });
@@ -8536,10 +8536,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const outerResult = genClass.thisType;
 		const { funcIndex: outerFuncIndex, typeIndex: outerTypeIndex } = types.func(toParams2(params), toResults(outerResult));
 		const info: FuncInfo = { params: params.map(p => p.wtype), result: outerResult, funcIndex: outerFuncIndex, typeIndex: outerTypeIndex, hasRest: false };
-		funcs.set(name, info);
+		// Module-qualified, as `compileFunc`'s is: two modules declaring the same generator name otherwise overwrite one
+		// another here, leaving a reserved `funcIndex` with no body at all -- a malformed module, not a wrong answer.
+		funcs.set(homeKey(homeModule, name), info);
 
 		worklist.push(W.withCatch(() => {
-			const ctx			= new FunctionContext(name, new Scope(libGlobal), plainReturn(outerResult), undefined);
+			const ctx			= new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(outerResult), undefined, homeModule);
 			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
 			const genCtor		= ensureCtor(genClass, [], ctx);
 			const paramNames	= new Set(params.map(p => p.key as string));
@@ -8599,7 +8601,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		closureLiterals.push(stepInfo);
 
 		worklist.push(W.withCatch(() => {
-			const fnCtx			= new FunctionContext(name, new Scope(libGlobal), plainReturn(), undefined, homeModule);
+			const fnCtx			= new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(), undefined, homeModule);
 			const frameLocal	= fnCtx.declareLocal('#frame', { typeIndex: frameTypeIndex, nullable: false });
 			const sentParam		= fnCtx.declareLocal('#sent', W.REF_ANY);
 			fnCtx.closureEnv	= { envLocal: frameLocal, envTypeIndex: frameTypeIndex, fields: localFields };
@@ -8742,9 +8744,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		const { funcIndex: outerFuncIndex, typeIndex: outerTypeIndex } = types.func(toParams2(params), toResults(promiseWtype));
 		const info: FuncInfo = { params: params.map(p => p.wtype), result: promiseWtype, funcIndex: outerFuncIndex, typeIndex: outerTypeIndex, hasRest: false };
-		funcs.set(name, info);
+		// Module-qualified, for the reason `compileGeneratorFunc`'s own registration gives.
+		funcs.set(homeKey(homeModule, name), info);
 		worklist.push(W.withCatch(() => {
-			const ctx = new FunctionContext(name, new Scope(libGlobal), plainReturn(promiseWtype), undefined);
+			const ctx = new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(promiseWtype), undefined, homeModule);
 			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
 
 			const promiseCtor = ensureCtor(promiseClass, [], ctx);
