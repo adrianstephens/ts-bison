@@ -76,3 +76,20 @@ type (`fd.scope.value(name)`) becomes a stamp on the declaration. STAYING: modul
 names -> declarations, type aliases across modules) and the `declScope` tags on type refs. Caveat: the checker itself
 uses `fn.scope` / `body[0].scope` as an "already walked" marker to skip muted re-walks -- that job needs another marker
 (the type stamp can serve) before statement scope stamps can be dropped.
+
+## First backend read of stamps (2026-09-22, `3dd6cd8`, `3e4596c`)
+
+`ctx.stampedTypeOf(e)` = `checkedTypeOf(e)` with a method's polymorphic `this` substituted by `ctx.owner.thisTsType`.
+`narrowedValueTypeOf` now takes a union/`any` receiver's NARROWING from it (no `stmtScope` re-check); the declared type
+stays the representation (`backToDeclaredMembers`). Each gap a stamp read exposed was a real bug, fixed at its source:
+- instance copies SHARED untouched nodes, so instantiations read each other's stamps (`Set<string>` saw `Set<number>`):
+  `unstamped` now always copies;
+- a narrowed PATH (`e.value`) was answered from the narrowing table without typing its receiver `e`;
+- `x as T` never typed `x` at all (survey: printer.ts `printer`, `(m as any).kind` after an exhausted switch);
+- `ensureUnionFieldDispatch` was cached without its result type, which is the CALL SITE's: a non-null site's
+  dispatcher served a nullable one and trapped.
+Lesson: a stamp read that falls back to the declared type hides a missing stamp. The survey caught the one the suites
+didn't -- run it per commit while switching reads over.
+
+**Next:** delete `stmtScope`/`inNarrowed`/`typeScope` (5 `inNarrowed`, 7 narrowing-scope `checkerTypeOf`s, 77 `typeScope`
+uses that only resolve type names) and the per-statement `stmtScope` update in `emitStmt`.
