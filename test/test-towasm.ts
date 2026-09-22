@@ -4323,6 +4323,20 @@ async function main() {
 	}
 
 	{
+		// `f?.()` on any closure-valued callee, not only a bare name: a nullish one short-circuits to `undefined` rather than calling through null.
+		const { optionalCallElement, optionalCallResult } = await compile(`
+			export function optionalCallElement(): number {
+				const fs: (((x: number) => number) | undefined)[] = [x => x + 1, undefined];
+				return (fs[0]?.(4) ?? -1) * 10 + (fs[1]?.(4) ?? -1);
+			}
+			const mk = (b: boolean): (() => number) | undefined => b ? () => 3 : undefined;
+			export function optionalCallResult(): number { return (mk(true)?.() ?? 0) * 10 + (mk(false)?.() ?? 7); }
+		`);
+		check('optionalCallElement()', optionalCallElement(), 49);
+		check('optionalCallResult()', optionalCallResult(), 37);
+	}
+
+	{
 		// `Object.is` is SameValue: `===` except that NaN equals itself and +0 differs from -0 -- decided at run time, since an
 		// operand is often a boxed union value (printer.ts's `Object.is(expr.value, -0)`).
 		const { objectIs } = await compile(`

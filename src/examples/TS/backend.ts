@@ -4688,14 +4688,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const fieldIndex = owner.fieldIndex.get(name);
 			const fieldWtype = fieldIndex !== undefined ? owner.fields[fieldIndex].wtype : undefined;
 			if (W.isClosure(fieldWtype)) {
-				const sig = closureSigOf(fieldWtype);
-				const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
 				ctx.emit(I.struct.get(owner.typeIndex, fieldIndex!));
-				const scratch = ctx.declareLocal(`$closure$${ctx.tempCounter++}`, fieldWtype);
-				ctx.emit(I.local.tee(scratch.index), I.struct.get(structTypeIndex, 1));
-				emitCallArgs(name, sig.params, sig.defaults, !!sig.hasRest, args, ctx, sig.resolvedParams);
-				ctx.emit(I.local.get(scratch.index), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-				return sig.result;
+				return emitClosureCall(fieldWtype, sourceArgs(name, fieldWtype, args, ctx), ctx);
 			}
 			if (process.env.MDBG)
 				console.error('MDBG', name, 'owner', owner.name, new Error().stack!.split('\n').slice(2, 8).join('\n'));
@@ -5731,7 +5725,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (existing)
 			return existing;
 
-		const { funcTypeIndex: gotFuncTypeIndex, structTypeIndex: gotStructTypeIndex } = ensureClosureType(gotSig);
+		const { structTypeIndex: gotStructTypeIndex } = ensureClosureType(gotSig);
 		const { funcTypeIndex: wantFuncTypeIndex, structTypeIndex: wantStructTypeIndex } = ensureClosureType(wantSig);
 		const { funcIndex, typeIndex } = types.funcAt(wantFuncTypeIndex);
 		const info: FuncInfo = { ...wantSig, funcIndex, typeIndex };
@@ -5751,21 +5745,22 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const argLocals	= wantSig.params.map((p, i) => wctx.declareLocal(`$arg$${i}`, p));
 			const env		= wctx.declareLocal('#env', { typeIndex: envTypeIndex, nullable: false });
 			wctx.emit(I.local.get(envParam.index), I.ref.cast(envTypeIndex), I.local.set(env.index));
-			wctx.emit(I.local.get(env.index), I.struct.get(envTypeIndex, 0), I.struct.get(gotStructTypeIndex, 1));
-			// Each argument coerced from what the CALLER passes to what the callback declared -- see the `paramFits` guard: a `ref.cast` for a reference, a no-op when the two agree.
-			argLocals.slice(0, gotSig.params.length).forEach((l, i) => {
-				wctx.emit(I.local.get(l.index));
-				coerceTop(wantSig.params[i], wctx, gotSig.params[i]);
-			});
-			// Params the caller never passes get the callback's own defaults, exactly as a call site omitting them would.
-			gotSig.params.slice(argLocals.length).forEach((p, i) => {
-				const d = gotSig.defaults?.[argLocals.length + i];
-				if (d)
-					emitAs(d, wctx, p);
-				else
-					wctx.emitDefaultValue(p, types, toValType);
-			});
-			wctx.emit(I.local.get(env.index), I.struct.get(envTypeIndex, 0), I.struct.get(gotStructTypeIndex, 0), I.call_ref(gotFuncTypeIndex));
+			wctx.emit(I.local.get(env.index), I.struct.get(envTypeIndex, 0));
+			emitClosureCall({ closure: gotSig }, () => {
+				// Each argument coerced from what the CALLER passes to what the callback declared -- see the `paramFits` guard: a `ref.cast` for a reference, a no-op when the two agree.
+				argLocals.slice(0, gotSig.params.length).forEach((l, i) => {
+					wctx.emit(I.local.get(l.index));
+					coerceTop(wantSig.params[i], wctx, gotSig.params[i]);
+				});
+				// Params the caller never passes get the callback's own defaults, exactly as a call site omitting them would.
+				gotSig.params.slice(argLocals.length).forEach((p, i) => {
+					const d = gotSig.defaults?.[argLocals.length + i];
+					if (d)
+						emitAs(d, wctx, p);
+					else
+						wctx.emitDefaultValue(p, types, toValType);
+				});
+			}, wctx);
 			coerceTop(gotSig.result, wctx, wantSig.result);
 			info.body = wctx.toFuncBody(1 + argLocals.length, toValType);
 		});
@@ -7175,78 +7170,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						ctx.emit(I.call(funcIndex));
 						return result;
 					}
-					// A closure value called directly (`callback(x)`) -- checked via `ctx.resolvesName` so a local shadowing a
-					// same-named global function takes priority, matching JS scoping; bare identifier callee only (not `obj.field(x)`).
-					if (ctx.resolvesName(e.callee.name)) {
-						const calleeWtype = ctx.resolvedWtype(e.callee.name);
-						if (W.isClosure(calleeWtype)) {
-							const sig = closureSigOf(calleeWtype);
-							const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
-							// `f?.()` on a NULLABLE closure: the whole call short-circuits to `undefined`,
-							// so it needs the same guard `a?.[i]`/`a?.m()` already use. Without it the call
-							// went straight through and trapped on a null code pointer.
-							if (e.optional && calleeWtype.nullable) {
-								if (sig.result === 'void')
-									throw "'f?.()' is not supported -- 'f' returns 'void', which can't become 'void | undefined'";
-								const resultWtype	= types.nullable(sig.result);
-								// Bound out here: the enclosing `e.callee.type === 'identifier'` narrowing
-								// doesn't survive into the closure below.
-								const calleeName	= e.callee.name;
-								emitExpr(e.callee, ctx);
-								return ctx.emitOptionalAccess(calleeWtype, resultWtype, toValType, objLocal => {
-									ctx.emit(I.local.get(objLocal), I.struct.get(structTypeIndex, 1));
-									emitCallArgs(calleeName, sig.params, sig.defaults, !!sig.hasRest, e.arguments, ctx, sig.resolvedParams);
-									ctx.emit(I.local.get(objLocal), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-									coerceTop(sig.result, ctx, resultWtype);
-								});
-							}
-							emitExpr(e.callee, ctx);
-							const scratch = ctx.declareLocal(`$closure$${ctx.tempCounter++}`, calleeWtype);
-							ctx.emit(I.local.tee(scratch.index), I.struct.get(structTypeIndex, 1));
-							// A closure *literal*'s own params still can't be optional (a real, separate
-							// restriction, unaffected) -- `sig.defaults` is only ever populated when this closure's
-							// static TYPE (not necessarily its concrete value) declared a bare `p?: T` trailing
-							// param, same rest-packing as a plain named function's own call site either way.
-							emitCallArgs(e.callee.name, sig.params, sig.defaults, !!sig.hasRest, e.arguments, ctx, sig.resolvedParams);
-							// The code pointer (funcref) is pushed last -- `call_ref` consumes it off the stack top, after every real argument.
-							ctx.emit(I.local.get(scratch.index), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-							return sig.result;
-						}
-						// A union member NARROWED to a function (`typeof r === 'function' ? r(x) : r`).
-						// The binding's own physical type is the boxed union, so the closure struct has to
-						// be cast back out of it before the same `call_ref` dance as above.
-						const narrowedWtype = typeOf(ctx.narrowedTypeOf(e.callee));
-						if (W.isClosure(narrowedWtype)) {
-							const sig = closureSigOf(narrowedWtype);
-							const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
-							emitExpr(e.callee, ctx);
-							const scratch = ctx.declareLocal(`$closure$${ctx.tempCounter++}`, narrowedWtype);
-							ctx.emit(I.ref.cast(structTypeIndex), I.local.tee(scratch.index), I.struct.get(structTypeIndex, 1));
-							emitCallArgs(e.callee.name, sig.params, sig.defaults, !!sig.hasRest, e.arguments, ctx, sig.resolvedParams);
-							ctx.emit(I.local.get(scratch.index), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-							return sig.result;
-						}
-					}
-					// A module-level `const X = someFactory(...)` holding a closure (`Rule = makeRule(...)`): found by the
-					// same lookup a plain READ of it uses -- entry, imported and lib modules alike -- then called as a closure.
-					// A `const f = () => ...` is a function declaration instead, called (and, if generic, instantiated) by `emitCall`.
-					if (!functionDeclByName.has(homeKey(ctx.homeModule, e.callee.name)) && !importedFunction(e.callee.name, ctx.homeModule)) {
-						const lazy = lazyGlobalFor(e.callee.name, ctx);
-						const calleeWtype = lazy?.wrapper.result;
-						if (lazy && W.isClosure(calleeWtype)) {
-							const sig = closureSigOf(calleeWtype);
-							const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
-							ctx.emit(I.call(lazy.wrapper.funcIndex));
-							const scratch = ctx.declareLocal(`$closure$${ctx.tempCounter++}`, calleeWtype);
-							ctx.emit(I.local.tee(scratch.index), I.struct.get(structTypeIndex, 1));
-							emitCallArgs(e.callee.name, sig.params, sig.defaults, !!sig.hasRest, e.arguments, ctx, sig.resolvedParams);
-							ctx.emit(I.local.get(scratch.index), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-							return sig.result;
-						}
-					}
+					// A name bound to a VALUE is called through what it holds (below); only a declared function is called by name. A module const holding a
+					// closure (`Rule = makeRule(...)`) is a value, found by the lookup a plain read uses; `const f = () => ...` is a declaration.
+					const name		= e.callee.name;
+					const holdsValue	= ctx.resolvesName(name) || isModuleValue(name, ctx)
+						|| (!functionDeclByName.has(homeKey(ctx.homeModule, name)) && !importedFunction(name, ctx.homeModule) && W.isClosure(lazyGlobalFor(name, ctx)?.wrapper.result));
 					// `callContext` is the hint this call consumed on the way in, for its own type-argument inference.
-					if (!isModuleValue(e.callee.name, ctx) && !ctx.resolvesName(e.callee.name))
-						return emitCall(e.callee.name, e.arguments, ctx, e.typeArgs, callContext ?? (() => checkerTypeOf(e, ctx.scope)));
+					if (!holdsValue)
+						return emitCall(name, e.arguments, ctx, e.typeArgs, callContext ?? (() => checkerTypeOf(e, ctx.scope)));
 				}
 
 				// `obj?.method(...)` -- the `?.` sits on the `member` callee (a chain further out continues one, e.g.
@@ -7415,22 +7346,27 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					return emitMethodCall(owner, e.callee.property, e.arguments, ctx, typeArgs);
 				}
 
-				// A closure value called directly, where the callee has no name to resolve by -- an array element (`arr[i](x)`), the result of another call (`mk(1)(2)`), a
-				// parenthesised expression. Same shape as the bare-identifier case above, generalized via the callee's own static type (`wtypeOf`); tried for ANY remaining
-				// callee shape, since callable is exactly "wasm type is a closure", asked directly below -- no syntactic guard could add anything.
+				// A closure value called directly: a local (`callback(x)`), a module-level factory-made const (`Rule = makeRule(...)`), an array element, a call's
+				// result (`mk(1)(2)`). Callable is exactly "wasm type is a closure"; a boxed union slot narrowed to one is cast back out by `emitAs`.
 				{
-					const calleeWtype = wtypeOf(e.callee, ctx);
-					if (W.isClosure(calleeWtype)) {
-						const sig = closureSigOf(calleeWtype);
-						const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
-						// `emitAs`, not a raw `emitExpr`: an array element read is a boxed `anyref` (every ref-kind element is stored generically), so the call needs the
-						// real narrowed closure type first, same as `case 'call'`'s member-callee receiver above.
+					// A local's own slot, not its checker type rebuilt: a nested `function add(x, y = base * 2)` has an unannotated `y` with no representation.
+					const physical		= e.callee.type === 'identifier' && ctx.resolvesName(e.callee.name) ? ctx.resolvedWtype(e.callee.name) : wtypeOf(e.callee, ctx);
+					const narrowed		= !W.isClosure(physical) && isFunctionTyped(e.callee, ctx) ? typeOf(ctx.narrowedTypeOf(e.callee)) : undefined;
+					const calleeWtype	= W.isClosure(physical) ? physical : W.isClosure(narrowed) ? narrowed : undefined;
+					if (calleeWtype) {
+						const call = () => emitClosureCall(calleeWtype, sourceArgs('<closure>', calleeWtype, e.arguments, ctx), ctx);
 						emitAs(e.callee, ctx, calleeWtype);
-						const scratch = ctx.declareLocal(`$closure$${ctx.tempCounter++}`, calleeWtype);
-						ctx.emit(I.local.tee(scratch.index), I.struct.get(structTypeIndex, 1));
-						emitCallArgs('<indexed closure>', sig.params, sig.defaults, !!sig.hasRest, e.arguments, ctx, sig.resolvedParams);
-						ctx.emit(I.local.get(scratch.index), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-						return sig.result;
+						if (!e.optional || !calleeWtype.nullable)
+							return call();
+						// `f?.()` short-circuits to `undefined` on a nullish callee, as `a?.[i]`/`a?.m()` do.
+						const result = closureSigOf(calleeWtype).result;
+						if (result === 'void')
+							throw "'f?.()' is not supported -- 'f' returns 'void', which can't become 'void | undefined'";
+						const resultWtype = types.nullable(result);
+						return ctx.emitOptionalAccess(calleeWtype, resultWtype, toValType, objLocal => {
+							ctx.emit(I.local.get(objLocal));
+							coerceTop(call(), ctx, resultWtype);
+						});
 					}
 				}
 
@@ -8203,6 +8139,21 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 	// Total for anything `closureWtype` built, so a miss is an internal inconsistency: throwing keeps a payload assembled some
 	// other way from silently looking like "no defaults".
+	// Calls the closure on the stack top: `call_ref` takes its env before the arguments and its code pointer after them.
+	function emitClosureCall(w: W.ClosureType, pushArgs: () => void, ctx: FunctionContext): W.Type {
+		const { funcTypeIndex, structTypeIndex } = ensureClosureType(w.closure);
+		const held = ctx.temp(`$closure$${ctx.tempCounter++}`, w);
+		ctx.emit(I.local.tee(held), I.struct.get(structTypeIndex, 1));
+		pushArgs();
+		ctx.emit(I.local.get(held), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
+		return w.closure.result;
+	}
+	// Source-level arguments bound to `w`'s parameters, defaults and rest included.
+	function sourceArgs(label: string, w: W.ClosureType, args: Expr[], ctx: FunctionContext) {
+		const sig = closureSigOf(w);
+		return () => emitCallArgs(label, sig.params, sig.defaults, !!sig.hasRest, args, ctx, sig.resolvedParams);
+	}
+
 	function closureSigOf(w: W.Type): FuncSig {
 		if (!W.isClosure(w))
 			throw 'internal: expected a closure WasmType';
@@ -8888,13 +8839,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const setterW	= cls.fields[acc].wtype;
 		if (!W.isClosure(setterW))
 			throw `internal: '${cls.name}'s '#set:${field.name}' is not a setter slot (${W.typeKey(setterW)})`;
-		const { funcTypeIndex, structTypeIndex } = ensureClosureType(setterW.closure);
 		const setter	= ctx.declareLocal(`$acc$set$${ctx.tempCounter++}`, setterW);
 		ctx.emit(I.local.get(obj), I.struct.get(cls.typeIndex, acc), I.local.tee(setter.index), I.ref.is_null);
 		ctx.emitIf(undefined, plain, () => {
-			ctx.emit(I.local.get(setter.index), I.ref.as_non_null, I.struct.get(structTypeIndex, 1), I.local.get(val));
-			coerceTop(valWtype, ctx, setterW.closure.params[0]);
-			ctx.emit(I.local.get(setter.index), I.ref.as_non_null, I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
+			ctx.emit(I.local.get(setter.index), I.ref.as_non_null);
+			emitClosureCall({ ...setterW, nullable: false }, () => {
+				ctx.emit(I.local.get(val));
+				coerceTop(valWtype, ctx, setterW.closure.params[0]);
+			}, ctx);
 		});
 	}
 
@@ -8910,16 +8862,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const getterW	= cls.fields[acc].wtype;
 		if (!W.isClosure(getterW))
 			throw `internal: '${cls.name}'s '#get:${field.name}' is not a getter slot (${W.typeKey(getterW)})`;
-		const { funcTypeIndex, structTypeIndex } = ensureClosureType(getterW.closure);
 		const obj		= ctx.declareLocal(`$acc$obj$${ctx.tempCounter++}`, types.nullable(cls.thisWtype!));
 		const getter	= ctx.declareLocal(`$acc$get$${ctx.tempCounter++}`, getterW);
 		ctx.emit(I.local.tee(obj.index), I.struct.get(cls.typeIndex, acc), I.local.tee(getter.index), I.ref.is_null);
 		ctx.emitIf(toValType(field.wtype),
 			() => ctx.emit(I.local.get(obj.index), I.struct.get(cls.typeIndex, idx)),
 			() => {
-				ctx.emit(I.local.get(getter.index), I.ref.as_non_null, I.struct.get(structTypeIndex, 1),
-					I.local.get(getter.index), I.ref.as_non_null, I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-				coerceTop(getterW.closure.result, ctx, field.wtype);
+				ctx.emit(I.local.get(getter.index), I.ref.as_non_null);
+				coerceTop(emitClosureCall({ ...getterW, nullable: false }, () => {}, ctx), ctx, field.wtype);
 			});
 		return field.wtype;
 	}
@@ -10295,17 +10245,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const c = candidates[i];
 				dctx.emit(I.local.get(callee.index), I.ref.test(c.structTypeIndex));
 				const _cond = dctx.swapOut();
-				const held = dctx.temp(`$closure$${dctx.tempCounter++}`, { typeIndex: c.structTypeIndex, nullable: false });
-				dctx.emit(I.local.get(callee.index), I.ref.cast(c.structTypeIndex), I.local.tee(held), I.struct.get(c.structTypeIndex, 1));
-				c.sig.params.forEach((p, j) => {
+				dctx.emit(I.local.get(callee.index), I.ref.cast(c.structTypeIndex));
+				emitClosureCall({ closure: c.sig, nullable: false }, () => c.sig.params.forEach((p, j) => {
 					if (j < argLocals.length) {
 						dctx.emit(I.local.get(argLocals[j].index));
 						coerceTop(argWtypes[j], dctx, p);
 					} else {
 						emitAs(Identifier('undefined'), dctx, p);
 					}
-				});
-				dctx.emit(I.local.get(held), I.struct.get(c.structTypeIndex, 0), I.call_ref(c.funcTypeIndex));
+				}), dctx);
 				// A `void` call discards whatever the callee returns, as JS does.
 				if (want === 'void' && c.sig.result !== 'void')
 					dctx.emit(I.drop);
@@ -10377,14 +10325,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					dropOrCoerce(c.funcInfo.result);
 				} })),
 				...held.map(({ cls, idx, wt, sig }) => ({ heapType: cls.typeIndex, call: () => {
-					const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
-					const closure = dctx.temp(`$closure$${dctx.tempCounter++}`, { ...wt, nullable: false });
+					const callable: W.ClosureType = { ...wt, nullable: false };
 					dctx.emit(I.struct.get(cls.typeIndex, idx));
-					coerceTop(wt, dctx, { ...wt, nullable: false });
-					dctx.emit(I.local.tee(closure), I.struct.get(structTypeIndex, 1));
-					pushArgs(sig.params, j => emitAs(Identifier('undefined'), dctx, sig.params[j]));
-					dctx.emit(I.local.get(closure), I.struct.get(structTypeIndex, 0), I.call_ref(funcTypeIndex));
-					dropOrCoerce(sig.result);
+					coerceTop(wt, dctx, callable);
+					dropOrCoerce(emitClosureCall(callable, () => pushArgs(sig.params, j => emitAs(Identifier('undefined'), dctx, sig.params[j])), dctx));
 				} })),
 			];
 
