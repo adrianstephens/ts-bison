@@ -66,3 +66,21 @@ typed `bigint` but its binding can simply KEEP the `u32` the expression produced
   a numeric `let`.
 - **string as a `u32` data offset** for interned/literal strings: pass-through, comparison and printing can read the
   segment; anything that indexes or mutates materialises first.
+
+## Measured: what "a const keeps its value's representation" needs first (2026-09-22)
+
+Tried, measured, reverted (nothing committed). `case 'var_decl'` already declares the local with what emission
+RETURNED (`storage`), so the only change needed is to stop forcing a `want`. Three things came out of it:
+
+1. **`want` is not just a coercion target** -- emitters use it to decide how to BUILD (an array literal's element
+   kind, boxing, closure shape). Dropping it: difftest 2133/2213, 4 wrong answers, 76 unsupported.
+2. **Only an immutable value may keep a narrower form.** `const a = [1, 2]; a.push(3)` needs the `Array` that owns
+   the raw storage; keeping the storage broke push/pop/shift/unshift (4 wrong answers). Scalars are the safe case --
+   and are exactly the intended bigint/string cheap forms.
+3. **The blocker: canonical boxing.** With `const` scalars keeping `u32`/`i32` (28+26+25+… real cases in the towasm
+   suite, each one a conversion avoided), `constTupleLiteral` traps: a `number` must box as the `f64` box whatever
+   its physical form, or the reader's cast fails. `emitAs` can canonicalize because it sees the expression and its
+   type; `coerceTop` cannot -- it has only physical types. So **boxing must take the value's logical type**
+   (`ensureAnyField`'s `canonicalOf` is the same rule, solved locally) before a binding may keep a cheaper form.
+
+Order that follows: canonical boxing by logical type -> `const` keeps its scalar -> bigint/string cheap forms.
