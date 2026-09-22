@@ -84,3 +84,13 @@ RETURNED (`storage`), so the only change needed is to stop forcing a `want`. Thr
    (`ensureAnyField`'s `canonicalOf` is the same rule, solved locally) before a binding may keep a cheaper form.
 
 Order that follows: canonical boxing by logical type -> `const` keeps its scalar -> bigint/string cheap forms.
+
+## DONE, `cb93636`: canonical boxing, and a const keeps its scalar
+
+`coerceValue(e, got, ctx, want)` is `coerceTop` for a value whose EXPRESSION is known, and every conversion of an
+emitted value goes through it; `boxesAsBoolean` (the node's stamp, not `ctx.scope`) decides which box, since `i32`
+is both a `boolean` and a compact `number`. `coerceTop` keeps only the physical cases, for helper bodies with no
+expression. A `const` holding a scalar then keeps whatever narrower scalar its initializer built -- 332 locals in
+the towasm suite (167 `u32`, 140 `i32`), each a conversion avoided. Both limits are measured, not assumed: an
+object/array must still meet its declared representation (`pushMutates`), and `want` stays a HINT because emitters
+use it to decide how to build. Next: bigint on the stack as `i32`/`u32`/`i64`/`u64`, then string as a data offset.
