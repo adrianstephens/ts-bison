@@ -2655,7 +2655,12 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// never auto-widens either, matching real TS. Survives being embedded in a later-widened container
 				// (`[1, x as const]`) or passed through `satisfies`/a comma/a spread, unlike a shape-based check on
 				// `e` itself would (that only ever sees the *top-level* expression `typeOf` was originally called on).
-				return T.freeze(isConstContext(anno) ? recurse(e.expression, constContext(expected)) : anno);
+				if (isConstContext(anno))
+					return T.freeze(recurse(e.expression, constContext(expected)));
+				// The operand is typed as TS types it, against the asserted type: the check pass stamps it (`(m as any).kind` reads `m`).
+				if (stamp)
+					recurse(e.expression, anno);
+				return T.freeze(anno);
 			}
 			case 'satisfies': {
 				const anno = e.typeAnnotation;
