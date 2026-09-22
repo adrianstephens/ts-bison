@@ -93,3 +93,19 @@ didn't -- run it per commit while switching reads over.
 
 **Next:** delete `stmtScope`/`inNarrowed`/`typeScope` (5 `inNarrowed`, 7 narrowing-scope `checkerTypeOf`s, 77 `typeScope`
 uses that only resolve type names) and the per-statement `stmtScope` update in `emitStmt`.
+
+## The narrowing machinery is deleted (2026-09-22, `36a419c`)
+
+Gone from backend.ts: `ctx.stmtScope` (per-statement, from the checker's scope stamp), `inNarrowed` (re-running
+`narrow()` for a ternary/`&&` branch), `typeScope`. Replacements: `ctx.typeAt(e)` (the stamp, widened as
+`checkerTypeOf` widens, falling back to `ctx.scope` for nodes synthesized after the check pass) and
+`physicalTypeOf` (a call/`new`/array literal has no slot, so its representation is its own checked type -- what
+`inNarrowed` was really feeding: `p.t ? [p.t] : []` is a `number[]`). `typeScope` was only ever a scope to resolve
+type NAMES in.
+
+**Measured boundary (do not cross without the representation layer):** `case 'var_decl'`'s three statement-scope
+queries (`d.init.object` for a typed array's element type, the generic-method-return check, `tsType ??=`) decide a
+LOCAL'S REPRESENTATION, not its type -- switching them to stamps took difftest 7 -> 15 unsupported
+(`cannot convert ref:Array<any> to ref:Array<number>`, `arr:f64` vs `arr:ref`). They keep reading the statement
+stamp until representation is explicit. Same tension: `ctx.scope` holds the backend's own range-widened `i32`
+bindings, which is why a stamp (`number`) and a query (`i32`) legitimately differ.
