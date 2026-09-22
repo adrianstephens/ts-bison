@@ -1,0 +1,46 @@
+---
+name: tison-representation-table
+description: "which wasm representations are valid for which TS types, and WHO decides -- the backend alone, never a checker stamp (the user, 2026-09-22); read with tison-type-vs-representation and tison-checker-type-stamps"
+metadata:
+  type: project
+---
+
+Read from the code at `36a419c`: `builtinTypes` (backend.ts ~647), `wasmTypeOf`, `typeOfUncached`,
+`W.intType`/`elementKind`/`combineUnion`, `Types.nullable`/`box`/`array`, `collectRangeWidenings`, `ownsLayout`.
+
+**A stamp is a TYPE. A representation is the BACKEND's choice** (the user, 2026-09-22) -- nothing about it is
+stamped, and codegen keeps the freedom to pick a simpler one (`i32` for an integer-range `number`, raw storage
+instead of `Array<T>`) with conversions only where they are really needed. See [[tison-type-vs-representation]].
+
+## Valid representations per type
+
+| TS type | canonical | also valid (who/when) | notes |
+|---|---|---|---|
+| `number` | `f64` | `i32`/`u32` (`W.intType` from a range/integer-literal type, `collectRangeWidenings` for a `let` whose reassignments stay in range); `i64`/`u64`/`f32` via a pseudo-type annotation (`i32`…`f64`, `WASM_PSEUDO_TYPES`); box `{typeIndex, primKind}` when nullable; `REF_ANY` in an `any` slot | a boxed `number` must be the f64 box -- `ensureAnyField`'s `canonicalOf` re-boxes an `i32` field, or the reader's cast traps |
+| `boolean` | `i32` | box `{primKind:'i32'}` when nullable; `REF_ANY` boxed | |
+| `string` | `{arr:'i16'}` | nullable flag | the `String` class owns its methods but has no struct: `typeIndex` stays -1 |
+| `bigint` | `{arr:'i32'}` | nullable flag | |
+| `T[]`, `Array<T>`, `ReadonlyArray<T>` | `Array<T>` struct (`{ref}`) owning a `RawArray<T>` field | raw `{arr:kind}` storage where only elements matter; element kind = `W.elementKind(typeOf(T))` -- `f64`/`i32`/`i64`/`f32`, `i8`/`i16` packed, else `'ref'` | `Array<any>` backs every non-scalar element (`ownsLayout`): `Node[]` and `Foo[]` share one physical array |
+| tuple | `{arr:'ref'}` | via `tupleArrayOwner`, an `Array` like any other | heterogeneous elements have no single scalar kind |
+| `Uint8Array` & co | `TypedArray<T>` class over `{arr:'i8'…}` | the tag (`u8`, `i32`…) decides packing; resolving the tag AS a type loses it | |
+| class / interface / object shape | struct `{typeIndex}` | `REF_ANY` when the shape is OPEN (`openShapes`) or reached through `any`; index-signature objects become `Map<string,V>`; a call-signature-only shape becomes a closure | a constructor with an explicit `return` gives a scalar- or array-backed class instead (`typeIndex` -1 for scalar) |
+| function type | `{closure}` struct `{code, env, length}` | a named function used as a value gets a zero-capture wrapper | overload sets merge (`mergeOverloadSigs`) or have no representation |
+| union | the members' shared representation when they agree (`W.combineUnion`) | `f64` when every member is scalar-like; else `REF_ANY` (boxed) | nullable-only unions collapse to `nullable(base)` |
+| `null`/`undefined` alone | `REF_ANY_NULLABLE` | | |
+| `any`, `unknown` | `REF_ANY_NULLABLE` | | `object` is `REF_ANY` (never null) |
+| `void` | `'void'` | | function result only -- never a param, local or field; boxed as `any` where a field/param needs one |
+| `this` | the owner's representation | | substituted by the backend (`T.substituteThisType`) |
+| generic `T` | per instantiation | erased to `any` where the layout does not depend on it (`ownsLayout`: only `number`/`boolean`/`any` and the pseudo-types own a layout) | |
+
+## Where the choice is made today (and what the layer must own)
+
+A binding's representation is decided once, at its declaration (`declareValue`/`addField`/`resolveParam`), and is
+what `ctx.lookup(name).wtype` holds. An expression's is whatever `emitExpr` returns. Conversions happen at exactly
+one place, `coerceTop(got, ctx, want)`.
+
+The problem is not the choices, it is that they are re-derived: `case 'var_decl'` asks the CHECKER three type
+questions to decide a local's representation (a typed array's elements as `number`, a generic method's return,
+`tsType ??=`), and the backend stores its own choices as TS types in `ctx.scope` (a range-widened local is declared
+`i32`), so a later type query answers with a representation. That is why stamps and queries legitimately disagree
+(`number` vs `i32`), and why switching those three queries to stamps took difftest 7 -> 15 unsupported
+([[tison-checker-type-stamps]]).
