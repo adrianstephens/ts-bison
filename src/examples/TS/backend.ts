@@ -751,7 +751,7 @@ function arrowOrFunctionToDecl(name: string, e: JS.Arrow<Type> | JS.FunctionExpr
 // The type a short-circuiting operator (`&&`/`||`/`??`) gives both its arms: the caller's, when both it and the
 // self-inferred one are object refs -- only then does building at it rather than converting to it matter (invariance).
 function wantedShape(want: W.Type | undefined, self: W.Type): W.Type {
-	return typeof want === 'object' && 'ref' in want && typeof self === 'object' && 'ref' in self ? want : self;
+	return W.isRef(want) && W.isRef(self) ? want : self;
 }
 
 interface LocalField { index: number; wtype: W.Type; tsType: Type }
@@ -3077,7 +3077,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return explicit;
 		// Headed for another instantiation of this same class (`Map<string, Ty>` from `[[k, lit]]`): build that
 		// one. Two instantiations are two different structs, so the checker's narrower answer could never convert.
-		const dest = typeof want === 'object' && 'ref' in want ? classes.get(want.ref)?.thisTsType : undefined;
+		const dest = W.isRef(want) ? classes.get(want.ref)?.thisTsType : undefined;
 		if (dest?.type === 'ref' && dest.name === name && dest.typeArgs?.length)
 			return dest.typeArgs;
 		// Through a union, because an optional field's own read type is `C<...> | undefined` -- that still
@@ -3209,7 +3209,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// ordinary shape matching picks that arm's struct -- only when every earlier property is effect-free, so reordering is safe.
 	function emitUnionShapedLiteral(e: JS.ObjectExpr<Type>, ctx: FunctionContext, want: W.Type | undefined): W.Type | undefined {
 		const pure = (x: Expr): boolean => x.type === 'literal' || x.type === 'identifier' || x.type === 'this' || (x.type === 'member' && pure(x.object));
-		const result: W.Type = want && typeof want === 'object' && 'ref' in want && want.ref === 'any' ? want : W.REF_ANY;
+		const result: W.Type = W.isAny(want) ? want : W.REF_ANY;
 		// What `f` emits, as instructions, leaving the context's own buffer as it was.
 		const capture = (f: () => void): wasm.Instr[] => {
 			const outer = ctx.swapOut();
@@ -3457,7 +3457,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			found = null;
 			for (const decl of cls.methodDecls.get('constructor') ?? []) {
 				const w = decl.params.length === 1 && !decl.rest ? resolveParams(decl.params, cls.declScope ?? libGlobal)[0].wtype : undefined;
-				if (typeof w === 'object' && 'arr' in w) {
+				if (W.isArr(w)) {
 					found = { decl, storage: w };
 					break;
 				}
@@ -3469,9 +3469,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 	// The element kind of a value's STORAGE: the value IS storage, or its class adopts storage of that kind (`adoptingDecl`).
 	function storageKindOf(w: W.Type | undefined): W.ElementI | undefined {
-		if (typeof w === 'object' && w && 'arr' in w)
+		if (W.isArr(w))
 			return w.arr;
-		const o = typeof w === 'object' && w && 'ref' in w ? classes.get(w.ref) : undefined;
+		const o = W.isRef(w) ? classes.get(w.ref) : undefined;
 		return o && adoptingDecl(o)?.storage.arr;
 	}
 
@@ -3531,7 +3531,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// A union of array types (`string[] | never[]`) names no single class, but its members share ONE physical class --
 		// dispatch through that one's own accessors. Members of genuinely different shapes are `any`, and dispatch below.
 		const w = cls ? undefined : wtypeOf(e, ctx);
-		return cls ?? (typeof w === 'object' && w && 'ref' in w ? classes.get(w.ref) : undefined);
+		return cls ?? (W.isRef(w) ? classes.get(w.ref) : undefined);
 	}
 
 	// The `WasmType`/`ClassInfo` a builtin-operator operand resolves to -- `wtypeOf`/`ownerOf` alone can't see an indexed read's element kind, so `numericPairWtype`/etc would silently fall back to `f64`.
@@ -3819,7 +3819,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const owner	= ownerFor(ctx.narrowedTypeOf(e));
 		// A local holding the ERASED twin of the checker's layout (`var_decl`'s `erasedTwin`) is read through what it holds.
 		const slot	= e.type === 'identifier' ? ctx.resolvedWtype(e.name) : undefined;
-		return owner?.thisWtype && slot && erasedTwin(slot, owner.thisWtype) && typeof slot === 'object' && 'ref' in slot ? classes.get(slot.ref) : owner;
+		return owner?.thisWtype && slot && erasedTwin(slot, owner.thisWtype) && W.isRef(slot) ? classes.get(slot.ref) : owner;
 	}
 
 	// Populated by the "index space" pass below, before any body is built -- a class ref's `WasmType`
@@ -3882,7 +3882,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// Differing only in result, or having FEWER params than `want` declares, is ordinary JS/TS callback convention (`arr.map(x =>
 		// x*2)` ignoring `index`/`array`) -- wrap rather than reject. A real incompatibility in a shared param position, or `got`
 		// wanting MORE params than `want` offers, still falls through to the "cannot convert" throw. See `ensureClosureCoercionWrapper`.
-		if (typeof got !== 'string' && typeof want !== 'string' && 'closure' in got && 'closure' in want) {
+		if (W.isClosure(got) && W.isClosure(want)) {
 			// The same signature differing only in nullability is the same value, as for a ref or array below.
 			if (W.typeEq({ ...got, nullable: false }, { ...want, nullable: false })) {
 				if (got.nullable && !want.nullable)
@@ -3897,12 +3897,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// boxed `any` converts by (un)boxing in the wrapper.
 			const paramFits = (p: W.Type, i: number) => W.typeEq(p, wantSig.params[i])
 				|| (typeof p !== 'string' && typeof wantSig.params[i] !== 'string')
-				|| (typeof p === 'string' && isAnyRef(wantSig.params[i])) || (typeof wantSig.params[i] === 'string' && isAnyRef(p));
+				|| (typeof p === 'string' && W.isAny(wantSig.params[i])) || (typeof wantSig.params[i] === 'string' && W.isAny(p));
 			// MORE params than the slot offers still fits when the wrapper can supply every extra one: checker.ts passes
 			// `narrowByDiscriminant(m: Type, depth = 6)` as a `(m: Type) => ...`, ordinary TS since a default makes its JS arity 1.
 			if ((gotSig.params.length <= wantSig.params.length || gotSig.params.slice(wantSig.params.length).every((p, i) => {
 				const d = gotSig.defaults?.[wantSig.params.length + i];
-				return (!!d && isReemittableDefault(d)) || (typeof p !== 'string' && !!p.nullable);
+				return (!!d && isReemittableDefault(d)) || W.isNullable(p);
 			})) && !!gotSig.hasRest === !!wantSig.hasRest
 				&& gotSig.params.slice(0, wantSig.params.length).every(paramFits)) {
 				const orig = ctx.temp(`$origClosure$${ctx.tempCounter++}`, got);
@@ -3926,8 +3926,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// `got` lets every scalar-conversion branch below run as if it had been bare all along.
 		const gotBox = W.unboxedPrimitive(got);
 		if (gotBox) {
-			if (typeof want !== 'string' && 'ref' in want && want.ref === 'any') {
-				if (typeof got === 'object' && got.nullable && !want.nullable)
+			if (W.isAny(want)) {
+				if (W.isNullable(got) && !want.nullable)
 					ctx.emit(I.ref.as_non_null);
 				return;
 			}
@@ -3948,13 +3948,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// A bare scalar has no heap identity of its own -- unlike ref/array (already a valid `anyref`), a raw
 		// `f64`/`i32` needs a real box (`types.box`) to occupy an `any` slot. `u32` reads as `i32` here, same as everywhere else.
-		if ((got === 'f64' || got === 'i32' || got === 'u32') && typeof want !== 'string' && 'ref' in want && want.ref === 'any') {
+		if ((got === 'f64' || got === 'i32' || got === 'u32') && W.isAny(want)) {
 			ctx.emit(I.struct.new(types.box(got === 'f64' ? 'f64' : 'i32')));
 			return;
 		}
 
 		if (typeof got !== 'string') {
-			if ('ref' in got && got.ref === 'any') {
+			if (W.isAny(got)) {
 				// Narrowing anyref down to a bare scalar (e.g. unboxing an async step function's own `#sent` param, boxed at its
 				// trampoline via this same function's scalar->any branch above) -- unbox via the same box shape a scalar->any box
 				// always uses (`types.box`), then widen/convert further via a recursive call when `want` isn't exactly that
@@ -3969,16 +3969,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// `want.nullable`, not the 1-arg default (non-nullable) -- casting a shared nullable `anyref` read into a nullable
 				// target (e.g. a `(number | null)[]` element, stored as a shared nullable `anyref` slot) as non-nullable would
 				// trap on a genuinely-null element instead of letting it be checked against `null`.
-				if (typeof want !== 'string' && ('ref' in want || 'arr' in want || 'closure' in want || 'typeIndex' in want))
+				if (typeof want !== 'string')
 					ctx.emit(I.ref.cast(heapTypeIndexOf(want), !!want.nullable));
 				return;
 			}
 
 			// The opposite direction: any concrete class ref or array/string value is already a valid `anyref` (structural
 			// subtyping), so widening to `any` needs no instruction -- only `ref.as_non_null` if also narrowing nullability.
-			// `'arr' in got` covers writing a string/array into a ref-kind slot the same way; `'closure' in got` a closure's
+			// `W.isArr(got)` covers writing a string/array into a ref-kind slot the same way; `W.isClosure(got)` a closure's
 			// `{code,env}` struct (e.g. storing one into a generic `Array<() => void>`'s `any`-typed backing slot).
-			if ((('ref' in got) || ('arr' in got) || ('closure' in got)) && typeof want !== 'string' && 'ref' in want && want.ref === 'any') {
+			if ((W.isRef(got) || W.isArr(got) || W.isClosure(got)) && W.isAny(want)) {
 				if (got.nullable && !want.nullable)
 					ctx.emit(I.ref.as_non_null);
 				return;
@@ -3988,9 +3988,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// or any other upcast): wasm-GC struct subtyping (`ensureClass`'s own `supertypes`) already makes the value valid
 		// wherever `want`'s ref type is declared -- only nullability may still need narrowing.
 			if (typeof want !== 'string') {
-				const gotKind	= 'ref' in got ? got.ref : 'arr' in got ? got.arr : undefined;
-				const wantKind	= 'ref' in want ? want.ref : 'arr' in want ? want.arr : undefined;
-				if (gotKind !== undefined && (gotKind === wantKind || ('ref' in got && wantKind !== undefined && isSubclassOf(gotKind, wantKind)))) {
+				const gotKind	= W.isRef(got) ? got.ref : W.isArr(got) ? got.arr : undefined;
+				const wantKind	= W.isRef(want) ? want.ref : W.isArr(want) ? want.arr : undefined;
+				if (gotKind !== undefined && (gotKind === wantKind || (W.isRef(got) && wantKind !== undefined && isSubclassOf(gotKind, wantKind)))) {
 					if (got.nullable && !want.nullable)
 						ctx.emit(I.ref.as_non_null);
 					return;
@@ -3998,7 +3998,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// The opposite direction, `want` a real subclass of `got`: a trusted downcast (a `this`-typed method's checker-inferred
 				// return type is more specific than the shared, inherited method body can know). Unlike the free upcast above this needs
 				// a real `ref.cast` -- the runtime value must actually be `want`'s type here, the same trust as any other narrowing cast.
-				if (wantKind !== undefined && 'ref' in want && gotKind !== undefined && isSubclassOf(wantKind, gotKind)) {
+				if (wantKind !== undefined && W.isRef(want) && gotKind !== undefined && isSubclassOf(wantKind, gotKind)) {
 					ctx.emit(I.ref.cast(heapTypeIndexOf(want), !!want.nullable));
 					return;
 				}
@@ -4020,7 +4020,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		// Raw storage meeting a class that adopts it (`adoptingDecl`) -- `[1,2,3]` (physically `{arr:f64}`) where an `Array<number>` is
 		// wanted -- is that class's own constructor call. A literal stays the cheap form and boxes only where a context needs the class.
-		if (typeof got === 'object' && 'arr' in got && typeof want === 'object' && 'ref' in want) {
+		if (W.isArr(got) && W.isRef(want)) {
 			const owner = classes.get(want.ref);
 			const adopt = owner && adoptingDecl(owner);
 			if (adopt && W.typeEq(adopt.storage, got)) {
@@ -4031,7 +4031,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// A bigint (its limb array) to a NUMBER -- the mirror of `bigFromNumber` below: `6 > 5n` needs it, because a mixed comparison
 		// dispatches on the LEFT operand, so a number on the left never reaches `BigInt.compare`.
-		if (want === 'f64' && W.typeEq(typeof got === 'object' && got.nullable ? { ...got, nullable: false } : got, W.ARRAY.i32)) {
+		if (want === 'f64' && W.typeEq(W.isNullable(got) ? { ...got, nullable: false } : got, W.ARRAY.i32)) {
 			const decl = LIB_DECL_MAP.get('bigToNumber');
 			if (decl && decl.type === 'function_decl') {
 				const info = ensureFunc('bigToNumber', decl);
@@ -4065,7 +4065,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		// Must track `bigint`'s own physical representation (`builtinTypes.bigint.wtype`, currently `{arr:'u32'}`, see `lib/bigint.ts`),
 		// not assume a fixed `{arr:'i32'}`. Nullability is ignored: a non-nullable `(ref array)` is already a subtype of the nullable slot.
-		if (W.typeEq(typeof want === 'object' && want.nullable ? { ...want, nullable: false } : want, W.ARRAY.i32)) {
+		if (W.typeEq(W.isNullable(want) ? { ...want, nullable: false } : want, W.ARRAY.i32)) {
 			const array = I.array(types.array('i32'));
 
 			switch (got) {
@@ -4116,7 +4116,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// caller unboxing a `number` result always assumes the `f64` box, so an arm boxing by its own kind would make its
 	// `ref.cast` trap; widening every scalar arm to `f64` first (a cheap numeric conversion, not a box) keeps them consistent.
 	function coerceUnionArm(got: W.Type, ctx: FunctionContext, result: W.Type): void {
-		if (typeof result !== 'string' && 'ref' in result && result.ref === 'any' && !result.nullable && got !== 'f64' && W.scalarKind(got) !== undefined) {
+		if (W.isAny(result) && !result.nullable && got !== 'f64' && W.scalarKind(got) !== undefined) {
 			coerceTop(got, ctx, 'f64');
 			got = 'f64';
 		}
@@ -4131,9 +4131,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// `void`-typed param/field/local is boxed to (`void` only ever holds `undefined` in real TS), so assigning it there is
 		// ordinary source: box the same placeholder `emitDefaultValue` would, rather than reject it.
 		if (T.isNullLiteral(e)) {
-			if (typeof want !== 'string' && 'ref' in want && want.ref === 'any' && !want.nullable)
+			if (W.isAny(want) && !want.nullable)
 				ctx.emit(I.f64.const(0), I.struct.new(types.box('f64')));
-			else if (typeof want === 'string' || !want.nullable)
+			else if (!W.isNullable(want))
 				throw "'null'/'undefined' is only supported where a nullable object type (class/array/string) is expected";
 			else
 				ctx.emit(I.ref.null(heapTypeIndexOf(want)));
@@ -4142,12 +4142,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			let got = emitExpr(e, ctx, want);
 			// A raw array erased into a non-raw slot (`any`, a field, a `??=` default) is boxed first: read back, it is cast to an
 			// `Array` class -- its OWN type's if that adopts this storage, else its context's, else (an array all the same) this storage's.
-			if (typeof got === 'object' && 'arr' in got && !(typeof want === 'object' && 'arr' in want)) {
+			if (W.isArr(got) && !W.isArr(want)) {
 				const k = got.arr;
-				const owner = (t: Type | undefined) => { const w = t && typeOf(t); return w && typeof w === 'object' && 'ref' in w && storageKindOf(w) === k ? w : undefined; };
+				const owner = (t: Type | undefined) => { const w = t && typeOf(t); return W.isRef(w) && storageKindOf(w) === k ? w : undefined; };
 				const ownT = checkerTypeOf(unwrapAs(e), ctx.scope);
 				const ownW = typeOf(ownT);
-				const isArrayValue = !!ownW && typeof ownW === 'object' && 'ref' in ownW && storageKindOf(ownW) !== undefined;
+				const isArrayValue = W.isRef(ownW) && storageKindOf(ownW) !== undefined;
 				const own = owner(ownT) ?? owner(ctx.contextualReturn)
 					?? (isArrayValue && (k === 'ref' || k === 'f64') ? owner(TS.ArrayType(k === 'ref' ? T.ANY : T.NUMBER)) : undefined);
 				if (own && !W.typeEq(own, want)) {
@@ -4157,14 +4157,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 			// UNboxing from `any`, the mirror of the boxing rule just below: a number was boxed as `f64` whatever its compact
 			// integer storage, a real `boolean` as `i32`, so the checker's own type picks which box this value is in.
-			if ((want === 'i32' || want === 'u32') && typeof got !== 'string' && 'ref' in got && got.ref === 'any'
+			if ((want === 'i32' || want === 'u32') && W.isAny(got)
 				&& ownerFor(checkerTypeOf(unwrapAs(e), ctx.scope))?.name !== 'Boolean') {
 				coerceTop(got, ctx, 'f64');
 				got = 'f64';
 			}
 			// Boxing into `any`: `i32` is this compiler's physical representation for *both* a real `boolean` and
 			// a compact-integer `number` -- by the time a bare `'i32'` reaches `coerceTop` that distinction is gone, so it always picked the boolean box. Disambiguated here via the checker's own real type for `e`.
-			if (got === 'i32' && typeof want !== 'string' && 'ref' in want && want.ref === 'any' && ownerFor(checkerTypeOf(unwrapAs(e), ctx.scope))?.name !== 'Boolean') {
+			if (got === 'i32' && W.isAny(want) && ownerFor(checkerTypeOf(unwrapAs(e), ctx.scope))?.name !== 'Boolean') {
 				ctx.emit(I.f64.convert_i32_s);
 				got = 'f64';
 			}
@@ -4208,7 +4208,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// `f64` here) are indistinguishable at runtime, so anything else would be a WRONG answer, not merely an unsupported one.
 		const heap = types.heapType(tag) ?? builtinTypeOwner(tag)?.typeIndex;
 		const w    = wtypeOf(operand, ctx);
-		if (!(w && typeof w === 'object' && 'ref' in w && w.ref === 'any'))
+		if (!W.isAny(w))
 			return false;
 		if (heap !== undefined) {
 			emitAs(operand, ctx, W.REF_ANY_NULLABLE);
@@ -4283,7 +4283,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// (`r?: number`), which otherwise dereferenced the null box. Same shape the nullable-string case below uses.
 		const box = W.unboxedPrimitive(got);
 		if (box) {
-			if (typeof got === 'object' && got.nullable) {
+			if (W.isNullable(got)) {
 				const tmp = ctx.declareLocal(`$numtruthy$${ctx.tempCounter++}`, got);
 				ctx.emit(I.local.tee(tmp.index), I.ref.is_null);
 				ctx.emitIf('i32', () => ctx.emit(I.i32.const(0)), () => {
@@ -4311,7 +4311,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		// A string is falsy when EMPTY, so it tests its own length rather than its reference. A nullable one
 		// is falsy when null too, and `array.len` would trap there -- hence the null test first.
-		if (T.isStringLike(t, ctx.scope) && typeof got === 'object' && 'arr' in got) {
+		if (T.isStringLike(t, ctx.scope) && W.isArr(got)) {
 			if (got.nullable) {
 				const tmp = ctx.declareLocal(`$strtruthy$${ctx.tempCounter++}`, got);
 				ctx.emit(I.local.tee(tmp.index), I.ref.is_null);
@@ -4325,7 +4325,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		// A real wasm ARRAY slot holds an array whatever the checker's type degraded to, and an array is truthy -- so this is a
 		// null test too. `arr:i16` is the exception: a string shares that form and `''` is falsy, so it was handled above.
-		if (typeof got === 'object' && 'arr' in got && got.arr !== 'i16') {
+		if (W.isArr(got) && got.arr !== 'i16') {
 			if (got.nullable)
 				ctx.emit(I.ref.is_null, I.i32.eqz);
 			else
@@ -4337,7 +4337,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// qualifies when the CHECKER's type says every non-null thing it can hold is an object (`alwaysTruthy`; `Stmt | undefined`
 		// is the common case, the union's members differing physically, not a possible primitive), or `got` names a non-primitive
 		// class (printer.ts's `!!expr.operator.match(...)`, typed `any` there).
-		const refCls = typeof got === 'object' && 'ref' in got && got.ref !== 'any' && got.ref !== 'exn' ? ensureClass(got.ref) : undefined;
+		const refCls = W.isRef(got) && got.ref !== 'any' && got.ref !== 'exn' ? ensureClass(got.ref) : undefined;
 		if (typeof got === 'object' && ((!('ref' in got && (got.ref === 'any' || got.ref === 'exn'))
 				? !T.isAny(T.resolveOwn(t, ctx.scope))
 				: T.alwaysTruthy(t, ctx.scope))
@@ -4349,7 +4349,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return;
 		}
 		// A genuinely dynamic `any` slot -- the checker's type rules nothing out, so decide it at runtime.
-		if (typeof got === 'object' && 'ref' in got && got.ref === 'any') {
+		if (W.isAny(got)) {
 			ctx.emitAnyTruthy(got, types);
 			return;
 		}
@@ -4358,8 +4358,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 	// `got` is `want`'s layout with reference fields erased to `any`: what a value read through an erased generic instantiation is.
 	function erasedTwin(got: W.Type, want: W.Type): boolean {
-		const g = typeof got === 'object' && 'ref' in got ? classes.get(got.ref) : undefined;
-		const w = typeof want === 'object' && 'ref' in want ? classes.get(want.ref) : undefined;
+		const g = W.isRef(got) ? classes.get(got.ref) : undefined;
+		const w = W.isRef(want) ? classes.get(want.ref) : undefined;
 		return !!g && !!w && g !== w && g.fields.length === w.fields.length
 			&& g.fields.every((f, i) => f.name === w.fields[i].name && (W.typeEq(f.wtype, w.fields[i].wtype) || W.isAny(f.wtype)));
 	}
@@ -4430,7 +4430,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// Hint the operand's OWN representation, never the storage this literal wants: a hard consumer of the hint (a
 					// conditional, whose arms must agree) would otherwise be asked for storage an `Array` arm cannot produce.
 					const got		= emitExpr(operand, ctx, wtypeOf(operand, ctx) ?? W.ARRAY[kind]);
-					if (typeof got === 'object' && 'arr' in got && got.arr === kind) {
+					if (W.isArr(got) && got.arr === kind) {
 						coerceTop(got, ctx, W.ARRAY[kind]);
 						ctx.emit(I.local.set(src));
 					} else {
@@ -4503,7 +4503,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const r = T.resolveOwn(declared, ctx.typeScope);
 				const fn = r.type === 'union' ? r.types.find(t => T.resolveOwn(t, ctx.typeScope).type === 'function') : undefined;
 				const wt = fn && typeOf(fn);
-				if (wt && typeof wt !== 'string' && 'closure' in wt)
+				if (W.isClosure(wt))
 					return wt;
 			}
 			return params[i];
@@ -4600,7 +4600,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (arg.type === 'array' && storageKindOf(want))
 				return p;
 			const got = wtypeOf(arg, ctx);
-			if (!want || !got || typeof want === 'string' || typeof got === 'string' || !('ref' in want) || !('ref' in got)
+			if (!W.isRef(want) || !W.isRef(got)
 				|| want.ref === got.ref || want.ref === 'any' || got.ref === 'any' || isSubclassOf(got.ref, want.ref))
 				return p;
 			changed = true;
@@ -4687,7 +4687,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// capability: read the field off the receiver already on the stack, then the same call_ref dance `case 'call'` does.
 			const fieldIndex = owner.fieldIndex.get(name);
 			const fieldWtype = fieldIndex !== undefined ? owner.fields[fieldIndex].wtype : undefined;
-			if (fieldWtype && typeof fieldWtype !== 'string' && 'closure' in fieldWtype) {
+			if (W.isClosure(fieldWtype)) {
 				const sig = closureSigOf(fieldWtype);
 				const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
 				ctx.emit(I.struct.get(owner.typeIndex, fieldIndex!));
@@ -4792,10 +4792,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// redirect changes what the identifier's wasm local physically is, which its checker-level TS type cannot express.
 		// `resolvedWtype`, not `lookup`: the target may be CAPTURED by the closure this runs in, where it is a closure-env field.
 		const wt     = ctx.resolvedWtype(targetExpr.name);
-		const owner  = wt && typeof wt !== 'string' && 'ref' in wt ? ensureClass(wt.ref) : undefined;
+		const owner  = W.isRef(wt) ? ensureClass(wt.ref) : undefined;
 		// An erased receiver (a generic's `T`, `any`): the key's slot is on whichever structs reach it (`collectReceivedExpandos`),
 		// so the write dispatches on the runtime struct.
-		if (!owner && wt && typeof wt !== 'string' && 'ref' in wt && wt.ref === 'any') {
+		if (!owner && W.isAny(wt)) {
 			if (valueExpr) {
 				emitAs(targetExpr, ctx, W.REF_ANY);
 				emitAs(valueExpr, ctx, W.REF_ANY_NULLABLE);
@@ -4879,7 +4879,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const target	= call.target;
 		const tsType	= ctx.narrowedTypeOf(target);
 		const wtype		= typeOf(tsType);
-		if (!wtype || typeof wtype === 'string' || !('ref' in wtype))
+		if (!W.isRef(wtype))
 			throw `'Object.assign': '${T.typeKey(tsType)}' is not an object to assign onto`;
 		const name	= `$assign$${ctx.tempCounter++}`;
 		const local	= ctx.declareValue(name, wtype, tsType);
@@ -5261,7 +5261,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// but an anonymous structural object type has no nominal identity for `typeOf`: it degrades to boxed `any`, and `case 'object'` rejects the body as needing a
 		// known target type even though the caller's declared signature names the exact shape. An explicit annotation is safe too (the checker verified assignability,
 		// so the physical wtypes are equivalent, upcast is free); a later, genuinely different but compatible use of the same closure value still hits `coerceTop`'s wrapper.
-		const wantSig	= want && typeof want !== 'string' && 'closure' in want ? closureSigOf(want) : undefined;
+		const wantSig	= W.isClosure(want) ? closureSigOf(want) : undefined;
 		const result	= wantSig?.result ?? (e.returnType ? typeOf(e.returnType) : 'void');
 		if (!result)
 			throw 'closure has an unsupported return type';
@@ -5289,7 +5289,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// Called through the wanted type: where its slot is optional, an omitted argument arrives as `undefined` (checker.ts's
 				// `widen = true` as a `typeOf`'s `widen?: boolean`), so the literal applies its own default.
 				const slot = i < fixedCount ? wantSig?.params[i] : undefined;
-				return noteEarlier(p, resolveParam(fromWant ? { ...p, typeAnnotation: fromWant.tsType } : p, earlier, defaultScope, !!slot && typeof slot !== 'string' && !!slot.nullable));
+				return noteEarlier(p, resolveParam(fromWant ? { ...p, typeAnnotation: fromWant.tsType } : p, earlier, defaultScope, W.isNullable(slot)));
 			}
 			// An UNANNOTATED parameter takes the callee's declared one, for the same reason `result` does above -- `Rules<T>(self => [...])`
 			// and every `Rule([...], $ => ...)` can name it no other way. An annotation the checker wrote back names types from the
@@ -5484,7 +5484,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// Erasure answers only where the WANTED signature is itself erased (`CommonAction<C> = <T>(value: T, ...) => any`); a
 		// concrete one needs the real instantiation, which nothing here can infer (`want` is physical and carries no type
 		// arguments), so say that rather than let it surface as an `internal: cannot convert (ref:any)=>ref:any to (f64)=>f64` further out.
-		if (erased && !typeArgs && want && typeof want !== 'string' && 'closure' in want
+		if (erased && !typeArgs && W.isClosure(want)
 			&& want.closure.params.length === sig.params.length
 			&& !want.closure.params.every((p, i) => W.typeEq(p, sig.params[i])))
 			throw `generic function '${name}' as a value only erases to its bounds -- a concrete instantiation is not supported`;
@@ -5515,7 +5515,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	function emitMethodValue(e: Expr & { type: 'member' }, cls: ClassInfo, ctx: FunctionContext): W.Type {
 		const fnType	= T.resolve(ctx.typeScope, ctx.narrowedTypeOf(e));
 		const w			= typeOf(fnType);
-		if (fnType.type !== 'function' || !w || typeof w === 'string' || !('closure' in w))
+		if (fnType.type !== 'function' || !W.isClosure(w))
 			throw `method '${e.property}' as a value needs a function type, got '${T.typeKey(fnType)}'`;
 		const sig		= closureSigOf(w);
 		const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
@@ -5552,8 +5552,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `f.call(t, ...args)`: `f` with `t` as its `this` -- a method value's `envThis` refilled -- then called as `f(...args)`.
 	function emitFunctionCallMethod(fn: Expr, [thisArg, ...args]: Expr[], ctx: FunctionContext, want?: W.Type): W.Type {
 		const w			= emitExpr(fn, ctx);
-		const closure	= typeof w !== 'string' && 'closure' in w && !w.nullable;
-		if (!closure && !(typeof w !== 'string' && 'ref' in w && w.ref === 'any'))
+		const closure	= W.isClosure(w) && !w.nullable;
+		if (!closure && !W.isAny(w))
 			throw `'.call' needs a function value, got '${W.typeKey(w)}'`;
 		const n			= ctx.tempCounter++;
 		const fnName	= `$callfn$${n}`;
@@ -5685,7 +5685,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		emitAs(e.index, ctx, 'i32');
 		ctx.emit(I.local.set(idx.index), I.local.get(idx.index));
 		// Raw storage is its own bound; anything else answers through its own `length`, as JS reads it.
-		if (typeof objWtype === 'object' && 'arr' in objWtype)
+		if (W.isArr(objWtype))
 			ctx.emit(I.local.get(obj.index), I.array.len);
 		else
 			emitAs(JS.Member(Identifier(objName), 'length'), ctx, 'i32');
@@ -6087,7 +6087,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					const identExpr = unwrapAs(e.object);
 					if (identExpr.type === 'identifier') {
 						const local		= ctx.lookup(identExpr.name);
-						const physCls	= local && typeof local.wtype !== 'string' && 'ref' in local.wtype ? ensureClass(local.wtype.ref) : undefined;
+						const physCls	= local && W.isRef(local.wtype) ? ensureClass(local.wtype.ref) : undefined;
 						const physIdx	= physCls?.fieldIndex.get(e.property);
 						if (physCls && physIdx !== undefined) {
 							ctx.emit(I.local.get(local!.index));
@@ -6112,7 +6112,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// Every non-nullish member a closure: the value is a closure struct, which stores `CLOSURE_FIELDS` itself.
 					const closureField = CLOSURE_FIELDS.get(e.property);
 					const recvMembers = closureField !== undefined ? T.unionMembers(T.resolve(ctx.typeScope, ctx.narrowedTypeOf(e.object)), ctx.typeScope).filter(m => !T.isNullish(m, ctx.typeScope)) : [];
-					if (recvMembers.length && recvMembers.every(m => { const w = typeOf(m); return !!w && typeof w !== 'string' && 'closure' in w; })) {
+					if (recvMembers.length && recvMembers.every(m => W.isClosure(typeOf(m)))) {
 						const base = types.closureBase();
 						if (isOptionalChainLink(e)) {
 							const resultWtype = types.nullable('f64');
@@ -6124,7 +6124,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							});
 						}
 						const w = emitExpr(e.object, ctx);
-						if (typeof w !== 'string' && 'closure' in w) {
+						if (W.isClosure(w)) {
 							if (w.nullable)
 								ctx.emit(I.ref.as_non_null);
 						} else {
@@ -6338,7 +6338,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const split = conditionalSpread(e, ctx);
 				if (split)
 					return emitExpr(split, ctx, want);
-				const declared = (typeof want === 'object' && 'ref' in want ? ensureClass(want.ref) : undefined)
+				const declared = (W.isRef(want) ? ensureClass(want.ref) : undefined)
 					?? matchContextualUnionMember(e, ctx)
 					?? contextualDynamicOwner(ctx)
 					?? contextualShapeOwner(e, ctx)
@@ -6612,7 +6612,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const contextForcesAny = !contextualElement || T.isAny(T.resolve(ctx.scope, contextualElement));
 				// An empty literal has no elements for `arrayKindOf` to read and the checker types it `never[]`/`any[]` (always 'ref'): `want`'s kind, else the CONTEXTUAL
 				// element type, which is what its non-empty sibling would infer (`[]` beside `[1,2]` in `number[][]` must be the same `f64` array, not boxed-`any`).
-				const kind = wantArr === 'ref' || (typeof want === 'object' && 'ref' in want && want.ref === 'any' && contextForcesAny) ? 'ref'
+				const kind = wantArr === 'ref' || (W.isAny(want) && contextForcesAny) ? 'ref'
 					: e.elements.length === 0 ? (wantArr ?? (contextualElement && W.elementKind(typeOf(T.resolve(ctx.scope, contextualElement)))) ?? arrayKindOf(e, ctx))
 					: arrayKindOf(e, ctx);
 				if (!kind || kind === 'i16' || kind === 'i8')
@@ -6762,7 +6762,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						case '??': {
 							// `a ??= b` short-circuits -- `b` is only evaluated when `a` is null/undefined, unlike every other compound-assignment op. Mirrors the plain `??` binary-op's
 							// own `if`-based lowering, just feeding `target.write` instead of returning the value directly.
-							if (typeof wtype === 'string' || !wtype.nullable)
+							if (!W.isNullable(wtype))
 								throw "'??=' needs a nullable object-typed target (no boxing in this subset)";
 							const leftLocal = ctx.declareLocal(`$nullish$assign$${ctx.tempCounter++}`, wtype);
 							ctx.emit(I.local.tee(leftLocal.index), I.ref.is_null);
@@ -6865,7 +6865,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const leftWtype = wtypeOf(left, ctx);
 						if (!leftWtype)
 							throw "'??' has an unsupported left-hand type";
-						if (typeof leftWtype === 'string' || !leftWtype.nullable) {
+						if (!W.isNullable(leftWtype)) {
 							emitAs(left, ctx, wtype);
 							return wtype;
 						}
@@ -6952,7 +6952,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// static shape at all -- `ensureAnyIn`'s `ref.test` over every shape declaring it answers both, while a scalar or array receiver still gets the error
 							// rather than a silent `false`.
 							const recvWtype = key === undefined ? undefined : wtypeOf(right, ctx);
-							if (key !== undefined && recvWtype && typeof recvWtype === 'object' && 'ref' in recvWtype) {
+							if (key !== undefined && W.isRef(recvWtype)) {
 								emitAs(right, ctx, W.REF_ANY_NULLABLE);
 								ctx.emit(I.call(ensureAnyIn(key).funcIndex));
 								return 'i32';
@@ -6974,7 +6974,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							}
 							const valueExpr	= leftIsNull ? right : left;
 							const wt		= wtypeOf(valueExpr, ctx);
-							if (!wt || typeof wt === 'string' || !wt.nullable)
+							if (!W.isNullable(wt))
 								throw "comparing to 'null'/'undefined' needs a nullable object-typed value on the other side";
 							// `null` and `undefined` are the same physical value (`ref.null`), so `ref.is_null` answers both alike -- correct for `==`, but `null === undefined` is
 							// FALSE. A strict comparison can only separate them statically: when the value's type carries the OTHER nullish kind and not this one, the answer is
@@ -7013,7 +7013,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 						// With a boxed `any` or a nullable ref on either side, what `===` means is only known at runtime -- and a method dispatch (`String.eq`) would trap on a
 						// null receiver: `x?.type === 'a'`.
-						const isRuntimeEq = (w: W.Type | undefined) => !!w && typeof w !== 'string' && (('ref' in w && w.ref === 'any') || !!w.nullable);
+						const isRuntimeEq = (w: W.Type | undefined) => W.isAny(w) || W.isNullable(w);
 						if ((method === 'eq' || method === 'ne') && (isRuntimeEq(leftInfo.wtype) || isRuntimeEq(rightInfo.wtype))) {
 							emitAs(left, ctx, W.REF_ANY_NULLABLE);
 							emitAs(right, ctx, W.REF_ANY_NULLABLE);
@@ -7179,7 +7179,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// same-named global function takes priority, matching JS scoping; bare identifier callee only (not `obj.field(x)`).
 					if (ctx.resolvesName(e.callee.name)) {
 						const calleeWtype = ctx.resolvedWtype(e.callee.name);
-						if (calleeWtype && typeof calleeWtype !== 'string' && 'closure' in calleeWtype) {
+						if (W.isClosure(calleeWtype)) {
 							const sig = closureSigOf(calleeWtype);
 							const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
 							// `f?.()` on a NULLABLE closure: the whole call short-circuits to `undefined`,
@@ -7216,7 +7216,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						// The binding's own physical type is the boxed union, so the closure struct has to
 						// be cast back out of it before the same `call_ref` dance as above.
 						const narrowedWtype = typeOf(ctx.narrowedTypeOf(e.callee));
-						if (narrowedWtype && typeof narrowedWtype !== 'string' && 'closure' in narrowedWtype) {
+						if (W.isClosure(narrowedWtype)) {
 							const sig = closureSigOf(narrowedWtype);
 							const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
 							emitExpr(e.callee, ctx);
@@ -7233,7 +7233,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (!functionDeclByName.has(homeKey(ctx.homeModule, e.callee.name)) && !importedFunction(e.callee.name, ctx.homeModule)) {
 						const lazy = lazyGlobalFor(e.callee.name, ctx);
 						const calleeWtype = lazy?.wrapper.result;
-						if (lazy && calleeWtype && typeof calleeWtype !== 'string' && 'closure' in calleeWtype) {
+						if (lazy && W.isClosure(calleeWtype)) {
 							const sig = closureSigOf(calleeWtype);
 							const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
 							ctx.emit(I.call(lazy.wrapper.funcIndex));
@@ -7420,7 +7420,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// callee shape, since callable is exactly "wasm type is a closure", asked directly below -- no syntactic guard could add anything.
 				{
 					const calleeWtype = wtypeOf(e.callee, ctx);
-					if (calleeWtype && typeof calleeWtype !== 'string' && 'closure' in calleeWtype) {
+					if (W.isClosure(calleeWtype)) {
 						const sig = closureSigOf(calleeWtype);
 						const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
 						// `emitAs`, not a raw `emitExpr`: an array element read is a boxed `anyref` (every ref-kind element is stored generically), so the call needs the
@@ -7505,7 +7505,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const wtype = typeOf(tsType);
 		if (!wtype || wtype === 'void')
 			throw `local '${name}' has an unsupported type`;
-		const defaultable = typeof wtype === 'string' || wtype.nullable || ('ref' in wtype && wtype.ref === 'any');
+		const defaultable = typeof wtype === 'string' || W.isNullable(wtype) || W.isAny(wtype);
 		const hoisted = ctx.closureEnv?.fields.get(name);
 		if (hoisted) {
 			if (defaultable) {
@@ -8204,7 +8204,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// Total for anything `closureWtype` built, so a miss is an internal inconsistency: throwing keeps a payload assembled some
 	// other way from silently looking like "no defaults".
 	function closureSigOf(w: W.Type): FuncSig {
-		if (typeof w === 'string' || !('closure' in w))
+		if (!W.isClosure(w))
 			throw 'internal: expected a closure WasmType';
 		const sig = closureBindings.get(w.closure);
 		if (!sig)
@@ -8886,7 +8886,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (acc === undefined)
 			return plain();
 		const setterW	= cls.fields[acc].wtype;
-		if (typeof setterW !== 'object' || !('closure' in setterW))
+		if (!W.isClosure(setterW))
 			throw `internal: '${cls.name}'s '#set:${field.name}' is not a setter slot (${W.typeKey(setterW)})`;
 		const { funcTypeIndex, structTypeIndex } = ensureClosureType(setterW.closure);
 		const setter	= ctx.declareLocal(`$acc$set$${ctx.tempCounter++}`, setterW);
@@ -8908,7 +8908,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return field.wtype;
 		}
 		const getterW	= cls.fields[acc].wtype;
-		if (typeof getterW !== 'object' || !('closure' in getterW))
+		if (!W.isClosure(getterW))
 			throw `internal: '${cls.name}'s '#get:${field.name}' is not a getter slot (${W.typeKey(getterW)})`;
 		const { funcTypeIndex, structTypeIndex } = ensureClosureType(getterW.closure);
 		const obj		= ctx.declareLocal(`$acc$obj$${ctx.tempCounter++}`, types.nullable(cls.thisWtype!));
@@ -9138,7 +9138,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const sub = types.get(info.typeIndex);
 		if (info.superClass || !('final' in sub) || !sub.final)
 			return info;
-		const fieldKey	= (w: W.Type) => typeof w === 'object' && 'ref' in w && classes.get(w.ref) ? `ref:${classes.get(w.ref)!.name}:${!!w.nullable}` : W.typeKey(w);
+		const fieldKey	= (w: W.Type) => W.isRef(w) && classes.get(w.ref) ? `ref:${classes.get(w.ref)!.name}:${!!w.nullable}` : W.typeKey(w);
 		const layout	= `#layout#${info.fields.map(f => `${f.name}${f.optional ? '?' : ''}:${fieldKey(f.wtype)}`).sort().join(',')}`;
 		const twin		= classes.get(layout);
 		if (!twin) {
@@ -9306,7 +9306,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const superInfo = ensureClassRef({ ...superRef, declScope: info.declScope });
 			if (!superInfo)
 				throw `unknown superclass '${superName}' for class '${name}'`;
-			if (typeof superInfo.thisWtype !== 'string' && superInfo.thisWtype && 'arr' in superInfo.thisWtype || superInfo.typeIndex === -1)
+			if (W.isArr(superInfo.thisWtype) || superInfo.typeIndex === -1)
 				throw `'${name}' can't extend '${superName}' -- extending an array/scalar-backed class (a constructor with its own explicit 'return') is not supported`;
 			info.superClass = superInfo;
 			info.fields.push(...superInfo.fields);
@@ -9317,7 +9317,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (decl.superClass)
 				throw `'${name}' can't both extend '${(decl.superClass as any).name}' and have a constructor with its own explicit 'return' -- not supported`;
 			const result = typeOf(returnType);
-			if (!result || (typeof result !== 'string' && !('arr' in result)))
+			if (!result || (typeof result !== 'string' && !W.isArr(result)))
 				throw `'${name}'s constructor returns a value of an unsupported shape for 'this' -- only a scalar or array-shaped result is supported`;
 			info.thisWtype = result;
 			info.typeIndex = typeof result === 'string' ? -1 : types.array(result.arr);
@@ -9440,7 +9440,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 
 		const defines: Record<string, string|number> = {this: info.typeIndex};
-		if (typeof info.thisWtype === 'object' && 'arr' in info.thisWtype)
+		if (W.isArr(info.thisWtype))
 			defines.elem = info.thisWtype.arr;
 
 		if (decl.typeParams && typeArgs) {
@@ -9463,7 +9463,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const inlineMethods = new Map<string, Builtin<Inline>>(info.superClass?.inlineMethods);
 		for (const i of inlineDecls) {
 			try {
-				inlineMethods.set(i.key, makeAsm(i.value, { typeOf, typeIndexOf: w => typeof w === 'object' && 'arr' in w ? types.array(w.arr) : undefined }, defines, i.typeParams));
+				inlineMethods.set(i.key, makeAsm(i.value, { typeOf, typeIndexOf: w => W.isArr(w) ? types.array(w.arr) : undefined }, defines, i.typeParams));
 			} catch (err) {
 				throw new W.Error(err as any, i.value).inModule(info.homeModule ?? '.');
 			}
@@ -10022,7 +10022,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// own element kind) has a real heap type to `ref.test` against; only a scalar-backed owner has none, and the boxed probes above cover those.
 				const w = cls.thisWtype;
 				probe(cls, cls.typeIndex !== -1 ? cls.typeIndex
-					: w && typeof w !== 'string' && ('arr' in w || 'typeIndex' in w) ? heapTypeIndexOf(w)
+					: W.isArr(w) || W.isIndexed(w) ? heapTypeIndexOf(w)
 					: undefined);
 			}
 			// Gated like the arrays: with no closure type, no function value can be in an `any` slot.
@@ -10197,7 +10197,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				return d;
 			};
 			const candidates = [...classes.values()]
-				.filter(c => c.typeIndex !== -1 && c.decl.name !== 'Map' && typeof c.thisWtype === 'object' && 'ref' in c.thisWtype)
+				.filter(c => c.typeIndex !== -1 && c.decl.name !== 'Map' && W.isRef(c.thisWtype))
 				.sort((a, b) => depthOf(b) - depthOf(a));
 
 			const buildArm = (i: number): wasm.Instr[] => {
@@ -10253,16 +10253,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 	// Whether a `got` value converts to `want` physically. `any` on either side boxes or casts; two structs only upcast; closures by the wrapper's own rule.
-	function isAnyRef(w: W.Type): boolean {
-		return typeof w !== 'string' && 'ref' in w && w.ref === 'any';
-	}
 	function fits(got: W.Type, want: W.Type): boolean {
 		const kind			= (w: W.Type) => typeof w === 'string' ? 'scalar' : 'closure' in w ? 'closure' : 'arr' in w ? `arr:${w.arr}` : 'ref';
 		const closureFits	= (g: FuncSig, p: FuncSig): boolean => g.params.length <= p.params.length && !!g.hasRest === !!p.hasRest && g.params.every((x, i) => fits(p.params[i], x));
-		return got !== 'void' && want !== 'void' && (W.typeEq(got, want) || isAnyRef(got) || isAnyRef(want)
+		return got !== 'void' && want !== 'void' && (W.typeEq(got, want) || W.isAny(got) || W.isAny(want)
 			|| (kind(got) === kind(want) && (kind(got) === 'scalar' || kind(got).startsWith('arr')
-				|| (typeof got !== 'string' && typeof want !== 'string' && 'closure' in got && 'closure' in want && closureFits(got.closure, want.closure))
-				|| (typeof got !== 'string' && typeof want !== 'string' && 'ref' in got && 'ref' in want && isSubclassOf(got.ref, want.ref)))));
+				|| (W.isClosure(got) && W.isClosure(want) && closureFits(got.closure, want.closure))
+				|| (W.isRef(got) && W.isRef(want) && isSubclassOf(got.ref, want.ref)))));
 	}
 
 	// A dynamic-dispatch cascade for a call through a callee whose type is `any` (core.ts `params[0](...)`): the function it holds is known only at run time, so a
@@ -10285,7 +10282,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// The result too: a callee whose result cannot become what the call wants is never the one a correct program calls.
 			const candidates = [...closureTypes.values()].filter(c => !c.sig.hasRest && c.sig.params.length >= argWtypes.length
 				&& argWtypes.every((w, i) => fits(w, c.sig.params[i])) && (want === 'void' || fits(c.sig.result, want))
-				&& c.sig.params.slice(argWtypes.length).every(p => typeof p !== 'string' && (!!p.nullable || isAnyRef(p))));
+				&& c.sig.params.slice(argWtypes.length).every(p => (W.isNullable(p) || W.isAny(p))));
 			if (!candidates.length)
 				throw `no closure type in the program takes ${argWtypes.length} such argument(s) -- a call through 'any' needs at least one real candidate`;
 			const dctx = new FunctionContext(key, new Scope(libGlobal), plainReturn(want), undefined);
@@ -10345,7 +10342,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const held = [...classes.values()].flatMap(cls => {
 				const idx	= cls.fieldIndex.get(name);
 				const wt	= idx === undefined || cls.typeIndex === -1 || methods.some(m => m.heapType === cls.typeIndex) ? undefined : cls.fields[idx].wtype;
-				if (!wt || typeof wt === 'string' || !('closure' in wt))
+				if (!W.isClosure(wt))
 					return [];
 				const sig	= closureSigOf(wt);
 				return (sig.hasRest || sig.params.length >= argTs.length) && (want === 'void' || fits(sig.result, want)) ? [{ cls, idx: idx!, wt, sig }] : [];
@@ -10976,7 +10973,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (init) {
 			const type = { mut, type: toValType(wtype) };
 			if (T.isNullLiteral(init)) {
-				if (typeof wtype === 'string' || !wtype.nullable)
+				if (!W.isNullable(wtype))
 					throw `global '${name}' can't be initialized to 'null'/'undefined' -- its type isn't nullable`;
 				return {type, init: [I.ref.null(heapTypeIndexOf(wtype))]};
 			}

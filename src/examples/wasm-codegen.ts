@@ -73,9 +73,18 @@ export function elementKind(wtype: Type | undefined): ElementI {
 	return typeof wtype === 'string' && wtype !== 'void' ? notUnsigned(wtype) : 'ref';
 }
 
-export function isAny(w?: Type): boolean {
-	return typeof w === 'object' && !!w && 'ref' in w && w.ref === 'any';
-}
+export type RefType		= Extract<Type, { ref: string }>;
+export type ArrType		= Extract<Type, { arr: ElementI }>;
+export type ClosureType	= Extract<Type, { closure: ClosureSig }>;
+export type IndexedType	= Extract<Type, { typeIndex: number }>;
+
+export function isRef(w: Type | undefined): w is RefType				{ return typeof w === 'object' && 'ref' in w; }
+export function isArr(w: Type | undefined): w is ArrType				{ return typeof w === 'object' && 'arr' in w; }
+export function isClosure(w: Type | undefined): w is ClosureType		{ return typeof w === 'object' && 'closure' in w; }
+export function isIndexed(w: Type | undefined): w is IndexedType		{ return typeof w === 'object' && 'typeIndex' in w; }
+// Their false branches keep every variant: an object variant's `nullable?: boolean` / `ref: string` is no subtype of the guarded one.
+export function isNullable(w: Type | undefined): w is Extract<Type, object> & { nullable: true }	{ return typeof w === 'object' && !!w.nullable; }
+export function isAny(w: Type | undefined): w is RefType & { ref: 'any' }							{ return isRef(w) && w.ref === 'any'; }
 
 // If `wtype` is a boxed nullable primitive (see `Types.nullable`/`Types.box`), its underlying
 // scalar kind and box type index; otherwise `undefined` (a real class/array/closure-env-struct, or
