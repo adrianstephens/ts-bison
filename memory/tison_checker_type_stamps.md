@@ -25,7 +25,8 @@ where really needed. Stamping must not collapse representation into type -- see 
 **Constraint 2 -- the backend compiles its input literally (the user's, 2026-09-22):** the VSDG is an OPTIONAL
 optimisation pass that outputs a NEW AST; the backend compiles whatever AST it gets very literally, in the
 evaluation order the trees define -- no reordering of its own. VSDG output is fresh nodes, so they carry no
-stamps unless the checker runs over that AST too (or the VSDG carries stamps across): design for it.
+stamps -- so the pipeline is parse -> (optional VSDG, which needs no checker information) -> check+stamp -> backend
+(the user, 2026-09-22). The VSDG is not wired into tsw/transform/backend yet; this is the rule for when it is.
 
 **Known wrinkles:** a generic body is checked once but compiled per instantiation (stamps hold type params, to be
 substituted as declared types already are); the checker evaluates some expressions speculatively (overload
@@ -65,3 +66,13 @@ backend's range-widened `i32` (representation, constraint 1). Unstamped: 125k ar
   type args, so in an instance copy `this.data` stamps `RawArray<any>` where the instance has `RawArray<i32>`.
   Remaining unstamped: synthesized nodes (`this` with no pos, `$spread$from$`, `#for0$arr`), and lib `ArrayBase` /
   `x instanceof ArrayBase` reads.
+
+## What type stamps replace (the user asked, 2026-09-22)
+
+The backend reads scope stamps in ~19 places. The NARROWING ones -- a statement's `.scope` feeding `ctx.stmtScope`, a
+branch's `.scope` (`stampBranch`, ternary/`&&`), the analysis passes that walk statements to re-query types -- exist
+only so the backend can re-ask for a type in the right place, and go once it reads type stamps. A declaration's own
+type (`fd.scope.value(name)`) becomes a stamp on the declaration. STAYING: module scopes (`m.scope`, `ast.scope`:
+names -> declarations, type aliases across modules) and the `declScope` tags on type refs. Caveat: the checker itself
+uses `fn.scope` / `body[0].scope` as an "already walked" marker to skip muted re-walks -- that job needs another marker
+(the type stamp can serve) before statement scope stamps can be dropped.
