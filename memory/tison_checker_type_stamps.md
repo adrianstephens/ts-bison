@@ -49,3 +49,19 @@ stamp, 49k disagree, 190k hit unstamped nodes. Disagreements: `this` stamp vs th
 is BETTER, ~10k); a type param stamp in a generic body vs the instantiation's type (substitute); `number` vs the
 backend's range-widened `i32` (representation, constraint 1). Unstamped: 125k are lib class bodies reached via
 `ensureClass` (generic templates, or bodies the backend clones per instantiation) -- the next thing to explain.
+
+## Coverage to 94% (2026-09-22)
+
+- `ensureClass` reprocessed every scalar-backed class (`Number` 1524x over 52 programs) because `typeIndex === -1`
+  meant both "unprocessed" and "no struct"; `thisWtype` is now the processed test (`99325ea`). Queries 505k -> 382k.
+- Generic INSTANCES are substituted copies re-checked by `checkHoisted` (`instantiateDecl`, `ensureClass`); the copy
+  drops `checkedType` as it drops `scope` (`unstamped`). Type stamps are taken in generic templates too (a template
+  node carries `T`; the backend compiles the copies). Scope stamps keep their template rule.
+- **Tried and reverted:** clearing a class instance's `typeParams` (as a function instance's are) so its re-check is not
+  template-flagged. It gives lib instance bodies statement scopes they never had, and the backend's scope-guessing then
+  emitted INVALID wasm (`i32.trunc_sat_f64_s` on an `i32`; 7 -> 97 difftest unsupported). The cure is the backend
+  reading stamps, not keeping scopes imprecise -- revisit once it does.
+- Now 295k agree / 63k disagree / 24k unstamped. Checker precision gap: a class body's `this` is the bare class ref, no
+  type args, so in an instance copy `this.data` stamps `RawArray<any>` where the instance has `RawArray<i32>`.
+  Remaining unstamped: synthesized nodes (`this` with no pos, `$spread$from$`, `#for0$arr`), and lib `ArrayBase` /
+  `x instanceof ArrayBase` reads.

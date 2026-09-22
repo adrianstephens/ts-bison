@@ -1923,14 +1923,20 @@ function substituteClassTypeParam(decl: JS.ClassDecl<Type>, map: ReadonlyMap<str
 // explicit-type-args and inferred-from-arguments cases (see `ensureGenericFunc`).
 function substituteTypeParams(map: ReadonlyMap<string, Type>): Walker {
 	return walker(
-		// The checker's stamps are the TEMPLATE's scopes, where `T` is opaque: stale for an instance, which `instantiateDecl`
-		// re-checks so its own narrowing (on the concrete types) is stamped afresh.
-		(s, process) => { const built = process(s); delete (built as any).scope; return built; },
-		(e, process) => { const built = process(e); delete (built as any).scope; return built; },
+		// The checker's stamps are the TEMPLATE's, where `T` is opaque: stale for an instance, which is re-checked
+		// (`instantiateDecl`, `ensureClass`) so its own scopes and types, on the concrete types, are stamped afresh.
+		(s, process) => unstamped(process(s)),
+		(e, process) => unstamped(process(e)),
 		(t, process) => t.type === 'ref' && map.has(t.name) ? map.get(t.name)! : process(t),
 		undefined,
-		(m, process) => { const built = process(m); delete (built as any).scope; return built; }
+		(m, process) => unstamped(process(m))
 	);
+}
+// Mutates `built`.
+function unstamped<N>(built: N): N {
+	delete (built as { scope?: unknown }).scope;
+	delete (built as { checkedType?: unknown }).checkedType;
+	return built;
 }
 
 // A guard can refine a union member past anything physical (`Lit<string>` out of `Lit<string | number>`),

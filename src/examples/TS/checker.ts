@@ -1786,7 +1786,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 		if (cached !== undefined)
 			return cached;
 		const result = recurseUncached(e, expected);
-		if (stamp && !narrowing && !scope.isGenericTemplate())
+		// Unlike a scope stamp, a type stamp is taken in a generic template too: an instance is a substituted COPY, re-checked, so it never inherits one.
+		if (stamp && !narrowing)
 			(e as { checkedType?: Type }).checkedType ??= result;
 		if (!byExpected)
 			recurseCache.set(e, byExpected = new Map());
