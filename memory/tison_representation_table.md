@@ -18,8 +18,8 @@ instead of `Array<T>`) with conversions only where they are really needed. See [
 |---|---|---|---|
 | `number` | `f64` | `i32`/`u32` (`W.intType` from a range/integer-literal type, `collectRangeWidenings` for a `let` whose reassignments stay in range); `i64`/`u64`/`f32` via a pseudo-type annotation (`i32`…`f64`, `WASM_PSEUDO_TYPES`); box `{typeIndex, primKind}` when nullable; `REF_ANY` in an `any` slot | a boxed `number` must be the f64 box -- `ensureAnyField`'s `canonicalOf` re-boxes an `i32` field, or the reader's cast traps |
 | `boolean` | `i32` | box `{primKind:'i32'}` when nullable; `REF_ANY` boxed | |
-| `string` | `{arr:'i16'}` | nullable flag | the `String` class owns its methods but has no struct: `typeIndex` stays -1 |
-| `bigint` | `{arr:'i32'}` | nullable flag | |
+| `string` | `{arr:'i16'}` | **INTENDED, not implemented**: a `u32` offset into the module's passive data segment (with its length), materialised to `{arr:'i16'}` only where an operation needs the array | `data.intern(s)` already returns that offset, but `emitStringConst` materialises eagerly at every use; the `String` class owns its methods but has no struct (`typeIndex` -1) |
+| `bigint` | `{arr:'i32'}` magnitude array | **INTENDED, not implemented**: `i32`/`u32`/`i64`/`u64` for a value that provably fits | today `i64`/`u64` are pseudo-types of `number` (`class: 'Number'`), so a bigint as a machine int is not expressible at all |
 | `T[]`, `Array<T>`, `ReadonlyArray<T>` | `Array<T>` struct (`{ref}`) owning a `RawArray<T>` field | raw `{arr:kind}` storage where only elements matter; element kind = `W.elementKind(typeOf(T))` -- `f64`/`i32`/`i64`/`f32`, `i8`/`i16` packed, else `'ref'` | `Array<any>` backs every non-scalar element (`ownsLayout`): `Node[]` and `Foo[]` share one physical array |
 | tuple | `{arr:'ref'}` | via `tupleArrayOwner`, an `Array` like any other | heterogeneous elements have no single scalar kind |
 | `Uint8Array` & co | `TypedArray<T>` class over `{arr:'i8'…}` | the tag (`u8`, `i32`…) decides packing; resolving the tag AS a type loses it | |
@@ -44,3 +44,17 @@ questions to decide a local's representation (a typed array's elements as `numbe
 `i32`), so a later type query answers with a representation. That is why stamps and queries legitimately disagree
 (`number` vs `i32`), and why switching those three queries to stamps took difftest 7 -> 15 unsupported
 ([[tison-checker-type-stamps]]).
+
+## Intended representations not yet present (the user, 2026-09-22)
+
+Both are ordinary backend choices under the rule above -- a `bigint`/`string` TYPE with a cheaper representation --
+and both need the same three things before they are sound, the lesson `ensureAnyField`'s `canonicalOf` already
+records: (1) a method call on the cheap form still dispatches to the owning class (`BigInt`/`String`), as a boxed
+`number` does for `Number`; (2) `coerceTop` converts both ways at boundaries (widen an `i32` bigint to the magnitude
+array, materialise a string offset via `array.new_data`); (3) anything entering an `any` slot is boxed in the type's
+ONE canonical form, or the reader's cast traps.
+
+- **bigint as `i32`/`u32`/`i64`/`u64`** when the value provably fits (a literal, a range, an `i64`-annotated slot).
+  Needs the pseudo-types to stop being `number`-only: `i64`/`u64` currently carry `class: 'Number'`.
+- **string as a `u32` data offset** for interned/literal strings: pass-through, comparison and printing can read the
+  segment; anything that indexes or mutates materialises first.
