@@ -43,7 +43,7 @@
 // Generics: E = expression, S = statement, T = type annotation. `B` (a fourth parameter every node
 // and scope still carries) is now unused -- see ParamSlot for where its destructuring job went.
 
-import { Identifier, Literal, Unary, Binary, Conditional, Assign, If, While, DoWhile, Return, ExprStmt } from './common';
+import { Literal, Unary, Conditional, If, While, DoWhile, Return, ExprStmt, ConstantFolder } from './common';
 
 // ===================================================================
 //  Node model
@@ -457,33 +457,14 @@ export interface SwitchSyntax<E, S, T> {
 // deeper question would be the core learning AST shapes it has no business knowing, so it is a
 // stamp on the node instead (see the file header). The graph carries one, which is how the free
 // optimiser passes reach it without being handed a builder or an emitter.
-export interface Dialect<E, S, T> {
+export interface Dialect<E, S, T> extends ConstantFolder<E> {
 	/** The name a bare identifier reference binds to, or undefined for any other expression shape. */
 	identifierName(e: E): string | undefined;
-	/** This language's own node for a bare name reference. */
+	// This language's own node for a bare name reference.
 	identifier(name: string): E;
-	/** This language's literal form for `value`. */
-	literal(value: unknown): E;
-	/**
-	 * The value that literal form carries, or undefined for any expression that isn't one of this
-	 * language's literals -- the inverse of `literal(value)`, and the ONE thing that decides whether
-	 * the core may treat a node as a constant. A form that merely LOOKS literal answers undefined here:
-	 * C++'s `'a'`/`nullptr` (folding `'a' + 1` would be JS's string concatenation, not C++'s integer
-	 * arithmetic), python's f-strings (a literal with interpolation holes in it).
-	 */
-	literalValue(e: E): unknown;
-	/**
-	 * True when a constant value (`literalValue`'s own answer) counts as true -- what a constant
-	 * CONDITION means in this language, and not derivable from `!!`: the value is the dialect's own to
-	 * shape (C++'s carries a type with it, so the object around a zero is always truthy), and a
-	 * language whose zero is falsy in a different sense would say so here.
-	 */
-	truthy(value: unknown): boolean;
-	/** True when `e` is the literal `true` -- a loop whose condition is one needs no rotation check. */
-	isTrueLiteral(e: E): boolean;
-	/** A structural signature for an opaque expression payload, for structural CSE. */
+	// A structural signature for an opaque expression payload, for structural CSE.
 	exprKey(e: E): string;
-	/** The same, for a raw statement held verbatim by a passthru/class_decl node. */
+	// The same, for a raw statement held verbatim by a passthru/class_decl node.
 	stmtKey(s: S): string;
 	/**
 	 * True when `node` must never be merged with a structurally identical node: something whose
@@ -491,11 +472,7 @@ export interface Dialect<E, S, T> {
 	 * per-call receiver, an lvalue read that a mutation can change in between).
 	 */
 	isCSEUnsafe(node: Node<E, S, T>): boolean;
-	/** The operand arity this node's payload folds at (1 or 2), or undefined if it isn't foldable. */
-	foldable(node: Node<E, S, T>): number;
-	/** Folds a foldable node's payload over its operand VALUES, or undefined if it can't be folded. */
-	foldValue(node: Node<E, S, T>, operands: unknown[]): unknown | undefined;
-	/** True when `port` of `consumer` reads its producer as a call's own CALLEE. */
+	// True when `port` of `consumer` reads its producer as a call's own CALLEE.
 	isCalleeEdge(consumer: Node<E, S, T>, port: number): boolean;
 }
 
@@ -751,7 +728,7 @@ export abstract class VSDGBuilder<E, S, T> {
 
 		// A hidden "have we entered a case yet" flag, reassigned like an ordinary variable -- so
 		// fallthrough across case boundaries falls out of the same merge machinery any local uses.
-		const falseValue	= this.dialect.literal(false);
+		const falseValue	= Literal(false) as E;
 		recurse.expression(falseValue);
 		const hitNode		= syntax.local(falseValue, `__hit_${this.nextId}`);
 		this.bindVar(hitNode);
@@ -1369,9 +1346,9 @@ export abstract class Emitter<E, S extends { type: string }, T> {
 					// literal `true` (a real `for(;;)`, or a for-in desugar) makes the check provably
 					// dead, so it's dropped instead of printed as inert clutter.
 					const condExpr = this.resolveOperand(thetaNode.id, 1);
-					statements.push(this.makeWhile(this.dialect.literal(true), [
+					statements.push(this.makeLoop([
 						...testStatements,
-						...(this.dialect.isTrueLiteral(condExpr) ? [] : [this.makeIf(this.makeNot(condExpr), [this.makeBreak()])]),
+						...(this.dialect.truthy(this.dialect.literalValue(condExpr)) ? [] : [this.makeIf(this.makeNot(condExpr), [this.makeBreak()])]),
 						...restStatements,
 						...restOfBody
 					]));
@@ -1382,7 +1359,7 @@ export abstract class Emitter<E, S extends { type: string }, T> {
 				// emitted before restOfBody, same reasoning as the thetaNode branch above.
 				const restStatements = this.emitLocalStatements(ownIds);
 				const restOfBody = this.emitChain(control.inputs[1].nodeId, control.id);
-				statements.push(this.makeWhile(this.dialect.literal(true), [...restStatements, ...restOfBody]));
+				statements.push(this.makeLoop([...restStatements, ...restOfBody]));
 			}
 
 			if (thetaNode) {
@@ -1821,8 +1798,8 @@ export abstract class Emitter<E, S extends { type: string }, T> {
 					return node.expr;
 				break;
 		}
-		console.log(`not handling value node ${node.type}`);
-		return this.dialect.literal(null);
+		throw new Error(`not handling value node ${node.type}`);
+		//return this.dialect.literal(null);
 	}
 
 	// ---- this language's reconstruction half ----
@@ -1870,7 +1847,7 @@ export abstract class Emitter<E, S extends { type: string }, T> {
 
 
 	makeIf(test: E, cons: S[], alt?: S[]): S		{ return admit(If(test, this.makeBlock(cons), this.makeBlock(alt))); }
-	makeWhile(test: E, body: S[]): S				{ return admit(While(test, this.makeBlock(body))); }
+	makeLoop(body: S[]): S							{ return admit(While(Literal(true), this.makeBlock(body))); }
 	makeDoWhile(body: S[], test: E): S				{ return admit(DoWhile(this.makeBlock(body), test)); }
 	makeReturn(argument?: E): S 					{ return admit(Return(argument)); }
 	makeBreak(): S									{ return admit({ type: 'break' }); }
@@ -1894,7 +1871,7 @@ export function optimize<E, S, T>(graph: VSDG, dialect: Dialect<E, S, T>): void 
 
 		for (const node of graph.values()) {
 			// 1. Try to fold constant math operations
-			if (foldConstants(graph, dialect, node))
+			if (node.type === 'floating' && foldConstants(graph, dialect, node))
 				changed = true;
 
 			// 2. Try to eliminate dead if/else branches
@@ -1910,11 +1887,11 @@ export function optimize<E, S, T>(graph: VSDG, dialect: Dialect<E, S, T>): void 
 	}
 }
 
-function foldConstants<E, S, T>(graph: VSDG, dialect: Dialect<E, S, T>, node: Node<E, S, T>): boolean {
+function foldConstants<E, S, T>(graph: VSDG, dialect: Dialect<E, S, T>, node: NodeOf<E, S, T, 'floating'>): boolean {
 	// A 'mutation' is deliberately excluded (not just practically inert -- a real assignment's left
 	// operand is never itself a literal) -- folding a mutation into a bare literal would silently
 	// discard the effect it exists to perform. The dialect's own `foldable` decides the rest.
-	const arity = dialect.foldable(node);
+	const arity = dialect.foldable(node.expr);
 	if (!arity)
 		return false;
 
@@ -1927,7 +1904,7 @@ function foldConstants<E, S, T>(graph: VSDG, dialect: Dialect<E, S, T>, node: No
 		operands.push(dialect.literalValue(producer.expr));
 	}
 
-	const r = dialect.foldValue(node, operands);
+	const r = dialect.fold(node.expr, operands);
 	if (r === undefined)
 		return false;
 
@@ -1936,7 +1913,7 @@ function foldConstants<E, S, T>(graph: VSDG, dialect: Dialect<E, S, T>, node: No
 	// value to keep in sync: `dialect.literalValue` reads the folded payload straight back out.
 	// `foldable` owns the "does this node's payload fold at all" question, so reaching here means
 	// this node is one of the expr-carrying tags; the cast is that contract, not a guess.
-	(node as Node<E, S, T> & { expr: E }).expr	= dialect.literal(r);
+	(node as Node<E, S, T> & { expr: E }).expr	= r;
 	graph.removeInputs(node);
 	return true;
 }
@@ -1945,7 +1922,7 @@ function foldConstants<E, S, T>(graph: VSDG, dialect: Dialect<E, S, T>, node: No
 // classInfo, ...). None of foldConstants/foldDeadBranches/optimizeStructuralCSE know about these
 // side channels -- they only rewire inputs/outputs -- so a node reachable ONLY this way must never
 // be removed/merged away, or the reference is left pointing at a deleted id.
-export function collectProtectedNodeIds<E, S, T>(graph: VSDG): Set<NodeId> {
+export function collectProtectedNodeIds(graph: VSDG): Set<NodeId> {
 	// `[graph.root]`, not `graph.root`: a NodeId is a string, and `new Set('gamma7')` is the set of
 	// its CHARACTERS -- which left the root itself unprotected.
 	const ids = new Set<NodeId>([graph.root]);

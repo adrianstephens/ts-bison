@@ -178,3 +178,13 @@ export function bodyOf<S extends {type: string}>(slot: S | readonly S[] | undefi
 export function withBody<S extends {type: string}>(stmts: readonly S[], block: (body: readonly S[]) => S, canBeBare?: (stmt: S) => boolean): S {
 	return stmts.length === 1 && canBeBare?.(stmts[0]) ? stmts[0] : block(stmts);
 }
+
+
+export interface ConstantFolder<E> {
+	literalValue(e: E): unknown;
+	truthy(value: unknown): boolean;
+	// The operand arity this expressions's payload (0 if not foldable)
+	foldable(e: E): number;
+	// Folds a foldable node's payload over its operand VALUES, or undefined if it can't be folded.
+	fold(e: E, operands: unknown[]): E | undefined;
+}

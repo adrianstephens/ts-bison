@@ -21,7 +21,7 @@ export function calcUnary(op: PY.unaryOps, x: unknown) {
 	switch (op) {
 		case '!':	return !x;
 		case '+':	return typeof x === 'number' || typeof x === 'bigint' ? x : undefined;
-		case '-':	return typeof x === 'number' ? -x : typeof x === 'bigint' ? -x : undefined;
+		case '-':	return typeof x === 'number' || typeof x === 'bigint' ? -x : undefined;
 		case '~':	return typeof x === 'bigint' ? ~x : Number.isInteger(x) ? ~(x as number) : undefined;
 	}
 }
@@ -71,6 +71,28 @@ export function calcBinary(op: PY.binaryOps, a: unknown, b: unknown): unknown {
 		case '**':	return (x === 0 && y < 0) ? undefined : x ** y;
 	}
 }
+
+// Python's own comparison semantics, for constant folding. Deliberately narrow: a fold has to
+// produce exactly what CPython would, and Python orders mixed types differently from JS (`1 == 'a'`
+// is False, but `1 < 'a'` RAISES), so mixed-kind operands are left alone. `in`/`not in`/`is` aren't
+// value comparisons at all and never fold.
+export function calcCompare(op: PY.compareOps, a: unknown, b: unknown): unknown | undefined {
+	const kind = (v: unknown) => v === null ? 'none' : typeof v === 'boolean' ? 'bool' : typeof v;
+	if (kind(a) !== kind(b))
+		return undefined;
+	const x = a as number | string, y = b as number | string;
+	switch (op) {
+		case '==':		return a === b;
+		case '!=':
+		case '<>':		return a !== b;
+		case '<':		return x < y;
+		case '>':		return x > y;
+		case '<=':		return x <= y;
+		case '>=':		return x >= y;
+	}
+	return undefined;
+}
+
 
 // ===================================================================
 //  walk -- immutable transform

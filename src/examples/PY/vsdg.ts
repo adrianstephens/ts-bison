@@ -25,8 +25,8 @@
 
 import * as PY from './py-parser';
 import { printer as PYPrinter } from './printer';
-import { Identifier, Literal, Unary, Assign, If, Return, Throw } from '../common';
-import { walkerB as makeWalkerB, calcUnary, calcBinary } from './walker';
+import { Identifier, Literal, Assign, If, Throw } from '../common';
+import { walkerB, calcUnary, calcBinary, calcCompare } from './walker';
 import {
 	Dialect, VSDGBuilder, Emitter, Recurse, ParamSlot,
 	Node, NodeOf, NodeType, NodeId, ClassInfo, Scope, VSDG, BlockTree,
@@ -46,40 +46,15 @@ type NOf<K extends NodeType> = NodeOf<Expr, Stmt, Expr, K>;
 let printerInstance: ReturnType<typeof PYPrinter> | undefined;
 const pyPrinter = () => (printerInstance ??= PYPrinter());
 
-// Python's own comparison semantics, for constant folding. Deliberately narrow: a fold has to
-// produce exactly what CPython would, and Python orders mixed types differently from JS (`1 == 'a'`
-// is False, but `1 < 'a'` RAISES), so mixed-kind operands are left alone. `in`/`not in`/`is` aren't
-// value comparisons at all and never fold.
-function calcCompare(op: PY.compareOps, a: unknown, b: unknown): unknown | undefined {
-	const kind = (v: unknown) => v === null ? 'none' : typeof v === 'boolean' ? 'bool' : typeof v;
-	if (kind(a) !== kind(b))
-		return undefined;
-	const x = a as number | string, y = b as number | string;
-	switch (op) {
-		case '==':					return a === b;
-		case '!=':
-		case '<>':					return a !== b;
-		case '<':					return x < y;
-		case '>':					return x > y;
-		case '<=':					return x <= y;
-		case '>=':					return x >= y;
-	}
-	return undefined;
+function MaybeLiteral(v: any): Expr | undefined {
+	return v === undefined ? undefined : Literal(v);
 }
-
 const pyDialect: Dialect<Expr, Stmt, Expr> = {
 	identifierName(e: Expr) {
 		return e.type === 'identifier' ? e.name : undefined;
 	},
 	identifier(name: string) {
 		return Identifier(name);
-	},
-	literal(value: unknown) {
-		return Literal(value as never);
-	},
-	// `True` only -- a `while True:` has no exit condition to rotate around, so the check is dropped.
-	isTrueLiteral(e: Expr) {
-		return e.type === 'literal' && e.value === true;
 	},
 	exprKey(e: Expr) {
 		return pyPrinter().expression(e);
@@ -93,32 +68,26 @@ const pyDialect: Dialect<Expr, Stmt, Expr> = {
 		// the program observes. An `index`/`member` read can see an intervening mutation.
 		return node.type === 'floating' && ['list', 'set', 'dict', 'tuple', 'index', 'listcomp', 'setcomp', 'dictcomp', 'genexp'].includes(node.expr.type);
 	},
-	foldable(node: N) {
-		return	node.type !== 'floating'	? 0
-			:	node.expr.type === 'binary' ? 2
-			:	node.expr.type === 'unary'	? 1
-		// A NON-CHAINED comparison (`a == b`) folds like a binary; `a < b < c` doesn't (it can't be spelled as one pair of operands).
-			:	node.expr.type === 'compare' && node.expr.ops.length === 1 ? 2
+	foldable(e) {
+		return	e.type === 'binary' ? 2
+			:	e.type === 'unary'	? 1
+			:	e.type === 'compare' && e.ops.length === 1 ? 2	// A NON-CHAINED comparison (`a == b`) folds like a binary; `a < b < c` doesn't (it can't be spelled as one pair of operands).
 			:	0;
 	},
-	foldValue(node: N, ops: unknown[]) {
-		if (node.type !== 'floating')
-			return undefined;
-		const e = node.expr;
-		return	e.type === 'binary' ? calcBinary(e.operator, ops[0], ops[1])
-			:	e.type === 'unary'	? calcUnary(e.operator, ops[0])
-			:	e.type === 'compare' && e.ops.length === 1 ? calcCompare(e.ops[0], ops[0], ops[1])
+	fold(e, ops) {
+		return	e.type === 'binary' ? MaybeLiteral(calcBinary(e.operator, ops[0], ops[1]))
+			:	e.type === 'unary'	? MaybeLiteral(calcUnary(e.operator, ops[0]))
+			:	e.type === 'compare' && e.ops.length === 1 ? MaybeLiteral(calcCompare(e.ops[0], ops[0], ops[1]))
 			:	undefined;
 	},
 	// A plain literal's value is its own `value`; an f-string is a literal with interpolation holes and
 	// so is NOT a constant, and an imaginary number is just its own value.
 	literalValue(e) {
-		return e.type === 'imaginary' ? e.value
-			: e.type === 'literal' && !Array.isArray(e.value) ? e.value
-			: undefined;
+		return	e.type === 'imaginary' ? e.value
+			:	e.type === 'literal' && !Array.isArray(e.value) ? e.value
+			:	undefined;
 	},
-	// Python falsiness of a constant -- its `0`/`''`/`False` coincide with js's, and the kinds that
-	// don't (a list, a tuple) are never `literalValue`'s answer in the first place.
+	// Python falsiness of a constant -- its `0`/`''`/`False` coincide with js's, and the kinds that don't (a list, a tuple) are never `literalValue`'s answer in the first place.
 	truthy(value) {
 		return !!value;
 	},
@@ -178,7 +147,7 @@ export class PYBuilder extends VSDGBuilder<Expr, Stmt, Expr> {
 	constructor() { super(pyDialect); }
 
 	build(ast: readonly Stmt[]) {
-		makeWalkerB(
+		walkerB(
 			(s, process, recurse) => this.lowerStatement(s, process, recurse),
 			(e, process, recurse) => this.lowerExpression(e, process, recurse)
 		).statements(ast);
@@ -501,7 +470,7 @@ export class PYBuilder extends VSDGBuilder<Expr, Stmt, Expr> {
 			{ type: 'assign', targets: [s.target], value: Identifier(resultName) } as Stmt,
 			...s.body,
 		];
-		this.buildLoop(recurse, this.dialect.literal(true), () => { for (const st of body) recurse.statement(st); }, false);
+		this.buildLoop(recurse, Literal(true), () => { for (const st of body) recurse.statement(st); }, false);
 	}
 
 	// Heritage and each method body, resolved through VSDG rather than left in the verbatim stmt --
@@ -879,7 +848,7 @@ export class PYEmitter extends Emitter<Expr, Stmt, Expr> {
 			case 'dict': {
 				let port = 0;
 				const keys		= e.keys.map(k => k ? this.resolveOperand(node.id, port++) : null);
-				const values	= e.values.map((_, i) => this.resolveOperand(node.id, port++));
+				const values	= e.values.map((_, _i) => this.resolveOperand(node.id, port++));
 				return { ...e, keys, values };
 			}
 			case 'genexp':

@@ -270,13 +270,16 @@ export type Expr =
 	| Await | YieldExpr
 	| GeneratorExp | ListComp | SetComp | DictComp;
 
-export interface Arg	{ kind: 'pos' | 'kw' | 'star' | 'dstar'; name?: string; value: Expr }
-export interface Param	{ name?: string; annotation?: Expr; default?: Expr; kind?: 'normal' | 'star' | 'dstar' | 'slash' | 'stardelim' }
-export interface Alias	{ name: string; asname?: string }
-export interface WithItem { context: Expr; optional_vars?: Expr }
+export interface Arg		{ kind: 'pos' | 'kw' | 'star' | 'dstar'; name?: string; value: Expr }
+export interface Param		{ name?: string; annotation?: Expr; default?: Expr; kind?: 'normal' | 'star' | 'dstar' | 'slash' | 'stardelim' }
+export interface Alias		{ name: string; asname?: string }
+export interface WithItem	{ context: Expr; optional_vars?: Expr }
 export interface ExceptHandler extends Common.Handler<Stmt, string> { star: boolean; type?: Expr }
 // `orelse` is the `else:` clause -- Python-only, so `Try` is extended rather than aliased.
 export interface TryStmt extends Common.Try<Stmt, string> { handlers: ExceptHandler[]; orelse: Stmt[]; finalizer: Stmt[] }
+
+export interface FuncDef	{ type: 'funcdef'; name: string; params: Param[]; returns?: Expr; body: Stmt[]; decorators: Expr[]; is_async: boolean }
+export interface ClassDef	{ type: 'classdef'; name: string; bases: Arg[]; body: Stmt[]; decorators: Expr[] }
 
 export type Stmt =
 	| Common.ExprStmt<Expr>
@@ -296,8 +299,8 @@ export type Stmt =
 	| { type: 'for'; target: Expr; iter: Expr; body: Stmt[]; orelse: Stmt[]; is_async: boolean }
 	| { type: 'with'; items: WithItem[]; body: Stmt[]; is_async: boolean }
 	| TryStmt
-	| { type: 'funcdef'; name: string; params: Param[]; returns?: Expr; body: Stmt[]; decorators: Expr[]; is_async: boolean }
-	| { type: 'classdef'; name: string; bases: Arg[]; body: Stmt[]; decorators: Expr[] };
+	| FuncDef
+	| ClassDef;
 
 
 interface DictEntry { key: Expr | null; value: Expr }
@@ -480,8 +483,8 @@ fstring_spec_opt = Rules(
 // a single literal rather than each becoming its own `atom`.
 string_piece = Rules<string | FStringPart[]>(
 	Rule([STRING],											$ => pyStringPiece($[0])),
-	Rule([FOPEN_SQ, fstringParts(FTEXT_SQ), FCLOSE_SQ],	$ => $[1]),
-	Rule([FOPEN_DQ, fstringParts(FTEXT_DQ), FCLOSE_DQ],	$ => $[1]),
+	Rule([FOPEN_SQ, fstringParts(FTEXT_SQ), FCLOSE_SQ],		$ => $[1]),
+	Rule([FOPEN_DQ, fstringParts(FTEXT_DQ), FCLOSE_DQ],		$ => $[1]),
 	Rule([FOPEN_SQ3, fstringParts(FTEXT_SQ3), FCLOSE_SQ3],	$ => $[1]),
 	Rule([FOPEN_DQ3, fstringParts(FTEXT_DQ3), FCLOSE_DQ3],	$ => $[1]),
 ),

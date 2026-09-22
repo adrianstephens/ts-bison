@@ -17,13 +17,13 @@
 
 import * as JS from './js-parser';
 import * as TS from './ts-parser';
-import { Identifier, Literal, Unary, Binary, Assign, If, ExprStmt, Block } from '../common';
-import { walkerB as makeWalkerB, calcUnary, calcBinary, isJsStatement, isTsDeclaration } from './walker';
+import { Identifier, Literal, Binary, Assign, If, ExprStmt, Block } from '../common';
+import { walkerB, calcUnary, calcBinary, isJsStatement, isTsDeclaration } from './walker';
 import { patternBindings as buildPatternBindings } from './transform';
 import { tocode } from './type-utils';
 import {
 	Dialect, VSDGBuilder, Emitter, Recurse, ParamSlot, NodeType, SwitchSyntax,
-	Node, NodeOf, NodeId, ClassInfo, ClassMember, SwitchCase, Scope, VSDG, BlockTree,
+	Node, NodeOf, NodeId, ClassInfo, ClassMember, Scope, VSDG, BlockTree,
 	connectValue, slotName,
 	optimize, optimizeStructuralCSE as structuralCSE,
 } from '../vsdg';
@@ -44,14 +44,6 @@ const tsDialect: Dialect<Expr, Stmt, Type> = {
 	},
 	identifier(name) {
 		return Identifier(name);
-	},
-	literal(value) {
-		return Literal(value as never);
-	},
-	// Only the literal `true` -- a while-loop's condition resolving to one is a real `for(;;)` (or a
-	// for-in desugar), where the rotation check is provably dead.
-	isTrueLiteral(e) {
-		return e.type === 'literal' && e.value === true;
 	},
 	// A 'floating' node's real discriminator is its own expr's type, except for these three, whose
 	// OPERATOR is what separates `a + b` from `a - b` (cheaper than printing either).
@@ -74,16 +66,12 @@ const tsDialect: Dialect<Expr, Stmt, Type> = {
 		// occurrences.
 		return node.type === 'floating' && ['array', 'object', 'index', 'this', 'super'].includes(node.expr.type);
 	},
-	foldable(node) {
-		return node.type !== 'floating'
-			? 0
-			: node.expr.type === 'binary' ? 2 : node.expr.type === 'unary' ? 1 : 0;
+	foldable(e) {
+		return e.type === 'binary' ? 2 : e.type === 'unary' ? 1 : 0;
 	},
-	foldValue(node, ops) {
-		if (node.type !== 'floating')
-			return undefined;
-		return	node.expr.type === 'binary'	? calcBinary(node.expr.operator, ops[0], ops[1])
-			:	node.expr.type === 'unary'	? calcUnary(node.expr.operator, ops[0])
+	fold(e, ops) {
+		return	e.type === 'binary'	? Literal(calcBinary(e.operator, ops[0], ops[1]))
+			:	e.type === 'unary'	? Literal(calcUnary(e.operator, ops[0]))
 			:	undefined;
 	},
 	// A literal's value is its own `value` field; nothing else in this AST is a constant.
@@ -133,7 +121,7 @@ export class TSBuilder extends VSDGBuilder<Expr, Stmt, Type> implements SwitchSy
 	constructor() { super(tsDialect); }
 
 	build(ast: readonly Stmt[]) {
-		makeWalkerB(
+		walkerB(
 			(s, process, recurse) => this.lowerStatement(s, process, recurse),
 			(e, process, recurse) => this.lowerExpression(e, process, recurse)
 		).statements(ast);

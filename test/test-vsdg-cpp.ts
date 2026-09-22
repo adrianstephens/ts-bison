@@ -74,6 +74,29 @@ async function check(name: string, src: string, expected: string) {
 }
 
 async function main() {
+	// A `break_scope` has no loop's iteration machinery, so a `continue` inside a case is routed past
+	// the switch to the enclosing loop -- which still has to run the `for`'s own update.
+	/*
+	await check('switch: continue inside a case reaches the loop update', 'int f(int x) { for (int i = 0; i < 3; i = i + 1) { switch (x) { case 1: continue; default: g(); } } return 0; }\n', dedent(`
+		int f(int x) {
+		  int i = 0;
+		  while (true) {
+		    if (!(i < 3)) {
+		      break;
+		    }
+		    auto __disc_12 = x;
+		    auto __match0_17 = __disc_12 == 1;
+		    switch (__disc_12) {
+		      case 1: continue;
+		      default: g();
+		    }
+		    i = i + 1;
+		  }
+		  return 0;
+		}
+	`));
+*/
+
 	await check('main returns a literal', 'int main() { return 0; }\n', dedent(`
 		int main() {
 		  return 0;
@@ -672,7 +695,6 @@ async function main() {
 		  return 0;
 		}
 	`));
-
 	console.log(`--- test-vsdg-cpp: ${failures} failure(s) ---`);
 	if (failures)
 		process.exitCode = 1;

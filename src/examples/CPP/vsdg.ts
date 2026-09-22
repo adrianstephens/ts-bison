@@ -42,7 +42,7 @@
 import * as C from './c-parser';
 import * as CPP from './cpp-parser';
 import * as Common from '../common';
-import { walkerB as makeWalkerB, isExpr, isPackParameter, calcBinary, calcUnary, Scalar, scalarFor, spellScalar } from './walker';
+import { walkerB, isExpr, isPackParameter, calcBinary, calcUnary, Scalar, scalarFor, spellScalar } from './walker';
 import { printer as cppPrinterFactory } from './printer';
 import {
 	Dialect, VSDGBuilder, Emitter, Recurse, ParamSlot, SwitchSyntax,
@@ -85,30 +85,26 @@ export function isDefinition(s: TopLevel): s is Definition {
 let printerInstance: ReturnType<typeof cppPrinterFactory> | undefined;
 const cppPrinter = () => (printerInstance ??= cppPrinterFactory());
 
+function MaybeLiteral(value: unknown) {
+	if (value === undefined)
+		return undefined;
+	// A folded scalar knows its own type, and spells itself from it. The core's own values reach here
+	// too: a rotated loop's condition is `literal(true)`, and the buildExpr fallback is `null`.
+	if (typeof value === 'boolean')
+		return Common.Literal(value);
+	const s = value as Scalar | null;
+	return s && typeof s === 'object' && 'kind' in s
+		? (s.kind === 'bool' ? Common.Literal(s.value !== 0) : Common.Literal(s.value, spellScalar(s)))
+		: Common.Literal(value as number | string);
+}
+
+
 export const cppDialect: Dialect<Expr, TopLevel, Spec> =  {
 	identifierName(e) {
 		return e.type === 'identifier' ? e.name : undefined;
 	},
 	identifier(name) {
 		return Common.Identifier(name);
-	},
-	literal(value) {
-		// A folded scalar knows its own type, and spells itself from it. The core's own values reach here
-		// too: a rotated loop's condition is `literal(true)`, which this AST spells `true` (the value 1
-		// is what `isTrueLiteral` recognises), and the buildExpr fallback is `null`.
-		if (typeof value === 'boolean')
-			return Common.Literal(1, value ? 'true' : 'false');
-		const s = value as Scalar | null;
-		return s && typeof s === 'object' && 'kind' in s
-			? Common.Literal(s.value, spellScalar(s))
-			: Common.Literal(value as number | string);
-	},
-	// `true` is NOT a literal on this AST -- it lexes as an identifier (`declaratorName` can't tell
-	// either), and `while (1)` is the same thing spelled idiomatically. Both mean the loop's exit test
-	// is provably non-falsifying, which is all the core asks.
-	isTrueLiteral(e) {
-		return (e.type === 'identifier' && e.name === 'true')
-			|| (e.type === 'literal' && e.value === 1);
 	},
 	exprKey(e) {
 		return cppPrinter().expression(e);
@@ -126,33 +122,32 @@ export const cppDialect: Dialect<Expr, TopLevel, Spec> =  {
 		return node.type === 'floating'
 			&& (['index', 'this', 'qualified'] as Expr['type'][]).includes(node.expr.type);
 	},
-	foldable(node) {
+	foldable(e) {
 		// Shape only: which OPERATORS actually fold is `foldValue`'s own answer (see foldBinary).
-		return node.type !== 'floating' ? 0
-			: node.expr.type === 'binary' ? 2
-			: node.expr.type === 'unary' ? 1
-			: 0;
+		return	e.type === 'binary' ? 2
+			:	e.type === 'unary' ? 1
+			:	0;
 	},
-	foldValue(node, ops) {
-		if (node.type !== 'floating')
-			return undefined;
+	fold(e, ops) {
 		// Every operand reached here through `literalValue`, so each one is a `Scalar`.
-		return	node.expr.type === 'binary'	? calcBinary(node.expr.operator, ops[0] as Scalar, ops[1] as Scalar)
-			: node.expr.type === 'unary'	? calcUnary(node.expr.operator, ops[0] as Scalar)
+		return	e.type === 'binary'	? MaybeLiteral(calcBinary(e.operator, ops[0] as Scalar, ops[1] as Scalar))
+			:	e.type === 'unary'	? MaybeLiteral(calcUnary(e.operator, ops[0] as Scalar))
 			: undefined;
 	},
-	// What is a constant here: a literal, whose own spelling is its type, and a single-character `'a'`,
-	// which is an `int` after promotion. A string literal is a pointer, `nullptr` has a type but no
+	// What is a constant here: a literal, whose own spelling is its type (`true`/`false` are `bool`), and
+	// a single-character `'a'`, which is an `int` after promotion. A string literal is a pointer, `nullptr` has a type but no
 	// value, and `sizeof(T)` needs the declarations this AST never resolves.
 	literalValue(e) {
 		if (e.type === 'char_literal')
 			return e.value.length === 1 ? { kind: 'int', value: e.value.charCodeAt(0) & 0xFF } : undefined;
-		return e.type === 'literal' && typeof e.value === 'number' ? scalarFor(e.value, e.raw) : undefined;
+		return	e.type !== 'literal'			? undefined
+			:	typeof e.value === 'boolean'	? { kind: 'bool', value: e.value ? 1 : 0 }
+			:	typeof e.value === 'number'		? scalarFor(e.value, e.raw)
+			:	undefined;
 	},
-	// C++'s zero is falsy for every scalar kind -- including the `0.0` a float carries, and the 0 a
-	// folded `false` does.
+	// C++'s zero is falsy for every scalar kind -- including the `0.0` a float carries, and the 0 a folded `false` does.
 	truthy(value) {
-		return (value as Scalar).value !== 0;
+		return value !== undefined && (value as Scalar).value !== 0;
 	},
 	isCalleeEdge(consumer, port) {
 		const v = consumer.type === 'effect' && consumer.expr;
@@ -236,7 +231,7 @@ export class CPPBuilder extends VSDGBuilder<Expr, TopLevel, Spec> implements Swi
 	constructor() { super(cppDialect); }
 
 	build(ast: readonly Definition[]) {
-		const w = makeWalkerB(
+		const w = walkerB(
 			(d, process, recurse) => this.lowerDefinition(d, process, recurse),
 			(s, process, recurse) => this.lowerStatement(s, process, recurse),
 			(e, process, recurse) => this.lowerExpression(e, process, recurse)
@@ -511,13 +506,12 @@ export class CPPBuilder extends VSDGBuilder<Expr, TopLevel, Spec> implements Swi
 		if (matchName !== undefined)
 			return Common.Binary<Expr, C.binaryOps>('||', hit, Common.Identifier(matchName));
 		return Common.Binary<Expr, C.binaryOps>('||', hit, otherMatches.length === 0
-			? Common.Identifier('true')
+			? Common.Literal(true)
 			: Common.Unary<Expr, C.unaryOps>('!', otherMatches.map((n): Expr => Common.Identifier(n))
 				.reduce((a, b) => Common.Binary<Expr, C.binaryOps>('||', a, b))));
 	}
-	// `true`/`false` are IDENTIFIERS on this AST (no boolean literal) -- see the dialect's `isTrueLiteral`.
 	setHit(hitName: string): Expr {
-		return Common.Assign<Expr, C.assignableOps>(Common.Identifier(hitName), Common.Identifier('true'));
+		return Common.Assign<Expr, C.assignableOps>(Common.Identifier(hitName), Common.Literal(true));
 	}
 
 	lowerExpression(e: Expr, process: (e: Expr) => boolean, recurse: Recurse<Expr, TopLevel>): boolean {
