@@ -3823,6 +3823,30 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return classes.get(baseName)?.isBaseOf(classes.get(subName)) ?? false;
 	}
 
+	// Which box a value belongs in, by its LOGICAL type rather than its physical form: `i32` is this compiler's representation for
+	// both a real `boolean` and a compact-integer `number`, and a `number` boxes as the `f64` box however narrowly it is held --
+	// or a reader, which unboxes by the type it wants, casts to a box the value was never in. `canonicalOf` is the same rule.
+	function boxesAsBoolean(e: Expr, ctx: FunctionContext): boolean {
+		return ownerFor(ctx.typeAt(unwrapAs(e)))?.name === 'Boolean';
+	}
+
+	// `coerceTop` for a value whose EXPRESSION is known: `coerceTop` has only physical types, so it would box and unbox a compact
+	// `i32` as a boolean. Every conversion of an emitted value into a wanted representation goes through here.
+	function coerceValue(e: Expr, got: W.Type, ctx: FunctionContext, want: W.Type, adoptErased = false): W.Type {
+		if ((want === 'i32' || want === 'u32') && W.isAny(got) && !boxesAsBoolean(e, ctx)) {
+			coerceTop(got, ctx, 'f64');
+			got = 'f64';
+		}
+		if (got === 'i32' && W.isAny(want) && !boxesAsBoolean(e, ctx)) {
+			ctx.emit(I.f64.convert_i32_s);
+			got = 'f64';
+		}
+		if (adoptErased && erasedTwin(got, want))
+			return got;
+		coerceTop(got, ctx, want);
+		return want;
+	}
+
 	function coerceTop(got: W.Type, ctx: FunctionContext, want: W.Type): void {
 		if (W.typeEq(got, want))
 			return;
@@ -4105,20 +4129,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 			// UNboxing from `any`, the mirror of the boxing rule just below: a number was boxed as `f64` whatever its compact
 			// integer storage, a real `boolean` as `i32`, so the checker's own type picks which box this value is in.
-			if ((want === 'i32' || want === 'u32') && W.isAny(got)
-				&& ownerFor(checkerTypeOf(unwrapAs(e), ctx.scope))?.name !== 'Boolean') {
-				coerceTop(got, ctx, 'f64');
-				got = 'f64';
-			}
-			// Boxing into `any`: `i32` is this compiler's physical representation for *both* a real `boolean` and
-			// a compact-integer `number` -- by the time a bare `'i32'` reaches `coerceTop` that distinction is gone, so it always picked the boolean box. Disambiguated here via the checker's own real type for `e`.
-			if (got === 'i32' && W.isAny(want) && ownerFor(checkerTypeOf(unwrapAs(e), ctx.scope))?.name !== 'Boolean') {
-				ctx.emit(I.f64.convert_i32_s);
-				got = 'f64';
-			}
-			if (adoptErased && erasedTwin(got, want))
-				return got;
-			coerceTop(got, ctx, want);
+			return coerceValue(e, got, ctx, want, adoptErased);
 		}
 		return want;
 	}
@@ -7541,7 +7552,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 								declareHolder(ctx, d.name, wtype, tsType);
 							// A value read through an ERASED instantiation (`Parser<Expr[]>` is `Parser<any>`) is built with `any` where the checker's type
 							// names a reference, and no conversion reaches the precise layout; the local keeps what was built, and its reads cast back.
-							const storage = emitAs(d.init, ctx, wtype, !ctx.lookup(d.name)?.holderInner);
+							const mayKeep	= s.kind === 'const' && !d.typeAnnotation && !ctx.lookup(d.name)?.holderInner && typeof wtype === 'string';
+							const built		= mayKeep ? emitExpr(d.init, ctx, wtype) : emitAs(d.init, ctx, wtype, !ctx.lookup(d.name)?.holderInner);
+							const keep		= mayKeep && typeof built === 'string';
+							if (mayKeep && !keep)
+								coerceValue(d.init, built, ctx, wtype);
+							const storage	= !mayKeep || keep ? built : wtype;
 							const forwardHolder = ctx.lookup(d.name);
 							if (forwardHolder?.holderInner) {
 								const scratch = ctx.temp(`$fwd$${d.name}`, wtype);
