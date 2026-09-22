@@ -2252,6 +2252,14 @@ function wasmTypeOf(t: Type, global: Scope): W.Type | undefined {
 		return builtinTypes.get(t.name)!.wtype;
 	if (t.type === 'range' && t.base === 'number')
 		return t.integer && t.min !== undefined && t.max !== undefined ? W.intType(t.min as number, t.max as number) : 'f64';
+	// A bigint whose range the checker PROVED fits a machine int is held as one -- `const v = 1n + 2n` is an `i32`, not a heap
+	// magnitude array. Nothing is checked at run time: a value without a proven range simply keeps the array, and `coerceTop`
+	// widens at every boundary. An unbounded or too-wide range falls through to `bigint`'s own representation below.
+	if (t.type === 'range' && t.base === 'bigint' && typeof t.min === 'bigint' && typeof t.max === 'bigint') {
+		const w = W.bigIntType(t.min, t.max);
+		if (w)
+			return w;
+	}
 	// rangeToType collapses a single-value range to a Literal -- needs the same bounds check or it widens to f64.
 	if (t.type === 'literal' && typeof t.value === 'number')
 		return Number.isInteger(t.value) ? W.intType(t.value, t.value) : 'f64';
@@ -3836,6 +3844,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `coerceTop` for a value whose EXPRESSION is known: `coerceTop` has only physical types, so it would box and unbox a compact
 	// `i32` as a boolean. Every conversion of an emitted value into a wanted representation goes through here.
 	function coerceValue(e: Expr, got: W.Type, ctx: FunctionContext, want: W.Type, adoptErased = false): W.Type {
+		// A bigint's canonical `any` form is its magnitude array, never a number box: `typeof` tests the heap type, and a reader
+		// unboxes by the type it wants. So a machine-int bigint widens before it is boxed -- the same canonical-form rule boxing
+		// a compact `number` as the `f64` box follows.
+		if (W.isAny(want) && typeof got === 'string' && T.typeofName(ctx.narrowedTypeOf(e), ctx.scope) === 'bigint') {
+			const big = builtinTypes.get('bigint')!.wtype;
+			coerceTop(got, ctx, big);
+			got = big;
+		}
 		if ((want === 'i32' || want === 'u32') && W.isAny(got) && !boxesAsBoolean(e, ctx)) {
 			coerceTop(got, ctx, 'f64');
 			got = 'f64';
@@ -5770,9 +5786,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						// is what a literal must build. An `i64` here disagrees with every other bigint: `10n - 4n` reinterprets it as limbs and
 						// gives -1, `Number(5n)` cannot convert, past 64 bits truncate. A real `i64` slot (`__towasm_mulWide`'s declared params,
 						// a global on an i64 slot) still gets the constant directly -- the one place the two agree.
-						if (want === 'i64') {
-							ctx.emit(I.i64.const(e.value));
-							return 'i64';
+						// A machine-int representation takes the constant directly; `coerceTop` widens it to the limb array at any boundary.
+						if (want === 'i64' || want === 'i32') {
+							ctx.emit(want === 'i64' ? I.i64.const(e.value) : I.i32.const(Number(e.value)));
+							return want;
 						}
 						// Limbs in exactly the form `lib/bigint.ts` reads back: little-endian `u32`, TWO'S COMPLEMENT (not sign-magnitude), sign-
 						// extended so the top limb's high bit IS the sign, and trimmed the way `bigTrim` trims -- no top limb merely repeating the sign below.
@@ -6987,6 +7004,32 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 								return emitExpr(Literal([{ str: '', exp: left }, { str: '', exp: right }]), ctx, want);
 						}
 
+						// Two machine-int bigints whose RESULT the checker proved fits one as well: the native op, no limb array and no
+						// `BigInt.add` call. Nothing is checked at run time -- the proof is the operand and result ranges, and any
+						// operand without one is still the magnitude array, which has no narrowing conversion and never lands here.
+						const bigintNative = () => {
+							if (method !== 'add' && method !== 'sub' && method !== 'mul')
+								return undefined;
+							// What the operand can actually PUT on the stack: its own representation, or -- for a literal, which is emitted
+							// straight as a constant -- what its proven range fits. Anything else is the magnitude array, which never narrows.
+							const kindOf = (x: Expr, w: W.Type | undefined) => W.scalarKind(w) ?? (x.type === 'literal' ? W.scalarKind(typeOf(ctx.typeAt(x, false))) : undefined);
+							const lk = kindOf(left, leftInfo.wtype), rk = kindOf(right, rightInfo.wtype);
+							if (!lk || !rk || T.typeofName(ctx.narrowedTypeOf(left), ctx.scope) !== 'bigint')
+								return undefined;
+							const result = typeOf(ctx.typeAt(e, false));
+							if (result !== 'i32' && result !== 'i64')
+								return undefined;
+							// The width has to hold every operand as well as the proven result, so a narrowing conversion is never needed.
+							const t = lk === 'i64' || rk === 'i64' || result === 'i64' ? 'i64' : 'i32';
+							emitAs(left, ctx, t);
+							emitAs(right, ctx, t);
+							ctx.emit(I[t][method]);
+							return t;
+						};
+						const nativeBig = bigintNative();
+						if (nativeBig)
+							return nativeBig;
+
 						if (leftInfo.owner) {
 							if (leftInfo.owner.methodDecls?.get(method)) {
 								emitAs(left, ctx, leftInfo.owner.thisWtype!);
@@ -7515,7 +7558,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						}
 					}
 
-					tsType ??= checkerTypeOf(d.init, stmtScope);
+					// A `const` takes the PRECISE checked type of its initializer: nothing can reassign it, so a proven range
+					// (`3n`, `5`) is its type and picks the representation. A `let` keeps the widened one -- it must cover
+					// every later assignment, which `collectRangeWidenings` decides.
+					// A `const` may take the PRECISE checked type of its initializer, but only where that lands on a scalar: nothing can
+					// reassign it, so a proven range (`3n`, `5`) is its type and picks the representation. Never for a container --
+					// precise types make `[1, 2]` a TUPLE, whose representation is not the widened `number[]`'s, and TS widens those
+					// for a `const` too. A `let` always takes the widened type: `collectRangeWidenings` covers its assignments.
+					const precise = s.kind === 'const' ? ctx.typeAt(d.init, false) : undefined;
+					tsType ??= precise && W.scalarKind(typeOf(precise)) ? precise : checkerTypeOf(d.init, stmtScope);
 					// Unstamped = synthesized after the check pass, or a generic template's stamp suppressed/stripped.
 					// `narrowedTypeOf`, not `ctx.scope`: a narrowed scope turns a nominal `Map<K,V>` structural.
 					if (T.isAny(tsType) && !stamped)
@@ -7557,7 +7608,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// names a reference, and no conversion reaches the precise layout; the local keeps what was built, and its reads cast back.
 							const mayKeep	= s.kind === 'const' && !d.typeAnnotation && !ctx.lookup(d.name)?.holderInner && typeof wtype === 'string';
 							const built		= mayKeep ? emitExpr(d.init, ctx, wtype) : emitAs(d.init, ctx, wtype, !ctx.lookup(d.name)?.holderInner);
-							const keep		= mayKeep && typeof built === 'string';
+							// The initializer may not be able to produce the declared machine int at all -- `1n + 2n` still goes through
+							// `BigInt.add` and hands back the magnitude array, which has no narrowing conversion (nor should it). The
+							// binding then simply keeps the array: its TYPE still says the value fits, only its representation differs.
+							const keep		= mayKeep && (typeof built === 'string' || !W.typeEq(built, wtype));
 							if (mayKeep && !keep)
 								coerceValue(d.init, built, ctx, wtype);
 							const storage	= !mayKeep || keep ? built : wtype;

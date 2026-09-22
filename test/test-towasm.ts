@@ -4337,6 +4337,21 @@ async function main() {
 	}
 
 	{
+		// A bigint whose range the checker PROVED fits a machine int is held as one -- no limb array, no `BigInt.add` -- and widens
+		// only at a boundary. Nothing is checked at run time: an unprovable value keeps the array (`bigMachineLet`'s reassignment).
+		const { bigMachine, bigMachineWide, bigMachineLet, bigMachineAny } = await compile(`
+			export function bigMachine(): number { const v = 1n + 2n; return Number(v); }
+			export function bigMachineWide(): number { const v = 65536n * 65536n; return Number(v); }
+			export function bigMachineLet(): number { let v = 1n + 2n; v = v * 1000000000000000000000n; return Number(v % 7n); }
+			export function bigMachineAny(): number { const v = 2n + 3n; const a: any = v; return typeof a === 'bigint' ? 1 : 0; }
+		`);
+		check('bigMachine()', bigMachine(), 3);
+		check('bigMachineWide()', bigMachineWide(), 4294967296);
+		check('bigMachineLet()', bigMachineLet(), Number(3000000000000000000000n % 7n));
+		check('a machine-int bigint boxes as a bigint', bigMachineAny(), 1);
+	}
+
+	{
 		// Every `any` operation tests the same runtime representations: a method call reaches a bigint, as a field read already did.
 		const { anyBigintMethod } = await compile(`
 			export function anyBigintMethod(): number { const b: any = 12n; return b.toString().length; }

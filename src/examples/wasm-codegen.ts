@@ -114,6 +114,14 @@ export function typeEq(a: Type, b: Type): boolean {
 
 	return false;
 }
+// The machine int a BIGINT of this range fits in, or undefined when it needs the magnitude array. Signed forms only: the
+// widening conversion writes a 32-bit value as one two's-complement limb, so a `u32` at or above 2^31 would read back negative.
+export function bigIntType(min: bigint, max: bigint): Type | undefined {
+	return min >= -0x80000000n && max <= 0x7fffffffn ? 'i32'
+		: min >= -0x8000000000000000n && max <= 0x7fffffffffffffffn ? 'i64'
+		: undefined;
+}
+
 // Picks the tightest integer wasm type for a known range: i32, u32, or f64.
 export function intType(min: number, max: number): Type {
 	if (min >= -0x80000000 && max <= 0x7fffffff)
