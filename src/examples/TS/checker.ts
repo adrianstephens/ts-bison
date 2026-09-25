@@ -113,81 +113,10 @@ function alwaysThrows(stmt: Stmt | undefined): boolean {
 	}
 }
 
-// Control never reaches the statement after this switch through a clause: none `break`s out, and the last clause exits
-// (return/throw/continue). Falling out of the switch then means no case matched.
-function clausesNeverFallOut(stmt: Stmt & { type: 'switch' }): boolean {
-	const exitsPast = (s: Stmt): boolean => s.type === 'return' || s.type === 'throw' || s.type === 'continue'
-		|| (s.type === 'block' && s.body.length > 0 && exitsPast(s.body[s.body.length - 1]))
-		|| (s.type === 'if' && !!s.alternate && exitsPast(s.consequent) && exitsPast(s.alternate));
-	// A `break` inside a nested loop or switch targets that, not this switch; any other one (labelled too) leaves it.
-	const breaksOut = (s: Stmt): boolean => {
-		switch (s.type) {
-			case 'break':		return true;
-			case 'block':		return s.body.some(breaksOut);
-			case 'if':			return breaksOut(s.consequent) || (!!s.alternate && breaksOut(s.alternate));
-			case 'try':			return s.body.some(breaksOut) || s.handlers.some(h => h.body.some(breaksOut)) || !!s.finalizer?.some(breaksOut);
-			case 'labeled':		return breaksOut(s.body);
-			default:			return false;
-		}
-	};
-	const last = stmt.cases[stmt.cases.length - 1];
-	return !!last?.consequent.length && exitsPast(last.consequent[last.consequent.length - 1]) && !stmt.cases.some(c => c.consequent.some(breaksOut));
-}
-
 // The test under which no case of `stmt` matched: every case test negated, ANDed; undefined without cases.
 function noCaseMatched(stmt: Stmt & { type: 'switch' }): Expr | undefined {
 	return stmt.cases.flatMap(c => c.test ? [{ type: 'unary', operator: '!', operand: { type: 'binary', operator: '===', left: stmt.discriminant, right: c.test } } as Expr] : [])
 		.reduce<Expr | undefined>((acc, t) => acc ? { type: 'binary', operator: '&&', left: acc, right: t } : t, undefined);
-}
-
-// Conservative "this statement never falls through" -- powers guard-clause narrowing
-function alwaysExits(stmt: Stmt): boolean {
-	switch (stmt.type) {
-		case 'return':
-		case 'throw':
-		case 'continue':
-		case 'break':
-			return true;
-		case 'block':
-			return stmt.body.length > 0 && alwaysExits(stmt.body[stmt.body.length - 1]);
-		case 'if':
-			return !!stmt.alternate && alwaysExits(stmt.consequent) && alwaysExits(stmt.alternate);
-		default:
-			return false;
-	}
-}
-
-// Control never reaches the end of a function body ending with `stmt`: every path returns or throws (TS's unreachable end point,
-// which alone adds an implicit `undefined` return).
-function endsFunction(stmt: Stmt | undefined): boolean {
-	if (!stmt)
-		return false;
-	switch (stmt.type) {
-		case 'return':
-		case 'throw':	return true;
-		case 'block':	return endsFunction(stmt.body[stmt.body.length - 1]);
-		case 'if':		return !!stmt.alternate && endsFunction(stmt.consequent) && endsFunction(stmt.alternate);
-		case 'try':		return !!stmt.finalizer && endsFunction(stmt.finalizer[stmt.finalizer.length - 1])
-							|| endsFunction(stmt.body[stmt.body.length - 1]) && stmt.handlers.every(h => endsFunction(h.body[h.body.length - 1]));
-		case 'switch':	return stmt.cases.some(c => !c.test) && clausesNeverFallOut(stmt);
-		default:		return false;
-	}
-}
-
-// Conservative "this statement never falls through" -- powers guard-clause narrowing
-function alwaysReturns(stmt: JS.Stmt<any> | undefined): boolean {
-	if (!stmt)
-		return false;
-	switch (stmt.type) {
-		case 'return':
-			return true;
-		case 'block':
-			return stmt.body.length > 0 && alwaysReturns(stmt.body[stmt.body.length - 1]);
-		case 'if':
-			return !!stmt.alternate && alwaysReturns(stmt.consequent) && alwaysReturns(stmt.alternate);
-		default:
-			return false;
-	}
 }
 
 // A declared callback param is routinely a union (lib.d.ts's `((value: T) => R) | undefined | null` style for nullable
@@ -840,7 +769,7 @@ let narrowing = 0;
 // template shared by every instantiation, so a stamp taken while its type params are still opaque would
 // block (`??=` first-wins) the per-instantiation scope codegen actually needs.
 function stampBranch(branch: Expr, branchScope: Scope, scope: Scope) {
-	if (!narrowing && branchScope !== scope && !scope.isGenericTemplate())
+	if (!narrowing && branchScope !== scope && !scope.isGenericTemplate() && !scope.isQuiet())
 		(branch as any).scope ??= branchScope;
 }
 
@@ -1938,7 +1867,10 @@ function instantiate(sig: TS.CallSig, argTs: (Type | undefined)[], typeArgs: Typ
 // `widen: false` gives an expression's precise type -- what an assignability check compares, as TS checks a fresh literal.
 type typeOf = (e: Expr, scope: Scope, expected?: Type, widen?: boolean)=>Type;
 export function typeOf1(err?: Err, stamp = true): typeOf {
-	return (e, scope, expected, widen = true) => typeOf(e, scope, widen, expected, undefined, err, stamp);
+	return (e, scope, expected, widen = true) => {
+		const quiet = scope.isQuiet();
+		return typeOf(e, scope, widen, expected, undefined, quiet ? undefined : err, stamp && !quiet);
+	};
 }
 
 // `expected`: the contextual type this expression is checked against, when known -- lets a generic call whose type params aren't
@@ -2580,7 +2512,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						argTs.forEach((t, i) => {
 							const p = params[i];
 							if (t && p && p.typeAnnotation) {
-								stampFlow(e.arguments[i], p.typeAnnotation, declScope);
+								if (!scope.isQuiet())
+									stampFlow(e.arguments[i], p.typeAnnotation, declScope);
 								// an optional parameter also accepts undefined
 								if (err && !checkAssignable(t, hasMod(p, 'optional') ? TS.UnionType([p.typeAnnotation, T.UNDEFINED]) : p.typeAnnotation, scope, pos, declScope, err))
 									err(SEVERITY.ERROR, pos)`Argument of type '${show().type(t)}' is not assignable to parameter '${show().bindingTarget(p.key)}: ${show().type(p.typeAnnotation)}' in '${show().expression(e)}'`;
@@ -2591,7 +2524,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						// Each plain argument past the fixed parameters fills an ELEMENT of the rest array.
 						const restEl = rest?.typeAnnotation && T.arrayLikeElement(T.resolveOwn(rest.typeAnnotation, declScope));
 						if (restEl)
-							e.arguments.forEach((a, i) => i >= params.length && a.type !== 'spread' && stampFlow(a, restEl, declScope, true));
+							e.arguments.forEach((a, i) => i >= params.length && a.type !== 'spread' && !scope.isQuiet() && stampFlow(a, restEl, declScope, true));
 						const restT: Type = { type: 'tuple', elements: restArgs };
 						if (err && rest?.typeAnnotation && restArgs.length && restKnown && !checkAssignable(restT, rest.typeAnnotation, scope, pos, declScope, err))
 							err(SEVERITY.ERROR, pos)`Arguments of type '${show().type(restT)}' are not assignable to rest parameter '...${show().bindingTarget(rest.key)}: ${show().type(rest.typeAnnotation)}' in '${show().expression(e)}'`;
@@ -2696,7 +2629,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 
 				}
 
-				if (err && (e.target.type === 'identifier' || e.target.type === 'member' || e.target.type === 'index')) {
+				// Narrowing is flow, which a quiet loop-head walk needs too; a query (no `err`, not quiet) must not mutate the scope it is asked in.
+				if ((err || scope.isQuiet()) && (e.target.type === 'identifier' || e.target.type === 'member' || e.target.type === 'index')) {
 					let expando = false;
 					// An accessor pair's setter judges the value; a later read still goes through the getter (`getter`, where they differ).
 					let written: Type | undefined, getter: Type | undefined;
@@ -2731,10 +2665,11 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					}
 
 					if (!e.operator) {
-						if (!checkFlow(e.value, rt, lt, scope, pos, scope, err)) {
+						if (err && !checkFlow(e.value, rt, lt, scope, pos, scope, err)) {
 							err(SEVERITY.ERROR, pos)`Type '${show().type(rt)}' is not assignable to type '${show().type(lt)}' in '${show().expression(e.target)} = ...'`;
 						} else {
-							checkExcessProps(e.value, lt, pos, scope, err);
+							if (err)
+								checkExcessProps(e.value, lt, pos, scope, err);
 							// Later statements see the assigned type, not the wider declared one. `pathKey`, not just an identifier: a
 							// dotted target narrows the same way a bare name does, via the same narrowings map.
 							// Not an expando: its type is the union of ALL its assignments (not collected yet), so one of them is too narrow.
@@ -3033,51 +2968,55 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 	if (Array.isArray(body)) {
 		if (expected) {
 			checkBlock(body, inner, typeOf1(err, stampTypes), (s, scope, typeOf1, checkStmt1) => {
-				stamp(s, scope);
-				checkStmt(s, scope, typeOf1, checkStmt1, err);
+				const quiet = scope.isQuiet();
+				if (!quiet)
+					stamp(s, scope);
+				const out = checkStmt(s, scope, typeOf1, checkStmt1, err);
 				if (s.type === 'return' && s.argument) {
 					const argument = s.argument;
-					const t = typeOf(argument, scope, false, expected, undefined, err, stampTypes);
-					if (err) {
+					const t = typeOf(argument, scope, false, expected, undefined, quiet ? undefined : err, stampTypes && !quiet);
+					if (err && !quiet) {
 						if (!checkFlow(argument, T.unwrapIfAsync(t, scope, async), expected, scope, (argument as any).pos, scope, err))
 							err(SEVERITY.ERROR, (argument as any).pos)`Type '${show().type(t)}' is not assignable to declared return type '${show().type(expected)}'`;
 						else
 							checkExcessProps(argument, expected, (argument as any).pos, scope, err);
 					}
 				}
+				return out;
 			});
 
 		} else if (isPredicate) {
 			checkBlock(body, inner, typeOf1(err, stampTypes), (s, scope, typeOf1, checkStmt1) => {
-				stamp(s, scope);
-				checkStmt(s, scope, typeOf1, checkStmt1, err);
+				if (!scope.isQuiet())
+					stamp(s, scope);
+				return checkStmt(s, scope, typeOf1, checkStmt1, err);
 			});
 			
 
 		} else {
-			const	returns: {s: (Stmt & {type: 'return'}), type?: Type}[] = [];
+			// Keyed by statement: a loop's quiet head walks type a `return` too (inference is typing), and the last walk is the real one.
+			const	returns		= new Map<Stmt, Type | undefined>();
 			const	yields		= generator ? [] as Type[] : undefined;
-			checkBlock(body, inner,
-				(e: Expr, scope: Scope, expected?: Type, widen = true) => typeOf(e, scope, widen, expected, yields, err, stampTypes),
+			const	fallsOut	= checkBlock(body, inner,
+				(e: Expr, scope: Scope, expected?: Type, widen = true) => {
+					const quiet = scope.isQuiet();
+					return typeOf(e, scope, widen, expected, yields, quiet ? undefined : err, stampTypes && !quiet);
+				},
 				(s, scope, typeOf1, checkStmt1) => {
-					stamp(s, scope);
-					checkStmt(s, scope, typeOf1, checkStmt1, err);
+					const quiet = scope.isQuiet();
+					if (!quiet)
+						stamp(s, scope);
+					const out = checkStmt(s, scope, typeOf1, checkStmt1, err);
 					if (s.type === 'return')
-						returns.push({s, type: s.argument && widenForContext(typeOf(s.argument, scope, false, inferHint, undefined, err, stampTypes), inferHint, scope)});
+						returns.set(s, s.argument && widenForContext(typeOf(s.argument, scope, false, inferHint, undefined, quiet ? undefined : err, stampTypes && !quiet), inferHint, scope));
+					return out;
 				}
 			);
 
-			const retDef		= returns.map(r => r.type).filter(r => !!r);
+			const retDef		= [...returns.values()].filter(r => !!r);
 
-			if (retDef.length && (retDef.length < returns.length || !endsFunction(body[body.length - 1]))) {
+			if (retDef.length && (retDef.length < returns.size || fallsOut)) {
 				retDef.push(T.UNDEFINED);
-				/*returns.forEach(r => {
-					if (!r.s.argument)
-						r.s.argument = Identifier('undefined');
-				});
-				if (!alwaysReturns(last))
-					body.push({type: 'return', argument: Identifier('undefined')});
-*/
 			}
 			const returnType = retDef.length ? T.widenNullish(T.combineTypes(retDef), inner) : alwaysThrows(body[body.length - 1]) ? T.NEVER : T.VOID;
 
@@ -3142,50 +3081,6 @@ function checkClass(c: TS.Class, scope: Scope, err?: Err, stamp = false) {
 	//return instScope;
 }
 
-// Every leaf of an if/else chain (or a block's final statement) assigns the same variable:
-// yields the assigned expressions (each tagged with the scope its own branch narrowed down to,
-// so a right-hand side that reads back the narrowed test subject -- `arg = new Stream(arg)` --
-// gets re-evaluated with that branch's narrowing in effect, not the pre-`if` scope) so the
-// post-if type can merge the branches.
-function assignRights(st: Stmt, scope: Scope, name?: string): { name: string; rights: { expr: Expr; scope: Scope }[] } | undefined {
-	if (st.type === 'expression') {
-		// The assignment may sit anywhere in the expression (backend.ts `bindingIn`'s `c.names.set(name, b = {...})`), which TS's own
-		// flow analysis narrows at just the same. Never inside a closure there: that runs later, if at all.
-		let found: { name: string; value: Expr } | undefined;
-		walkerB(undefined, (e, process) => {
-			if (e.type === 'arrow' || e.type === 'function')
-				return false;
-			if (e.type === 'assign' && !e.operator && e.target.type === 'identifier' && (!name || e.target.name === name))
-				found = { name: e.target.name, value: e.value };
-			return process(e);
-		}).body(st.expression);
-		if (found)
-			return { name: found.name, rights: [{ expr: found.value, scope }] };
-	}
-
-	if (st.type === 'block' && st.body.length) {
-		// Not just the last statement: `if (!x) { x = e; bookkeeping(); }` assigns `x` before unrelated further work --
-		// scan backward for the last statement that actually assigns `name`, skipping over anything else.
-		for (let i = st.body.length - 1; i >= 0; i--) {
-			const a = assignRights(st.body[i], scope, name);
-			if (a)
-				return a;
-		}
-		return undefined;
-	}
-
-	if (st.type === 'if' && st.alternate) {
-		// A branch that always exits (throw/return/break) never reaches what follows, so it contributes nothing to the merge.
-		const aExits = alwaysExits(st.consequent), bExits = alwaysExits(st.alternate);
-		if (aExits || bExits)
-			return aExits && bExits ? undefined : aExits ? assignRights(st.alternate, narrow(st.test, scope, false), name) : assignRights(st.consequent, narrow(st.test, scope, true), name);
-		const a = assignRights(st.consequent, narrow(st.test, scope, true), name);
-		const b = a && assignRights(st.alternate, narrow(st.test, scope, false), a.name);
-		return b && { name: a.name, rights: [...a.rights, ...b.rights] };
-	}
-	return undefined;
-}
-
 // `check`: the walk to use, defaulting to the plain scope-stamping one. The only caller that wants
 // anything else is `checkFunctionBody`, which composes a return hook and (for the muted first walk of a
 // generic method-body template) drops the stamp -- see `stampScopes`/`afterReturn`.
@@ -3193,8 +3088,9 @@ function assignRights(st: Stmt, scope: Scope, name?: string): { name: string; ri
 // stamping) writes its own and calls `checkStmt` from it -- and since `err` is in scope there, the
 // wrapper re-supplies it on every entry, which is why `err` need not be part of `checkStmt`'s own type.
 export const checkStmt1 = (err?: Err): checkStmt => (s, scope, typeOf, self) => {
-	(s as any).scope ??= stampedScope(s, scope);
-	checkStmt(s, scope, typeOf, self, err);
+	if (!scope.isQuiet())
+		(s as any).scope ??= stampedScope(s, scope);
+	return checkStmt(s, scope, typeOf, self, err);
 };
 
 // A muted, stamping check of statements already HOISTED into `scope`: a generic instance's re-check, which must leave its
@@ -3249,51 +3145,30 @@ export function markAbsenceTests(stmts: Stmt[]): void {
 			(read as { testedForAbsence?: boolean }).testedForAbsence = true;
 }
 
-export function checkBlock(stmts: Stmt[], scope: Scope, typeOf = typeOf1(), checkStmt: checkStmt = checkStmt1()) {
+export function checkBlock(stmts: Stmt[], scope: Scope, typeOf = typeOf1(), checkStmt: checkStmt = checkStmt1()): Scope | undefined {
 	hoist(stmts, scope);
-	checkStatements(stmts, scope, typeOf, checkStmt);
+	return checkStatements(stmts, scope, typeOf, checkStmt);
 }
 
-// The sequential walk of statements already hoisted into `scope`.
-function checkStatements(stmts: Stmt[], scope: Scope, typeOf: typeOf, checkStmt: checkStmt) {
+// The sequential walk of statements already hoisted into `scope`: the flow out of the last, `undefined` where control never gets
+// there. Unreachable statements are still checked, in the last flow that reached anything.
+function checkStatements(stmts: Stmt[], scope: Scope, typeOf: typeOf, checkStmt: checkStmt): Scope | undefined {
+	let flow = scope, reached = true;
 	for (const s of stmts) {
-		checkStmt(s, scope, typeOf, checkStmt);
-
-		switch (s.type) {
-			case 'if':
-				if (!s.alternate && alwaysExits(s.consequent)) {
-					// guard clause (`if (!ok) return;`): the rest of the block sees the negated narrowing
-					scope = narrow(s.test, scope, false);
-				} else {
-					// `if (x === undefined) x = e;` and full if/else chains assigning x:
-					// afterwards x holds one branch's value or another's
-					const a = s.alternate ? assignRights(s, scope) : assignRights(s.consequent, narrow(s.test, scope, true));
-					if (a) {
-						const parts = a.rights.map(({ expr, scope: rightScope }) => typeOf(expr, rightScope));
-						if (!s.alternate) {
-							const other = narrow(s.test, scope, false).value(a.name);
-							if (other)
-								parts.push(other);
-						}
-						scope = new Scope(scope);
-						scope.addNarrowing(a.name, T.combineTypes(parts));
-					}
-				}
-				break;
-			case 'switch': {
-				// An exhaustive switch whose every clause exits: the rest of the block runs only when no case matched.
-				const none = !s.cases.some(c => !c.test) && clausesNeverFallOut(s) ? noCaseMatched(s) : undefined;
-				if (none)
-					scope = narrow(none, scope, true);
-				break;
-			}
-		}
+		const out = checkStmt(s, flow, typeOf, checkStmt);
+		reached &&= !!out;
+		flow = out ?? flow;
 	}
+	return reached ? flow : undefined;
 }
 
-type checkStmt = (s: Stmt, scope: Scope, typeOf: typeOf, checkStmt: checkStmt)=>void;
+type checkStmt = (s: Stmt, scope: Scope, typeOf: typeOf, checkStmt: checkStmt)=>Scope | undefined;
 
-export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: checkStmt, err?: Err): void {
+// The flow after `stmt`: the scope its successor sees, `undefined` where control never falls out of it.
+export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: checkStmt, err?: Err): Scope | undefined {
+	const quiet = scope.isQuiet();
+	if (quiet)
+		err = undefined;
 
 	switch (stmt.type) {
 		case 'var_decl': {
@@ -3339,68 +3214,41 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 					}
 				}
 				if (!stmt.ambient)
-					hoistVar(scope, d, stmt.kind !== 'const', undefined, err, true);
+					hoistVar(scope, d, stmt.kind !== 'const', undefined, err, !quiet);
 			}
 			break;
 		}
 		case 'expression':
 			typeOf(stmt.expression, scope);
-			break;
+			return scope;
 
 		case 'block':
-			checkBlock(stmt.body, new Scope(scope), typeOf, checkStmt);
-			break;
+			return joinFlow(scope, [checkBlock(stmt.body, new Scope(scope), typeOf, checkStmt)]);
 
-		case 'if':
+		case 'if': {
 			typeOf(stmt.test, scope);
-			checkStmt(stmt.consequent, new Scope(narrow(stmt.test, scope, true)), typeOf, checkStmt);
-			if (stmt.alternate)
-				checkStmt(stmt.alternate, new Scope(narrow(stmt.test, scope, false)), typeOf, checkStmt);
-			break;
+			const then = checkStmt(stmt.consequent, new Scope(narrow(stmt.test, scope, true)), typeOf, checkStmt);
+			const other = stmt.alternate ? checkStmt(stmt.alternate, new Scope(narrow(stmt.test, scope, false)), typeOf, checkStmt) : narrow(stmt.test, scope, false);
+			return joinFlow(scope, [then, other]);
+		}
 
 		case 'while':
 		case 'do_while':
-			typeOf(stmt.test, scope);
-			checkStmt(stmt.body, new Scope(stmt.type === 'while' ? narrow(stmt.test, scope, true) : scope), typeOf, checkStmt);
-			break;
+		case 'for':
+			return checkLoop(stmt, scope, [], typeOf, checkStmt, err);
 
-		case 'for': {
-			const inner = new Scope(scope);
-			if (stmt.kind === 'normal') {
-				if (stmt.init) {
-					if (stmt.init.type === 'var_decl')
-						checkStmt(stmt.init, inner, typeOf, checkStmt);
-					else
-						typeOf(stmt.init, inner);
-				}
-				if (stmt.test)
-					typeOf(stmt.test, inner);
-				const body = stmt.test ? narrow(stmt.test, inner, true) : inner;
-				checkStmt(stmt.body, body, typeOf, checkStmt);
-				// The update runs after the body, the test holding; its own narrowing is for the next iteration, not the body's stamp.
-				if (stmt.update)
-					typeOf(stmt.update, new Scope(body));
-
-			} else {
-				const elemT = stmt.kind === 'in' ? (typeOf(stmt.right, inner), T.STRING) : iterationOrReport(typeOf(stmt.right, inner), inner, getPos(stmt.right)!, err, stmt.kind === 'of await').yield;
-				if (stmt.init.type === 'var_decl') {
-					for (const d of stmt.init.declarations)
-						hoistVar(inner, d, true, d.typeAnnotation ?? elemT, err, true);
-				} else {
-					typeOf(stmt.init, inner);
-				}
-				checkStmt(stmt.body, inner, typeOf, checkStmt);
-			}
-			break;
-		}
 		case 'switch': {
 			typeOf(stmt.discriminant, scope);
 			// A `case` with no body falls through to the next -- reuse `if`'s discriminated-union narrowing by synthesizing that binary
 			// test per case, OR-ing fallthrough cases together. `default` runs when NO case matched: the negation of every test, ANDed.
 			const caseTest	= (test: Expr): Expr => ({ type: 'binary', operator: '===', left: stmt.discriminant, right: test });
+			const any		= (tests: Expr[]) => tests.reduce<Expr | undefined>((acc, t) => acc ? { type: 'binary', operator: '||', left: acc, right: t } : t, undefined);
 			const none		= noCaseMatched(stmt);
 			const earlier: Expr[] = [];		// every earlier clause's test, negated
+			const inner		= new Scope(scope);
+			const target: T.FlowTarget = inner.flowTarget = { labels: [], loop: false, breaks: [], continues: [] };
 			let pending: Expr[] = [];
+			let fall: Scope | undefined;	// the previous clause's flow, falling through into this one
 			for (const c of stmt.cases) {
 				if (c.test) {
 					typeOf(c.test, scope);
@@ -3411,52 +3259,78 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 					pending.push(none);
 				}
 				if (c.consequent.length) {
-					const test = pending.reduce<Expr | undefined>((acc, t) => acc ? { type: 'binary', operator: '||', left: acc, right: t } : t, undefined);
-					checkBlock(c.consequent, new Scope(test ? narrow(test, scope, true) : scope), typeOf, checkStmt);
+					const test = any(pending);
+					fall = checkBlock(c.consequent, new Scope(joinFlow(inner, [test ? narrow(test, inner, true) : inner, fall])!), typeOf, checkStmt);
 					pending = [];
 				}
 			}
-			break;
+			// Trailing empty clauses match and do nothing; with no `default`, no clause matching at all leaves too.
+			const unmatched	= stmt.cases.some(c => !c.test) ? undefined : none ? narrow(none, scope, true) : scope;
+			const trailing	= any(pending);
+			return joinFlow(scope, [fall, ...target.breaks, unmatched, trailing && narrow(trailing, scope, true)]);
 		}
 		case 'throw':
+			typeOf(stmt.argument, scope);
+			return undefined;
+
 		case 'with':
 			typeOf(stmt.argument, scope);
-			if (stmt.type === 'with')
-				checkStmt(stmt.body, scope, typeOf, checkStmt);
-			break;
+			return checkStmt(stmt.body, scope, typeOf, checkStmt);
 
-		case 'try':
-			checkBlock(stmt.body, new Scope(scope), typeOf, checkStmt);
-			for (const h of stmt.handlers) {
-				const inner = new Scope(scope);
+		case 'return':
+			return undefined;
+
+		case 'break':
+		case 'continue': {
+			const target = scope.findTarget(stmt.label, stmt.type === 'continue');
+			target?.[stmt.type === 'break' ? 'breaks' : 'continues'].push(scope);
+			return undefined;
+		}
+
+		case 'try': {
+			const body = checkBlock(stmt.body, new Scope(scope), typeOf, checkStmt);
+			// Any statement of the body may throw, so a handler starts from the entry with whatever the body assigns reset.
+			const handlers = stmt.handlers.map(h => {
+				const inner = havoc(scope, assignedNames(stmt.body));
 				if (h.param) {
 					if (typeof h.param === 'string')
 						inner.addValue(h.param, T.ANY);
 					else
 						T.bindingNames(h.param).forEach(n => inner.addValue(n, T.ANY));
 				}
-				checkBlock(h.body, inner, typeOf, checkStmt);
-			}
-			if (stmt.finalizer)
-				checkBlock(stmt.finalizer, new Scope(scope), typeOf, checkStmt);
-			break;
+				return checkBlock(h.body, inner, typeOf, checkStmt);
+			});
+			const normal = joinFlow(scope, [body, ...handlers]);
+			if (!stmt.finalizer)
+				return normal;
+			// The finalizer runs after any of those, completed or not; its own assignments then hold.
+			const done = checkBlock(stmt.finalizer, havoc(scope, assignedNames([...stmt.body, ...stmt.handlers.flatMap(h => h.body)])), typeOf, checkStmt);
+			return done && normal && havoc(normal, assignedNames(stmt.finalizer));
+		}
 
-		case 'labeled':
-			checkStmt(stmt.body, scope, typeOf, checkStmt);
-			break;
+		case 'labeled': {
+			const labels = [stmt.label];
+			let body = stmt.body;
+			for (; body.type === 'labeled'; body = body.body)
+				labels.push(body.label);
+			if (body.type === 'while' || body.type === 'do_while' || body.type === 'for')
+				return checkLoop(body, scope, labels, typeOf, checkStmt, err);
+			const inner = new Scope(scope);
+			const target: T.FlowTarget = inner.flowTarget = { labels, loop: false, breaks: [], continues: [] };
+			return joinFlow(scope, [checkStmt(body, inner, typeOf, checkStmt), ...target.breaks]);
+		}
 
 		case 'function_decl':
 			if (stmt.body)
-				checkFunctionBody(stmt, stmt.body, ownThis(flowContainer(scope)), hasMod(stmt, 'async'), hasMod(stmt, 'generator'), hasMod(stmt, 'generator'), err, undefined, true);
-			break;
+				checkFunctionBody(stmt, stmt.body, ownThis(flowContainer(scope)), hasMod(stmt, 'async'), hasMod(stmt, 'generator'), hasMod(stmt, 'generator'), err, undefined, !quiet);
+			return scope;
 
 		case 'class_decl':
-			checkClass(stmt, scope, err, true);
-			break;
+			checkClass(stmt, scope, err, !quiet);
+			return scope;
 
 		case 'export_decl':
-			checkStmt(stmt.declaration, scope, typeOf, checkStmt);
-			break;
+			return checkStmt(stmt.declaration, scope, typeOf, checkStmt);
 
 		case 'export':
 			if (stmt.default) {
@@ -3465,17 +3339,158 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 				else
 					typeOf(stmt.default, scope);
 			}
-			break;
+			return scope;
 
 		// In the namespace's MERGED scope, where every same-named block hoisted: re-hoisting one block into a fresh scope shadowed
 		// the merged declarations with its own (`Intl.Locale` lost the members lib.esnext.intl adds to lib.es2020.intl's).
 		case 'namespace_decl':
 			checkStatements(stmt.body, new Scope(namespaceInner.get(scope.namespace(stmt.name)!)!), typeOf, checkStmt);
-			break;
+			return scope;
 
-		// type_alias_decl / interface_decl / enum_decl / import / export /
-		// empty / debugger / continue / break: declaration-only or nothing to check (hoist saw them)
+		// type_alias_decl / interface_decl / enum_decl / import / empty / debugger: declaration-only or nothing to check (hoist saw them)
 	}
+	return scope;
+}
+
+// Where control merges back into `base` from each of `outs` (its descendants; `undefined` where control does not arrive): every
+// outer name any of them narrowed holds what any of them may hold. `undefined` when none arrives.
+function joinFlow(base: Scope, outs: (Scope | undefined)[]): Scope | undefined {
+	const live = outs.filter(o => !!o);
+	if (!live.length)
+		return undefined;
+	const names = new Set(live.flatMap(o => o === base ? [] : [...o.outerNarrowings(base)]));
+	if (!names.size)
+		return base;
+	const joined = new Scope(base);
+	for (const name of names) {
+		const ts = live.map(o => o.value(name));
+		if (ts.every(t => !!t))
+			joined.addNarrowing(name, T.combineTypes(ts));
+	}
+	return joined;
+}
+
+// Whether two flows descended from `base` hold the same type for every name either narrowed.
+function sameFlow(base: Scope, a: Scope, b: Scope): boolean {
+	const names = new Set([...a.outerNarrowings(base), ...b.outerNarrowings(base)]);
+	return [...names].every(n => {
+		const x = a.value(n), y = b.value(n);
+		return x === y || (!!x && !!y && T.typeKey(x) === T.typeKey(y));
+	});
+}
+
+// `base` with each of `names` reset to its declared type: where they may hold any value an assignment gave them.
+function havoc(base: Scope, names: Set<string>): Scope {
+	const s = new Scope(base);
+	for (const n of names) {
+		const t = base.declared(n);
+		if (t)
+			s.addNarrowing(n, t);
+	}
+	return s;
+}
+
+// Every name `stmts` assign: `=`, a compound assignment, `++`/`--`, a destructuring target, a `for-in/of` target. Not a closure's.
+function assignedNames(stmts: Stmt[]): Set<string> {
+	const names = new Set<string>();
+	const targets = (e: Expr) => walkerB(undefined, (x, process) => x.type === 'identifier' ? (names.add(x.name), false) : process(x)).expression(e);
+	walkerB(
+		(s, process) => {
+			if (s.type === 'for' && s.kind !== 'normal' && s.init.type !== 'var_decl')
+				targets(s.init);
+			return process(s);
+		},
+		(e, process) => {
+			if (e.type === 'arrow' || e.type === 'function')
+				return false;
+			if (e.type === 'assign')
+				targets(e.target);
+			else if ((e.type === 'unary' || e.type === 'unary_post') && (e.operator === '++' || e.operator === '--') && e.operand.type === 'identifier')
+				names.add(e.operand.name);
+			return process(e);
+		}
+	).statements(stmts);
+	return names;
+}
+
+type LoopStmt = Extract<Stmt, { type: 'while' | 'do_while' | 'for' }>;
+const LOOP_ITERATIONS = 8;
+
+// A loop head merges the entry with every back edge. Walked QUIETLY (no stamps, no reports) from the entry, each walk's back edges
+// joined in, until the head stops changing; then once for real from that head. A head that will not settle takes every name the
+// loop assigns at its declared type, which is always sound.
+function checkLoop(stmt: LoopStmt, scope: Scope, labels: string[], typeOf: typeOf, checkStmt: checkStmt, err?: Err): Scope | undefined {
+	// What runs once, before the head: a `for`'s initializer, in the scope its bindings live in; a `for-in/of`'s iterable.
+	const entry = new Scope(scope);
+	let elemT: Type | undefined;
+	if (stmt.type === 'for' && stmt.kind === 'normal') {
+		if (stmt.init?.type === 'var_decl')
+			checkStmt(stmt.init, entry, typeOf, checkStmt);
+		else if (stmt.init)
+			typeOf(stmt.init, entry);
+	} else if (stmt.type === 'for') {
+		elemT = stmt.kind === 'in' ? (typeOf(stmt.right, entry), T.STRING) : iterationOrReport(typeOf(stmt.right, entry), entry, getPos(stmt.right)!, err, stmt.kind === 'of await').yield;
+	}
+
+	const walk = (head: Scope, quiet: boolean) => {
+		const h = new Scope(head);
+		h.quiet = quiet;
+		const target: T.FlowTarget = h.flowTarget = { labels, loop: true, breaks: [], continues: [] };
+		const report = quiet ? undefined : err;
+		switch (stmt.type) {
+			case 'while': {
+				typeOf(stmt.test, h);
+				const end = checkStmt(stmt.body, new Scope(narrow(stmt.test, h, true)), typeOf, checkStmt);
+				return { back: [end, ...target.continues], exits: [narrow(stmt.test, h, false), ...target.breaks] };
+			}
+			case 'do_while': {
+				const end = joinFlow(h, [checkStmt(stmt.body, new Scope(h), typeOf, checkStmt), ...target.continues]);
+				if (end)
+					typeOf(stmt.test, end);
+				return { back: [end && narrow(stmt.test, end, true)], exits: [end && narrow(stmt.test, end, false), ...target.breaks] };
+			}
+		}
+		if (stmt.kind === 'normal') {
+			if (stmt.test)
+				typeOf(stmt.test, h);
+			const end = checkStmt(stmt.body, new Scope(stmt.test ? narrow(stmt.test, h, true) : h), typeOf, checkStmt);
+			// The update runs after the body (or a `continue`), the test holding; its narrowing is the next iteration's.
+			const next = joinFlow(h, [end, ...target.continues]);
+			const after = next && new Scope(next);
+			if (after && stmt.update)
+				typeOf(stmt.update, after);
+			return { back: [after], exits: [stmt.test ? narrow(stmt.test, h, false) : undefined, ...target.breaks] };
+		}
+		const inner = new Scope(h);
+		if (stmt.init.type === 'var_decl') {
+			for (const d of stmt.init.declarations)
+				hoistVar(inner, d, true, d.typeAnnotation ?? elemT, report, !quiet);
+		} else {
+			typeOf(stmt.init, inner);
+		}
+		return { back: [checkStmt(stmt.body, inner, typeOf, checkStmt), ...target.continues], exits: [h, ...target.breaks] };
+	};
+
+	// Only a name narrowed on entry can change at the head: an assignment's value is checked against the declared type, so a back
+	// edge never widens a name the entry already holds at its declared type.
+	const assigned = assignedNames([stmt]);
+	if (![...assigned].some(n => entry.value(n) !== entry.declared(n)))
+		return joinFlow(scope, walk(entry, scope.isQuiet()).exits);
+	let head = entry;
+	let last = walk(head, true);
+	for (let i = 0; ; i++) {
+		const next = joinFlow(entry, [entry, ...last.back])!;
+		if (sameFlow(entry, next, head))
+			break;
+		if (i === LOOP_ITERATIONS) {
+			head = havoc(entry, assigned);
+			last = walk(head, true);
+			break;
+		}
+		head = next;
+		last = walk(head, true);
+	}
+	return joinFlow(scope, (scope.isQuiet() ? last : walk(head, false)).exits);
 }
 
 export function inferReturn(fnj: JS.CallSig<any>, body: JS.Stmt<any>[], outer: Scope): Type {

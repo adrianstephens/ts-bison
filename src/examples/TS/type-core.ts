@@ -3063,6 +3063,9 @@ export interface Semantics {
 	refinedMember(t: Type, prop: string, scope: Scope, depth: number): Type | undefined;
 }
 
+// Where `break`/`continue` deliver their flow: a loop, a `switch`, or a labeled statement.
+export interface FlowTarget { labels: string[]; loop: boolean; breaks: Scope[]; continues: Scope[] }
+
 export class Scope {
 	private values		= new Map<string, Type>();
 	private types		= new Map<string, TypeEntry>();
@@ -3102,6 +3105,10 @@ export class Scope {
 	// Where TS's control-flow container stops (a function declaration, a class declaration's members): the enclosing flow's narrowings don't reach in.
 	flowBoundary = false;
 
+	// A loop head's speculative walk: nothing under it stamps or reports, only its flow is read.
+	quiet = false;
+	flowTarget?: FlowTarget;
+
 	readonly parent?:	Scope;
 	readonly semantics:	Semantics;
 
@@ -3115,6 +3122,23 @@ export class Scope {
 	strictNullChecks(): boolean						{ return this.nullChecks ?? this.parent?.strictNullChecks() ?? true; }
 
 	hitDepthLimit(fn: string): void					{ this.parent?.hitDepthLimit(fn); }
+	isQuiet(): boolean								{ return this.quiet || !!this.parent?.isQuiet(); }
+
+	findTarget(label: string | undefined, isContinue: boolean): FlowTarget | undefined {
+		const t = this.flowTarget;
+		return t && (label ? t.labels.includes(label) && (!isContinue || t.loop) : !isContinue || t.loop) ? t
+			: this.flowBoundary ? undefined : this.parent?.findTarget(label, isContinue);
+	}
+
+	// Every name narrowed between this scope and `base` (exclusive) that is bound at or above `base`: what a merge back into `base` reconciles.
+	outerNarrowings(base: Scope): Set<string> {
+		const keys = new Set<string>(), local = new Set<string>();
+		for (let s: Scope | undefined = this; s && s !== base; s = s.parent) {
+			s.narrowings?.forEach((_, k) => keys.add(k));
+			s.values.forEach((_, k) => local.add(k));
+		}
+		return new Set([...keys].filter(k => !local.has(k.split(/[.[]/)[0])));
+	}
 
 	isGenericTemplate(): boolean					{ return !!this.genericTemplate || !!this.parent?.isGenericTemplate(); }
 
