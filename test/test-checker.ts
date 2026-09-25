@@ -37,6 +37,14 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 
 	// unannotated class members infer their return types at every use
 	['method and getter returns',	'class B { m() { return 1; } get g() { return "s"; } } const x: string = new B().m(); const y: number = new B().g;', [NOT_ASSIGNABLE('number', 'string'), NOT_ASSIGNABLE('string', 'number')]],
+	// a get/set pair is one property whose write type may be wider than its read type (TS 5.1)
+	['an interface get/set pair reads its getter', 'interface I { get x(): string; set x(v: string); } declare const i: I; const q: number = i.x;', [NOT_ASSIGNABLE('string', 'number')]],
+	['an interface setter accepts its own type', 'interface I { get x(): string; set x(v: string | number); } declare const i: I; i.x = 5; i.x = true;', ["Type 'true' is not assignable to type 'string | number'"]],
+	['a class setter accepts wider, the getter still reads', 'class C { get x(): string { return ""; } set x(v: string | number) {} } const c = new C(); c.x = 5; const q: number = c.x;', [NOT_ASSIGNABLE('string', 'number')]],
+	['an object literal accessor pair', 'const o = { get x(): string { return ""; }, set x(v: string | number) {} }; o.x = 5; const q: number = o.x;', [NOT_ASSIGNABLE('string', 'number')]],
+	['a write narrows only within the getter type', 'declare const t: { get bar(): string | number; set bar(s: string | number | boolean) }; t.bar = 42; const n: number = t.bar; t.bar = false; const o: number = t.bar;', [NOT_ASSIGNABLE('string | number', 'number')]],
+	['a literal key writes through the setter', 'interface Foo { get k(): Set<string>; set k(v: Iterable<string>); } declare const foo: Foo; foo["k"] = ["foo"];', []],
+	['an object literal lone setter', 'const o = { set x(v: number) {} }; o.x = "s";', ["is not assignable to type 'number'"]],
 	['static accessors see the constructor', 'class A { static #n: number; static get g(): string { return this.#n; } static set s(v: number) { const q: string = this.#n; } }', ["is not assignable to declared return type 'string'", NOT_ASSIGNABLE('number', 'string')]],
 	['fluent this',					'class A { foo() { return this; } } class B extends A { bar() { return this; } } declare const b: B; const q: number = b.foo().bar();', ["Type 'B' is not assignable to type 'number'"]],
 	['a guard drops a nullish member', 'class A { a = 1 } class B { b = 2 } declare const x: A | B | undefined; if (x instanceof A) { const q: number = x; }', [NOT_ASSIGNABLE('A', 'number')]],

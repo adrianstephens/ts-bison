@@ -721,11 +721,12 @@ function classShapes(c: TS.Class, scope: Scope): { instance: Type; value: Type; 
 				break;
 			}
 			case 'set':
-				if (!list.some(x => x.type === 'property' && T.memberKey(x.key) === key))
-					list.push(TS.TypeProperty(m.key, m.params[0]?.typeAnnotation ?? T.ANY));
+				list.push(TS.TypeSetter(m.key, m.params[0]?.typeAnnotation ?? T.ANY));
 				break;
 		}
 	}
+	TS.mergeAccessors(members);
+	TS.mergeAccessors(staticMembers);
 	// Every `this.<key> = <expr>` written directly in a constructor body. Only top-level statements of the
 	// body, not a nested closure's own assignments -- real TS looks wider, but this covers the shape that
 	// actually declares a field's type, without inferring from a callback that runs who-knows-when.
@@ -2116,6 +2117,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					});
 					return parts.every(m => !!m) ? parts.flat() as TS.TypeMember[] : undefined;
 				};
+				// A get/set pair is one property, and a lone setter is one too.
+				const accessorOf = (kind: 'get' | 'set', key: string | undefined) => e.properties.find((q): q is JS.Method<Type> => q.type === kind && T.memberKey(q.key) === key);
 				for (const p of e.properties) {
 					if (p.type === 'spread') {
 						const spreadMembers = (x: Type) => {
@@ -2145,10 +2148,12 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 								break;
 							case 'get':
 								checkFunctionBody(p, p.body, scope, false, false, false, err, undefined, stamp);
-								push(TS.TypeProperty(p.key, p.returnType ?? T.ANY));
+								push(TS.TypeProperty(p.key, p.returnType ?? T.ANY, undefined, accessorOf('set', key)?.params[0]?.typeAnnotation));
 								break;
 							case 'set':
 								checkFunctionBody(p, p.body, scope, false, false, false, err, undefined, stamp);
+								if (!accessorOf('get', key))
+									push(TS.TypeSetter(p.key, p.params[0]?.typeAnnotation ?? T.ANY));
 								break;
 							case 'field': {
 								// A literal stays literal where its context expects one (TS's isLiteralOfContextualType): `{ kind: "mod" }` as a `Mod`.
@@ -2696,6 +2701,13 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 
 				if (err && (e.target.type === 'identifier' || e.target.type === 'member' || e.target.type === 'index')) {
 					let expando = false;
+					// An accessor pair's setter judges the value; a later read still goes through the getter (`getter`, where they differ).
+					let written: Type | undefined, getter: Type | undefined;
+					const accessor = (objT: Type, prop: string) => {
+						const read = T.lookupMember(objT, prop, scope);
+						written	= T.lookupMember(objT, prop, scope, undefined, undefined, true);
+						getter	= written !== read ? read : undefined;
+					};
 					if (e.target.type === 'identifier') {
 						lt = scope.declared(e.target.name) || lt;
 					} else if (e.target.type === 'member') {
@@ -2705,15 +2717,20 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						const holder = e.target.object.type === 'identifier' ? e.target.object.name : undefined;
 						const init = holder !== undefined ? scope.alias(holder) : undefined;
 						expando = holder !== undefined && (scope.decl(holder)?.type === 'function_decl' || init?.type === 'function' || init?.type === 'arrow');
-						lt = expando ? rt : T.optional(T.lookupMember(objT, e.target.property, scope) || lt, T.memberOptional(objT, e.target.property, scope));
+						accessor(objT, e.target.property);
+						lt = expando ? rt : T.optional(written || lt, T.memberOptional(objT, e.target.property, scope));
 					} else if (e.target.type === 'index') {
 						// A typed-array write accepts any real `number` (silently truncated/wrapped via the
 						// element's own real JS coercion, never a type error) -- unlike a read, so the narrow
 						// element range `typeOf`'s 'index' case gives typed-array reads doesn't apply here.
 						// Checked by name, unresolved, same reason `typeOf`'s own 'index' case checks it that way.
 						const objT = recurse(e.target.object);
+						const k = recurse(e.target.index);
 						if (T.isRefOf(objT, TYPED_ARRAY_RANGES) && !objT.typeArgs)
 							lt = T.NUMBER;
+						else if (k.type === 'literal' && (typeof k.value === 'string' || typeof k.value === 'number'))
+							accessor(objT, String(k.value));
+						lt = written ?? lt;
 					}
 
 					if (!e.operator) {
@@ -2729,7 +2746,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 								// Always widens for the narrowed-forward type, regardless of this call's own `widen` (a side effect
 								// on `scope`, not part of the return value) -- matches plain JS assignment semantics: `x = 5` narrows
 								// `x` to `number` from here on, not literal `5`, whether or not *this* expression's own answer is widened.
-								scope.addNarrowing(key, T.isAny(lt) && isEmptyArrayLiteral(e.value) ? AUTO_ARRAY : T.widenLiterals(rt));
+								scope.addNarrowing(key, getter && !T.isAssignable(rt, getter, scope) ? getter : T.isAny(lt) && isEmptyArrayLiteral(e.value) ? AUTO_ARRAY : T.widenLiterals(rt));
 						}
 					} else if (e.operator === '??' || e.operator === '||' || e.operator === '&&') {
 						const key = T.pathKey(e.target);

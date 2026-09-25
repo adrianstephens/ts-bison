@@ -54,14 +54,30 @@ export interface RangeType { type: 'range'; base: 'number' | 'bigint'; min?: num
 export function  RangeType(base: 'number' | 'bigint', min?: number | bigint, max?: number | bigint, integer?: boolean): RangeType { return { type: 'range', base, min, max, integer }; }
 
 export type TypeMember =
-	| { type: 'property'; key: Key; typeAnnotation: Type, modifiers?: string[] }
+	| { type: 'property'; key: Key; typeAnnotation: Type, modifiers?: string[]; writeType?: Type }
 	| { type: 'method'; key: Key; modifiers?: string[] } & CallSig
 	| { type: 'index'; paramName: string; paramType: Type; typeAnnotation: Type; modifiers?: string[] }
 	| { type: 'call' } & CallSig
 	| { type: 'construct' } & CallSig
 export function TypeMember(type: 'call'|'construct', sig: CallSig): TypeMember { return { type, ...sig }; }
-export function TypeProperty(key: Key, typeAnnotation: Type, modifiers?: string[]): TypeMember { return { type: 'property', key, typeAnnotation, modifiers }; }
+export function TypeProperty(key: Key, typeAnnotation: Type, modifiers?: string[], writeType?: Type): TypeMember { return { type: 'property', key, typeAnnotation, modifiers, writeType }; }
 export function TypeMethod(key: Key, sig: CallSig, modifiers?: string[]): Extract<TypeMember, { type: 'method' }> { return { type: 'method', key, ...sig, modifiers }; }
+// A setter is a property whose `writeType` is its own; `mergeAccessors` folds it into its getter, if any.
+export function TypeSetter(key: Key, t: Type): TypeMember { return TypeProperty(key, t, undefined, t); }
+// A get/set pair is ONE property whose write type may differ from its read type (TS 5.1). Keyed by name only: a pair under a computed key
+// stays two. Mutates `members`.
+export function mergeAccessors(members: TypeMember[]): TypeMember[] {
+	type Property = Extract<TypeMember, { type: 'property' }>;
+	const named = (m: TypeMember, setter: boolean): m is Property => m.type === 'property' && !!m.writeType === setter && typeof m.key === 'string';
+	for (const set of members.filter((m): m is Property => named(m, true))) {
+		const get = members.find((g): g is Property => named(g, false) && g.key === set.key);
+		if (get) {
+			get.writeType = set.writeType;
+			members.splice(members.indexOf(set), 1);
+		}
+	}
+	return members;
+}
 export function TypeIndex(paramName: string, paramType: Type, typeAnnotation: Type, modifiers?: string[]): TypeMember { return { type: 'index', paramName, paramType, typeAnnotation, modifiers }; }
 export function TypeCall(sig: CallSig)		{ return TypeMember('call', sig); }
 export function TypeConstruct(sig: CallSig)	{ return TypeMember('construct', sig); }
@@ -362,16 +378,12 @@ const type_member = Rules(
 	Rule([READONLY, type_member_id, '?', ':', type],						$ => TypeProperty($[1], $[4], ['optional', 'readonly'])),
 	Rule([type_member_id, type_member_params],								$ => TypeMethod($[0], $[1])),
 	Rule([type_member_id, '?', type_member_params],							$ => TypeMethod($[0], $[2], ['optional'])),
-	// Bodyless accessor signatures (`get length(): number;`/`set length(v: number);`, common in `.d.ts` interfaces, e.g. lib.dom.d.ts).
-	// Modeled as a plain (non-readonly) property rather than a distinct kind -- a lone getter is real TS's own readonly, but marking it
-	// readonly here would risk a false-positive "can't assign" error on a get+set pair whose setter is a separate member `lookupMember`'s
-	// first-match doesn't see; `JS.GET`/`JS.SET`, not bare string literals, for their `startsPropertyName` disambiguation (see the
-	// bareword-keyword-vs-identifier pattern in tison_project memory).
+	// Bodyless accessor signatures (`get length(): number;`/`set length(v: number);`), paired up by `type_member_body`. A lone getter is not
+	// made readonly (real TS's own) yet. `JS.GET`/`JS.SET`, not bare strings, for their `startsPropertyName` disambiguation.
 	Rule([JS.GET, type_member_id, '(', ')', ':', type],						$ => TypeProperty($[1], $[5])),
-	Rule([JS.SET, type_member_id, '(', IDENT, ':', type, ')'],				$ => TypeProperty($[1], $[5])),
-	// `set`'s parameter position (unambiguous, same reasoning as class_member_body's own set rules above).
-	Rule([JS.SET, type_member_id, '(', JS.object_pattern, ':', type, ')'],	$ => TypeProperty($[1], $[5])),
-	Rule([JS.SET, type_member_id, '(', JS.array_pattern, ':', type, ')'],	$ => TypeProperty($[1], $[5])),
+	Rule([JS.SET, type_member_id, '(', IDENT, ':', type, ')'],				$ => TypeSetter($[1], $[5])),
+	Rule([JS.SET, type_member_id, '(', JS.object_pattern, ':', type, ')'],	$ => TypeSetter($[1], $[5])),
+	Rule([JS.SET, type_member_id, '(', JS.array_pattern, ':', type, ')'],	$ => TypeSetter($[1], $[5])),
 	Rule(['[', dotted_path, ':', type, ']', ':', type],						$ => TypeIndex($[1], $[3], $[6])),
 	Rule([READONLY, '[', dotted_path, ':', type, ']', ':', type],			$ => TypeIndex($[2], $[4], $[7], ['readonly'])),
 	Rule([type_member_params],												$ => TypeCall($[0])),
@@ -381,7 +393,7 @@ const type_member = Rules(
 const type_separator	= OneOf([';', ',']);
 const type_member_body = Rules(
 	Rule(['{', '}'],												_ => []),
-	Rule(['{', List(type_member, type_separator, true), '}'],		$ => $[1]),
+	Rule(['{', List(type_member, type_separator, true), '}'],		$ => mergeAccessors($[1])),
 );
 
 // --- mapped type

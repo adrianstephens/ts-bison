@@ -1649,8 +1649,9 @@ function indexSignatureFor(members: TS.TypeMember[], prop: string, scope: Scope)
 // Cached on (t, prop) alone, ignoring `depth`: every real call starts at the default, and depth only gates the truncation bail.
 // `skipObjectFallback`: an intersection part must not resolve `Object.prototype` members on its own, or the "first match wins"
 // search would stop before reaching a later part's real declaration (e.g. a superclass). Only `case 'intersection'` sets it.
-export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, skipObjectFallback = false): Type | undefined {
-	const key	= skipObjectFallback ? prop + '\0skip' : prop;
+// `write`: the type an assignment to `prop` accepts, which an accessor pair may declare wider than what a read gives.
+export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, skipObjectFallback = false, write = false): Type | undefined {
+	const key	= (skipObjectFallback ? prop + '\0skip' : prop) + (write ? '\0write' : '');
 	let keyMap	= scope.lookupMemberCache?.get(t);
 	if (!keyMap)
 		(scope.lookupMemberCache ??= new WeakMap).set(t, keyMap = new Map());
@@ -1675,19 +1676,19 @@ export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, sk
 		// type straight off the class; the same call used inline (`'a,b'.split(/,/)[0]`) had no type at all.
 		if (t.type === 'literal')
 			t = widenLiterals(t);
-		const refined = scope.semantics.refinedMember(t, prop, scope, depth);
+		const refined = !write && scope.semantics.refinedMember(t, prop, scope, depth);
 		if (refined)
 			return refined;
 
 		switch (t.type) {
 			// An array's members are its lib's `Array<T>`'s.
 			case 'array':
-				return lookupMember(TS.RefType('Array', [t.element]), prop, scope, depth - 1);
+				return lookupMember(TS.RefType('Array', [t.element]), prop, scope, depth - 1, false, write);
 
 			case 'tuple': {
 				// A tuple's positions are real properties (`'0'`, `'1'`, ...), which is what lets a union of tuples be indexed and discriminated.
 				const at = isIndexKey(prop) && !t.elements.slice(0, +prop).some(el => el.type === 'spread') ? tupleElementType(t.elements[+prop]) : undefined;
-				return at ?? lookupMember(TS.RefType('Array', [combineTypes(elementTypes(t, scope))]), prop, scope, depth - 1);
+				return at ?? lookupMember(TS.RefType('Array', [combineTypes(elementTypes(t, scope))]), prop, scope, depth - 1, false, write);
 			}
 
 			case 'object': {
@@ -1701,7 +1702,7 @@ export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, sk
 				}
 				const m = ms[0];
 				if (m?.type === 'property')
-					return m.typeAnnotation;
+					return write && m.writeType || m.typeAnnotation;
 				if (m?.type === 'method')
 					// `declScope` carried through: this class's own method, consulted from a different module, still resolves
 					// its declared param/return types via that scope.
@@ -1728,7 +1729,7 @@ export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, sk
 			case 'intersection': {
 				const matches: Type[] = [];
 				for (const part of t.types) {
-					const m = lookupMember(part, prop, scope, depth - 1, true);
+					const m = lookupMember(part, prop, scope, depth - 1, true, write);
 					if (m)
 						matches.push(m);
 				}
@@ -1784,14 +1785,14 @@ export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, sk
 				return units ? combineTypes(units.filter(u => distinct.every(p => isAssignable(u, p, scope)))) : TS.IntersectionType(distinct);
 			}
 			case 'union': {
-				const parts = t.types.map(p => lookupMember(p, prop, scope, depth - 1));
+				const parts = t.types.map(p => lookupMember(p, prop, scope, depth - 1, false, write));
 				return parts.every(p => !!p) ? combineTypes(parts as Type[]) : undefined;
 			}
 			// A primitive value auto-boxes for member access (`"x".toUpperCase()`) -- delegates to its boxed lib interface, same
 			// idea as `array` delegating to `Array<T>` above.
 			case 'ref': {
 				const boxed = scope.semantics.boxed(t.name);
-				return boxed ? lookupMember(TS.RefType(boxed), prop, scope, depth - 1) : undefined;
+				return boxed ? lookupMember(TS.RefType(boxed), prop, scope, depth - 1, false, write) : undefined;
 			}
 			default:
 				return undefined;
