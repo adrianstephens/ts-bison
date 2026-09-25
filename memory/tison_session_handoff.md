@@ -33,14 +33,14 @@ behaviour change** -- stronger than difftest agreeing.
 
 ## Queued, user-approved order
 
-1. **IN PROGRESS: `collectRangeWidenings` → the checker** (user moved the function into checker.ts, `76e1d9c`).
-   Split it: the SOUND part (the union of every value assigned) is inference -- the check pass records it on each
-   declarator as an inferred field (like `inferredReturn`), NOT as `typeAnnotation` (an annotation is enforced
-   against later assignments, and a pseudo-type there forces representation) and NOT as the binding's checking type
-   (TS types `let a = 1; a = 2` as `number`; a range would draw false "no overlap" errors). The backend reads it,
-   replacing its 7 per-body-kind calls and `ctx.widenedTypes`. The loop-counter EXEMPTION (`i++` keeps the seed
-   range -- "accidentally-correct") is unsound as a type: it is a representation bet and stays in the backend.
-   Later: bound counters by their loop condition (`i < arr.length`) to make it sound and move it too.
+1. **Half DONE (`143d1d8`): range widening is a checker record.** `stampRangeWidenings` (checker.ts) runs when
+   `checkFunctionBody` stamps and on transform's entry bodies; it records each declarator's widened type as an
+   inferred field, read by the backend via `widenedTypeOf(d)` (the 5 producer calls and `ctx.widenedTypes` are
+   gone). WAT byte-identical. It is NOT `typeAnnotation` (enforced, and a pseudo-type would force representation)
+   nor the binding's checking type (TS types `let a = 1; a = 2` as `number`).
+   **NEXT: split out the loop-counter EXEMPTION** (`i++` keeps the seed range -- unsound as a type, a representation
+   bet): the checker records only the SOUND range; the exemption becomes an explicit backend rule on top. Later:
+   bound counters by their loop condition (`i < arr.length`) to make it sound and move it too.
 2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`), the largest.
 
 ## Waiting on the user
@@ -109,7 +109,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-HEAD `2c4b61a`, clean (the user's move `76e1d9c` and SCAD parser `d09208f` are committed).
+HEAD `143d1d8`, clean.
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
