@@ -60,6 +60,7 @@ is imported as `W`, so `W.Type` beats `WT.WasmType`.
 - [py-parser](tison_py_parser.md) — off-side rule done purely in the lexer
 - [jsx-parser](tison_jsx_parser.md) — LALR reduce-lookahead leaks + JSX-vs-generic-arrow ambiguity
 - [wat-parser exceptions](tison_wat_parser_exceptions.md) — exceptions + multi-value blocktypes, verified vs wasmtime
+- [SCAD port](tison_scad_port.md) — OpenSCAD parser.y → `scad_parser.ts`: its entry point, the three tison traps it hit (inline-action numbering, `precedence:` levels or a silent GLR fork, a commented-out `/* empty */`), and the OpenSCAD lexer facts verified against lexer.l
 
 ## TS-to-wasm compiler
 
