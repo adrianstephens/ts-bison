@@ -3,7 +3,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import { Module, Location, Identifier, Literal, Binary, Conditional, Assign, Await, Member, ExprStmt, hasMod, dropMod, If, While } from '../common';
 import { walker, walkerB, calcUnary, calcBinary } from './walker';
-import { SEVERITY, Err, checkBlock, checkStmt1, exportScope, markAbsenceTests, typeOf, typeOf1, inferReturn } from './checker';
+import { SEVERITY, Err, checkBlock, checkStmt1, exportScope, markAbsenceTests, typeOf, typeOf1, inferReturn, stampRangeWidenings } from './checker';
 import { LoadedModule, ModuleLoader } from './module-loader';
 
 type Expr			= JS.Expr;
@@ -635,6 +635,7 @@ export function TStypeCheck(ast: Module<Stmt>, global: Scope): Diagnostic[] {
 	const err = makeDiagnostic(d => diagnostics.push(d));
 	markAbsenceTests(ast.body);
 	checkBlock(ast.body, global, typeOf1(err), checkStmt1(err));
+	stampRangeWidenings(ast.body);
 	pushDepthExhaustionGap(depthExhaustion, diagnostics);
 	ast.scope = global;
 	return diagnostics;
@@ -819,6 +820,7 @@ export async function TStypeCheckAsync(program: Module<Stmt>, loader: ModuleLoad
 	const err = makeDiagnostic(d => diagnostics.push(d));
 	markAbsenceTests(program.body);
 	checkBlock(program.body, entryScope, typeOf1(err), checkStmt1(err));
+	stampRangeWidenings(program.body);
 	pushDepthExhaustionGap(depthExhaustion, diagnostics);
 	program.scope = entryScope;
 	return diagnostics;

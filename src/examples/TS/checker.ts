@@ -457,10 +457,18 @@ function exprMentionsName(name: string, e: Expr): boolean {
 // `collectFreeVars`'s own closure-boundary stop, needed there for correctness) -- a captured `let` mutated only via
 // a closure write keeps today's (possibly too-narrow) behavior.
 
-export function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Type>, Type> {
+// A `let`/`var` whose later assignments widen its range past its initializer's: that range, recorded on the declarator once its
+// body is checked. Read from the check pass's own stamps, so it needs no scope and cannot disagree with what the checker saw.
+export const widenedTypeOf = (d: JS.Var<Type>): Type | undefined => (d as { widenedType?: Type }).widenedType;
+export function stampRangeWidenings(body: Stmt[]): void {
+	for (const [d, t] of collectRangeWidenings(body))
+		(d as { widenedType?: Type }).widenedType = t;
+}
+
+function collectRangeWidenings(body: Stmt[]): Map<JS.Var<Type>, Type | undefined> {
 	interface OpenTarget { d: JS.Var<Type>; base: 'number' | 'bigint'; range?: T.NumRange; touched: boolean }
 	const open: OpenTarget[] = [];
-	const result = new Map<JS.Var<Type>, Type>();
+	const result = new Map<JS.Var<Type>, Type | undefined>();
 	let loopDepth = 0;
 
 	const findOpen = (name: string) => {
@@ -479,14 +487,19 @@ export function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Ty
 		const r = fn();
 		while (open.length > mark) {
 			const o = open.pop()!;
-			if (o.touched)
-				result.set(o.d, o.range ? T.rangeToType(o.range) : o.base === 'bigint' ? T.BIGINT : T.NUMBER);
+			// An untouched one is recorded as nothing, CLEARING it: a generic instance's copy may carry its template's record.
+			result.set(o.d, o.touched ? o.range ? T.rangeToType(o.range) : o.base === 'bigint' ? T.BIGINT : T.NUMBER : undefined);
 		}
 		return r;
 	}
 	// "Small" means it can't push a value out of i32 range: checking only `Number.isInteger` exempted `i = i + 3000000000`
 	// (a real out-of-i32-range literal), silently overflowing `i`'s wasm local once reassigned.
 	const isSmallIntLit = (x: Expr) => x.type === 'literal' && typeof x.value === 'number' && Number.isInteger(x.value) && x.value >= -0x80000000 && x.value <= 0x7fffffff;
+	// Widened as a declaration widens. A node with no stamp gives no range, which only ever widens further.
+	const rangeOf = (e: Expr) => {
+		const t = checkedTypeOf(e);
+		return t && T.toRange(T.widenLiterals(t));
+	};
 
 	const walker = walkerB(
 		(s, process) => {
@@ -498,7 +511,7 @@ export function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Ty
 					if (s.kind === 'let' || s.kind === 'var')
 						s.declarations.forEach(d => {
 							if (typeof d.name === 'string' && !d.typeAnnotation && d.init) {
-								const seed = T.toRange(typeOf(d.init, scope));
+								const seed = rangeOf(d.init);
 								if (seed)
 									open.push({ d, base: seed.base, range: seed, touched: false });
 							}
@@ -534,9 +547,9 @@ export function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Ty
 					if (!isExempt) {
 						o.touched = true;
 						const r =
-							!op ? (loopDepth > 0 && exprMentionsName(e.target.name, e.value) ? undefined : T.toRange(typeOf(e.value, scope)))
+							!op ? (loopDepth > 0 && exprMentionsName(e.target.name, e.value) ? undefined : rangeOf(e.value))
 						:	op === '??' || loopDepth > 0 ? undefined // every other compound op is self-referential by definition
-						:	T.toRange(typeOf(Binary(op, e.target, e.value), scope));
+						:	rangeOf(e);	// a compound assignment's own stamp is its result's type
 						o.range = r ? T.rangeUnion(o.range, r) : undefined;
 					}
 				}
@@ -3056,6 +3069,8 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 					: T.wrapReturnIfAsync(inferredPredicate(body.length === 1 && body[0].type === 'return' ? body[0].argument : undefined, returnType), inner, async);
 			}
 		}
+		if (stampTypes)
+			stampRangeWidenings(body);
 	} else {
 		// Precise (unwidened): `expected` may itself be a narrow/literal declared return type (rare, but real), so the
 		// assignability check below must see `body`'s exact inferred type, not a pre-widened one -- only the *inference*

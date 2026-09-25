@@ -5,7 +5,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import * as W from '../wasm-codegen';
 import { Literal, Identifier, Binary, Assign, Conditional, Member, hasMod, Module as CModule } from '../common';
-import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf, checkedTypeOf, collectRangeWidenings, isPurePath, assignsToThis, collectHoistedLocals } from './checker';
+import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf, checkedTypeOf, widenedTypeOf, isPurePath, assignsToThis, collectHoistedLocals } from './checker';
 import { Walker, walker, walkerB } from './walker';
 import { makeAsm as makeAsm0 } from '../wasm-codegen';
 import { foldConstants, BuildStateMachine, StateMachine, SuspendBoundary } from './transform';
@@ -271,9 +271,7 @@ class FunctionContext extends W.FunctionContext {
 	// It can't go through a closure struct, since the struct being constructed can't reference itself while it's still being built -- see `emitClosureLiteral`'s `allowSelfCall`.
 	selfCall?:			FuncInfo;
 
-	// Populated once, right after construction, by `collectRangeWidenings` -- a `let`/`var` declarator whose reassignments push its numeric range wider than its own initializer alone gives
-	widenedTypes?:		Map<JS.Var<Type>, Type>;
-	// Populated once by `collectDefinePropertyTargets`: the plain local names (not full scope-aware identity like `widenedTypes`, an accepted simplification)
+	// Populated once by `collectDefinePropertyTargets`: the plain local names (not full scope-aware identity like `widenedTypeOf`'s, an accepted simplification)
 	// ever used as `Object.defineProperty`'s own target later in this same body, so that declarator can allocate its class's own extension subclass instead of the plain one.
 
 	// This function's own top-level statement list (not descending into a nested closure's own body -- the same boundary `ownBoundNames`/`collectFreeVars` use), consulted only by `ensureForwardHolder`.
@@ -5255,7 +5253,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					fnCtx.declareCaptured(name, tsType);
 			}
 			if (Array.isArray(body)) {
-				fnCtx.widenedTypes = collectRangeWidenings(body, fnCtx.scope);
 				fnCtx.ownBody = body;
 			}
 			pending.forEach(st => emitStmt(st, fnCtx));
@@ -7349,7 +7346,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (!d.init) {
 						if (typeof d.name !== 'string')
 							throw `local '${describeBinding(d.name)}' needs an initializer`;
-						emitUninitialized(d.name, d.typeAnnotation ?? ctx.widenedTypes?.get(d) ?? T.ANY, ctx);
+						emitUninitialized(d.name, d.typeAnnotation ?? widenedTypeOf(d) ?? T.ANY, ctx);
 						continue;
 					}
 					if (typeof d.name !== 'string') {
@@ -7371,9 +7368,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 					// No `Array<T>` substitution needed -- `substElemMethods` already monomorphized a method's whole body once, up front, so `d.typeAnnotation` is already concrete here.
 
-					// `ctx.widenedTypes` before `T.literalTypeOf`: a loop-reassigned local's widened range must win over its initializer's narrower literal type,
+					// The widened range before `T.literalTypeOf`: a loop-reassigned local's widened range must win over its initializer's narrower literal type,
 					// or its wasm local gets fixed too tight and a later out-of-range reassignment corrupts it.
-					let tsType = d.typeAnnotation ?? ctx.widenedTypes?.get(d) ?? T.literalTypeOf(d.init);
+					let tsType = d.typeAnnotation ?? widenedTypeOf(d) ?? T.literalTypeOf(d.init);
 					if (!tsType && d.init.type === 'index') {
 						// The real declared element `Type`: `T[]`/`Array<T>` give `T`, but `Uint8Array`/etc resolve (`resolveClassAlias`, before `T.resolve`
 						// expands the alias) to `TypedArray<T>`, whose elements read back as `number` -- a physical-storage tag, not the real TS element type.
@@ -7424,11 +7421,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 					// A `const` takes the PRECISE checked type of its initializer: nothing can reassign it, so a proven range
 					// (`3n`, `5`) is its type and picks the representation. A `let` keeps the widened one -- it must cover
-					// every later assignment, which `collectRangeWidenings` decides.
+					// every later assignment, which the checker's range widening decides (`widenedTypeOf`).
 					// A `const` may take the PRECISE checked type of its initializer, but only where that lands on a scalar: nothing can
 					// reassign it, so a proven range (`3n`, `5`) is its type and picks the representation. Never for a container --
 					// precise types make `[1, 2]` a TUPLE, whose representation is not the widened `number[]`'s, and TS widens those
-					// for a `const` too. A `let` always takes the widened type: `collectRangeWidenings` covers its assignments.
+					// for a `const` too. A `let` always takes the widened type, which covers its assignments.
 					const precise = s.kind === 'const' ? ctx.typeAt(d.init, false) : undefined;
 					tsType ??= precise && W.scalarKind(typeOf(precise)) ? precise : checkerTypeOf(d.init, stmtScope);
 					// Unstamped = synthesized after the check pass, or a generic template's stamp suppressed/stripped.
@@ -8204,7 +8201,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			funcs.set(homeKey(homeModule, name), info);
 			worklist.push(W.withCatchAt(() => {
 				const ctx	= new FunctionContext(name, new Scope(homeScope ?? libGlobal), plainReturn(result, decl.returnType as Type | undefined), undefined, homeModule);
-				ctx.widenedTypes = collectRangeWidenings(decl.body!, ctx.scope);
 				ctx.ownBody = decl.body!;
 				ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
 				emitStmts(decl.body!, ctx);
@@ -8239,7 +8235,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// e.g. async's own result Promise, are each caller's own concern, appended before/after this). `resumeValueType`, when given, overrides a suspend-boundary
 	// declarator's own init-derived type -- needed only for a generator's `const v = yield x;` (see `compileGeneratorFunc`'s own comment on why `checkerTypeOf` can't
 	// be trusted there); an async `await` needs no such override, so `compileAsyncFunc` never passes one.
-	function buildFrameFields(decl: FunctionDecl, params: ResolvedParam[], widenedTypes: Map<JS.Var<Type>, Type>) {
+	function buildFrameFields(decl: FunctionDecl, params: ResolvedParam[]) {
 		const hoisted		= collectHoistedLocals(decl.body!);
 		const localFields	= new Map<string, LocalField>();
 		const frameFields: wasm.FieldType[] = [{ type: 'i32', mut: true }];
@@ -8252,7 +8248,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				continue;	// already a param field -- real JS forbids a body-level redeclaration of a param name anyway
 			if (!d.init && !d.typeAnnotation)
 				throw `local '${localName}' needs an initializer or an explicit type`;
-			const tsType = d.typeAnnotation ?? widenedTypes.get(d) ?? (d.init && T.literalTypeOf(d.init)) ?? checkerTypeOf(d.init!, (stmt as any).scope as Scope ?? libGlobal);
+			const tsType = d.typeAnnotation ?? widenedTypeOf(d) ?? (d.init && T.literalTypeOf(d.init)) ?? checkerTypeOf(d.init!, (stmt as any).scope as Scope ?? libGlobal);
 			const wt = typeOf(tsType);
 			if (!wt || wt === 'void')
 				throw `local '${localName}' has an unsupported type`;
@@ -8265,12 +8261,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// The frame a resumable function keeps between calls: its state, then every local the body declares (params first), then any
 	// field the driver needs (`extra`, at `extraAt`). Hoisted locals take the type `case 'var_decl'` would give them, via the same widenings.
 	function resumableFrame(decl: FunctionDecl, params: ResolvedParam[], extra: wasm.FieldType[] = []) {
-		const widenedTypes	= collectRangeWidenings(decl.body!, libGlobal);
-		const { localFields, frameFields } = buildFrameFields(decl, params, widenedTypes);
+		const { localFields, frameFields } = buildFrameFields(decl, params);
 		const extraAt		= frameFields.push(...extra) - extra.length;
 		// `envBase` as supertype: the frame is stored as a closure's env, whose declared param type is `(ref $envBase)`.
 		const typeIndex		= types.add({ final: true, supertypes: [types.envBase()], type: { kind: 'struct', fields: frameFields } });
-		return { widenedTypes, localFields, typeIndex, extraAt, machine: BuildStateMachine(decl.body!) };
+		return { localFields, typeIndex, extraAt, machine: BuildStateMachine(decl.body!) };
 	}
 	type ResumableFrame = ReturnType<typeof resumableFrame>;
 
@@ -8288,7 +8283,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		fnCtx.closureEnv	= { envLocal: frameLocal, envTypeIndex: frame.typeIndex, fields: frame.localFields };
 		for (const [localName, { tsType }] of frame.localFields)
 			fnCtx.declareCaptured(localName, tsType);
-		fnCtx.widenedTypes	= frame.widenedTypes;
 		const setFrame		= (state: number) => fnCtx.emit(I.local.get(frameLocal.index), I.i32.const(state), I.struct.set(frame.typeIndex, 0));
 		fnCtx.onReturn		= driver.onReturn(setFrame);
 		const sentBindings	= new Map<number, LocalField>();
@@ -9356,7 +9350,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// need not be its own module (a helper `use(h: Holder)` in another file), and then its body could not see its own imports at all -- an
 			// `import * as TS` call inside it read as an unresolved identifier.
 			const ctx		= new FunctionContext(key, new Scope(moduleScopeOf(cls.homeModule) ?? cls.declScope ?? libGlobal), plainReturn(thisWtype), cls, cls.homeModule);
-			ctx.widenedTypes = collectRangeWidenings(ctor.body!, ctx.scope);
 			ctx.ownBody = ctor.body!;
 			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
 			// This constructor supplies `this` directly via its own return value (`ctorReturnsValue`)
@@ -9534,7 +9527,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					},
 				};
 			}
-			ctx.widenedTypes = collectRangeWidenings(decl.body!, ctx.scope);
 			ctx.ownBody = decl.body!;
 			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
 			emitStmts(decl.body!, ctx);
@@ -10140,7 +10132,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	mod.start	= funcIndex;
 	worklist.push(W.withCatch(() => {
 		const ctx	= new FunctionContext('__toplevel', new Scope(libGlobal), plainReturn('void'), undefined);
-		ctx.widenedTypes = collectRangeWidenings(ast.body!, ctx.scope);
 		ctx.ownBody = ast.body!;
 		// Each statement gets its own buffer so a failure discards exactly its partial output: `ctx.emit`
 		// appends, so a half-emitted statement would otherwise corrupt the start function's stack balance.
