@@ -24,21 +24,16 @@ under their module-qualified name (were colliding into a malformed module).
 backend.ts 11,003 → ~10,500 lines. Gates at `70edf4d`: difftest 2227/2234 · 0 disagree · 7 unsupported (the same 7
 as baseline), towasm, checker, four tsconfigs, corpus A/B unchanged.
 
-## IN PROGRESS — interrupted 2026-09-22 (weekly limit), do not lose
+## DONE 2026-09-25: the interrupted resumable unification (`2c4b61a`)
 
-**Unify `compileGeneratorFunc`/`compileAsyncFunc`** (consolidation audit step 3). They are 82% similar copies of
-`compileFunc`'s prelude, and that drift already caused a real bug (`70edf4d`). Status: both read in full, NO edits.
-Plan: extract the genuinely shared machinery -- `resumableFrame(decl, params)` (hoisted-local frame fields, state
-field, `BuildStateMachine`) and `emitResumableBody(...)` (frame wiring into `closureEnv`, `declareCaptured`,
-`widenedTypes`, `setFrame`, the sent-value bindings, the dispatch loop, trailing unreachable) -- leaving each
-DRIVER's own code visible: generator = closure-shaped step returning `IteratorResult`; async = plain step, result
-promise frame field, `.then` trampolines. Fold in the older open item: **`emitResumableDispatch` should own its own
-loop** (needs a `loadState` callback, the read counterpart of `setFrame`). Sent bindings differ (generator: every
-suspend's `resultVar`; async: only real Promise suspensions, coerced from `any`) -- pass a predicate and a writer.
+`resumableFrame`/`emitResumableBody`/`emitFrameInit`/`compileResumableOuter` are shared by generators and async
+functions; `emitResumableDispatch` owns its loop (`loadState`). Proven a pure refactor: the towasm suite's generated
+WAT is byte-identical (213,104 lines). **A WAT A/B over the suite is the check for any refactor that claims no
+behaviour change** -- stronger than difftest agreeing.
 
 ## Queued, user-approved order
 
-1. **`collectRangeWidenings` → the checker** (user moved the function into checker.ts, UNCOMMITTED, 2026-09-25).
+1. **IN PROGRESS: `collectRangeWidenings` → the checker** (user moved the function into checker.ts, `76e1d9c`).
    Split it: the SOUND part (the union of every value assigned) is inference -- the check pass records it on each
    declarator as an inferred field (like `inferredReturn`), NOT as `typeAnnotation` (an annotation is enforced
    against later assignments, and a pseudo-type there forces representation) and NOT as the binding's checking type
@@ -46,7 +41,6 @@ suspend's `resultVar`; async: only real Promise suspensions, coerced from `any`)
    replacing its 7 per-body-kind calls and `ctx.widenedTypes`. The loop-counter EXEMPTION (`i++` keeps the seed
    range -- "accidentally-correct") is unsound as a type: it is a representation bet and stays in the backend.
    Later: bound counters by their loop condition (`i < arr.length`) to make it sound and move it too.
-   **Wait for the user to commit the move** -- never commit their uncommitted hunks inside backend/checker.ts.
 2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`), the largest.
 
 ## Waiting on the user
@@ -115,8 +109,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-HEAD `70edf4d`; UNCOMMITTED user work: the `collectRangeWidenings` move (backend.ts, checker.ts, transform.ts),
-`tsconfig.json`, and a new SCAD parser (`scad_parser.ts`, `test-scad-parser.ts`, memory `tison_scad_port.md`).
+HEAD `2c4b61a`, clean (the user's move `76e1d9c` and SCAD parser `d09208f` are committed).
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
