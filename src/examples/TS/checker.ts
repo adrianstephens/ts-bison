@@ -1216,12 +1216,12 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 								return true;
 							const merged = T.rangeClamp(mr, bound, isUpper, strict);
 							return !merged ? false : T.rangeToType(merged);
-						}, base.value(key) ?? typeOf(target, base, false));
+						}, asRange(base.value(key) ?? typeOf(target, base, false)));
 					};
 
 					return applyBound(
-						applyBound(scope, A, T.toRange(T.resolveOwn(typeOf(B, scope), scope)), upperOnA),
-						B, T.toRange(T.resolveOwn(typeOf(A, scope), scope)), !upperOnA
+						applyBound(scope, A, numericSlot(typeOf(B, scope, false), scope), upperOnA),
+						B, numericSlot(typeOf(A, scope, false), scope), !upperOnA
 					);
 
 				} else if (test.operator === 'instanceof') {
@@ -1350,6 +1350,44 @@ function stampFlow(value: Expr | undefined, type: Type | undefined, scope: Scope
 	const slot = value.type === 'object' ? discriminateContext(type, value, scope) : type;
 	(value as { flowSlot?: FlowSlot }).flowSlot ??= { type: T.stampScope(slot, scope), element };
 }
+
+// A pseudo-type as the range it is, before splitting into union members resolves it to plain `number`.
+const asRange = (t: Type) => {
+	const r = t.type === 'ref' ? T.toRange(t) : undefined;
+	return r ? T.rangeToType(r) : t;
+};
+
+// A non-logical, non-comparison binary operator's result: `+` concatenates a string; interval arithmetic keeps a bounded
+// result bounded (`x + 1` for a range-narrowed `x`); else the operands' `number`/`bigint`.
+function arithmetic(op: JS.binaryOps, lt: Type, rt: Type, scope: Scope): Type {
+	if (op === '+' && (T.isStringLike(lt, scope) || T.isStringLike(rt, scope)))
+		return T.STRING;
+	if (T.isAny(T.resolveOwn(lt, scope)) || T.isAny(T.resolveOwn(rt, scope)))
+		return T.ANY;
+	const lr = T.toRange(T.resolveOwn(lt, scope)), rr = T.toRange(T.resolveOwn(rt, scope));
+	const nr = lr && rr && T.rangeBinOp(op, lr, rr);
+	return nr ? T.rangeToType(nr) : T.isBigint(lt, scope) || T.isBigint(rt, scope) ? T.BIGINT : T.NUMBER;
+}
+
+// A `number`/`bigint` slot's range (a pseudo-type's before it resolves away to `number`).
+const numericSlot = (t: Type, scope: Scope) => T.toRange(t) ?? T.toRange(T.resolveOwn(t, scope));
+
+// What a numeric slot holds after being given a value in range `r`: `r`, or the slot's own range where `r` leaves it (a forced
+// `u32` wraps). `undefined` for a slot that is not numeric, or a value with no range.
+function numericFlow(declared: Type, r: T.NumRange | undefined, scope: Scope): Type | undefined {
+	const slot = numericSlot(declared, scope);
+	if (!slot || !r || r.base !== slot.base)
+		return undefined;
+	const inside = (!slot.integer || r.integer) && (slot.min === undefined || (r.min !== undefined && r.min >= slot.min)) && (slot.max === undefined || (r.max !== undefined && r.max <= slot.max));
+	return T.rangeToType(inside ? r : slot);
+}
+
+// `before` stepped by `by` (`+=`, `-=`, `++`, `x = x + a`), which by the user's rule never overflows its machine int.
+function steppedRange(before: Type, op: '+' | '-', by: T.NumRange | undefined): T.NumRange | undefined {
+	const old = T.toRange(before);
+	return old && by && T.rangeStep(old, op === '-' ? T.rangeUnOp('-', by)! : by);
+}
+const unitRange = (base: T.NumRange['base']): T.NumRange => ({ base, min: base === 'bigint' ? 1n : 1, max: base === 'bigint' ? 1n : 1, integer: true });
 
 // `checkAssignable` for a real flow: the value's node carries the slot it flows into.
 function checkFlow(value: Expr | undefined, src: Type, dst: Type, scope: Scope, pos: Location, dstScope: Scope, err: Err): boolean {
@@ -1540,6 +1578,10 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 		// now baked in the interface as declared SO FAR, before a later block merged into it (lib.es2020.intl's `PluralRulesConstructor`).
 		// Otherwise its own `declScope` wins over the ambient `scope`, resolved now, before a generic ref's own type args get lost.
 		const bareRef = typeAnnotation?.type === 'ref' && !typeAnnotation.typeArgs;
+		// An annotated initializer is already checked (`checkStmt`'s `var_decl`): typed again only for its range, reporting nothing.
+		// The annotation's written shape (not resolved: that must wait for its scope stamp below).
+		const precise = d.init && !isEmptyArrayLiteral(d.init) && (!typeAnnotation || T.toRange(typeAnnotation))
+			? typeOf(d.init, scope, false, typeAnnotation, undefined, typeAnnotation ? undefined : err, stamp && !typeAnnotation) : undefined;
 		scope.addValue(d.name, bareRef && !d.init && !stopAtPseudoType ? T.stampScope(typeAnnotation, scope)
 			: bareRef && typeAnnotation.declScope ? T.resolve(typeAnnotation.declScope as Scope, typeAnnotation, undefined, stopAtPseudoType)
 			// Stamped before resolving: `resolve` is shallow, so a ref NESTED in the annotation (`Type[]`, `Box<Type>`,
@@ -1547,7 +1589,11 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 			// value -- silently binding to a same-named type in an IMPORTING module. Only a bare ref was stamped before.
 			: typeAnnotation ? T.resolve(scope, T.stampScope(typeAnnotation, scope), undefined, stopAtPseudoType)
 			: isEmptyArrayLiteral(d.init) ? AUTO_ARRAY
-			: d.init ? T.widenNullish(typeOf(d.init, scope, widen, undefined, undefined, err, stamp), scope) : T.ANY);
+			: d.init ? T.widenNullish(widen ? T.widenLiterals(precise!) : precise!, scope) : T.ANY);
+		// A numeric `let`'s flow starts at its initializer's range: its declared type stays the widened `number`.
+		const flow = widen && precise && (err || scope.isQuiet()) && numericFlow(scope.declared(d.name)!, T.toRange(precise), scope);
+		if (flow)
+			scope.addNarrowing(d.name, flow);
 		// TS 4.4 aliased conditions: a `const`'s initializer stays true for its whole lifetime, so narrowing the const
 		// also narrows through what its initializer itself would narrow (`narrow()`'s `case 'identifier'` reads this).
 		if (!widen && d.init)
@@ -1905,6 +1951,17 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 	// this a safe no-op for anything a real check pass already stamped.
 	T.stampScope(result, scope);
 	return widen ? T.widenLiterals(result) : result;
+
+	// `++`/`--` leave the operand stepped (never overflowing its machine int, by the user's rule), and the flow keeps that range.
+	function stepOperand(operand: Expr, argT: Type, op: '++' | '--'): Type | undefined {
+		const old	= T.toRange(argT) ?? T.toRange(T.resolveOwn(argT, scope));
+		const unit	= old && unitRange(old.base);
+		const next	= old && unit && T.rangeStep(old, op === '++' ? unit : T.rangeUnOp('-', unit)!);
+		const key	= T.pathKey(operand);
+		if (key && (err || scope.isQuiet()))
+			scope.addNarrowing(key, next ? T.rangeToType(next) : T.widenLiterals(argT));
+		return next && T.rangeToType(next);
+	}
 
 	function recurse(e: Expr, expected?: Type): Type {
 		let byExpected = recurseCache.get(e);
@@ -2574,10 +2631,13 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					case 'void':	return T.UNDEFINED;
 					case 'delete':	return T.BOOLEAN;
 				}
+				const stepped = (e.operator === '++' || e.operator === '--') && stepOperand(e.operand, argT, e.operator);
+				if (stepped)
+					return stepped;
 				const r = T.resolveOwn(argT, scope);
 				if (T.isAny(r))
 					return T.ANY;
-				const nr = T.toRange(r);
+				const nr = T.toRange(argT) ?? T.toRange(r);
 				if (nr)
 					return T.rangeToType(T.rangeUnOp(e.operator, nr)!);
 				switch (e.operator) {
@@ -2602,6 +2662,9 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				}
 				if (err && !T.isNumberLike(argT, scope))
 					err(SEVERITY.ERROR, pos)`Operand of '${e.operator}' must be numeric, got '${show().type(argT)}' in '${show().expression(e)}'`;
+				// The value is the operand's OLD one.
+				if ((e.operator === '++' || e.operator === '--') && stepOperand(e.operand, argT, e.operator))
+					return argT;
 				return T.isAny(T.resolveOwn(argT, scope)) ? T.ANY : T.isBigint(argT, scope) ? T.BIGINT : T.NUMBER;
 			}
 
@@ -2611,6 +2674,9 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 			case 'assign': {
 				markAssignmentTargets(e.target);
 				let lt = recurse(e.target);
+				// What the slot held: its flow value (a target reads as its declared type, which a path's narrowing is not).
+				const path		= T.pathKey(e.target);
+				const before	= (path && scope.value(path)) || lt;
 				// An assignment target's own type contextually types the value being written -- the same
 				// `expected` channel a generic call already solves its type params from, and the only thing a
 				// bare `new C` on the right has to go on (`scope.cache ??= new WeakMap`). Nullish members are
@@ -2618,6 +2684,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// anything: an `undefined` right side doesn't need a contextual type, and the assignability
 				// check below still judges against the full declared `lt`.
 				const rt = recurse(e.value, e.target.type === 'array' || e.target.type === 'object' ? undefined : T.nonNullable(lt, scope));
+				const compound = e.operator && !LOGICAL_OPS.has(e.operator) ? arithmetic(e.operator, before, rt, scope) : undefined;
 				// Assignments are judged against the declaration-site type, not any active narrowing -- a dotted target goes through
 				// `lookupMember` on the object's own type, not `typeOf` (which would consult the narrowings map instead).
 				// A destructuring target (`e.target.type` 'object'/'array', reusing the literal AST shape) has no dedicated pattern
@@ -2640,7 +2707,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						getter	= written !== read ? read : undefined;
 					};
 					if (e.target.type === 'identifier') {
-						lt = scope.declared(e.target.name) || lt;
+						// Never the flow's narrowing: a name with no declaration in view (a `for`'s `var`, not yet hoisted) is `any`.
+						lt = scope.declared(e.target.name) ?? T.ANY;
 					} else if (e.target.type === 'member') {
 						const objT = recurse(e.target.object);
 						// A property assigned to a function declaration, or a `const` holding a function expression, is DECLARED by that
@@ -2675,12 +2743,20 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 							// Not an expando: its type is the union of ALL its assignments (not collected yet), so one of them is too narrow.
 							const key = T.pathKey(e.target);
 							if (key && !expando)
-								// Always widens for the narrowed-forward type, regardless of this call's own `widen` (a side effect
-								// on `scope`, not part of the return value) -- matches plain JS assignment semantics: `x = 5` narrows
-								// `x` to `number` from here on, not literal `5`, whether or not *this* expression's own answer is widened.
-								scope.addNarrowing(key, getter && !T.isAssignable(rt, getter, scope) ? getter : T.isAny(lt) && isEmptyArrayLiteral(e.value) ? AUTO_ARRAY : T.widenLiterals(rt));
+								// Widened, whatever this call's own `widen` -- `x = "a"` narrows `x` to `string` from here on -- except a numeric
+								// slot's range, which the flow keeps precise (`x = x + 1` is a step: see `steppedRange`).
+								scope.addNarrowing(key, getter && !T.isAssignable(rt, getter, scope) ? getter : T.isAny(lt) && isEmptyArrayLiteral(e.value) ? AUTO_ARRAY
+									: numericFlow(lt, e.value.type === 'binary' && (e.value.operator === '+' || e.value.operator === '-') && T.pathKey(e.value.left) === key
+										? steppedRange(before, e.value.operator, T.toRange(recurse(e.value.right))) : T.toRange(rt), scope) ?? T.widenLiterals(rt));
 						}
-					} else if (e.operator === '??' || e.operator === '||' || e.operator === '&&') {
+					} else if (e.operator !== '??' && e.operator !== '||' && e.operator !== '&&') {
+						// A compound operator leaves the slot holding its result: a step's range for `+=`/`-=`, else the operator's.
+						const key = T.pathKey(e.target);
+						if (key && !expando) {
+							const old = T.toRange(before), by = T.toRange(rt);
+							scope.addNarrowing(key, numericFlow(lt, e.operator === '+' || e.operator === '-' ? steppedRange(before, e.operator, by) : old && by && T.rangeBinOp(e.operator, old, by), scope) ?? T.widenLiterals(compound!));
+						}
+					} else {
 						const key = T.pathKey(e.target);
 						if (key) {
 							// `x ??= y` leaves x holding its non-nullish members or y (and likewise for ||= / &&=)
@@ -2693,7 +2769,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						}
 					}
 				}
-				return rt;
+				// A compound assignment's value is its operator's result, not the right-hand side.
+				return compound ?? rt;
 			}
 
 			case 'binary': {
@@ -2719,32 +2796,15 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				const rt = recurse(e.right);
 				if (COMPARISON_OPS.has(e.operator))
 					return T.BOOLEAN;
-
-				if (e.operator === '+') {
-					if (T.isStringLike(lt, scope) || T.isStringLike(rt, scope))
-						return T.STRING;
-					if (T.isAny(T.resolveOwn(lt, scope)) || T.isAny(T.resolveOwn(rt, scope)))
-						return T.ANY;		// could be string concatenation
-				}
-				if (err) {
+				const result = arithmetic(e.operator, lt, rt, scope);
+				// A `+` that may concatenate takes any operand.
+				if (err && !(e.operator === '+' && (result === T.STRING || result === T.ANY))) {
 					if (!T.isNumberLike(lt, scope))
 						err(SEVERITY.ERROR, pos)`Operand of '${e.operator}' must be numeric, got '${show().type(lt)}' in '${show().expression(e.left)}'`;
 					if (!T.isNumberLike(rt, scope))
 						err(SEVERITY.ERROR, pos)`Operand of '${e.operator}' must be numeric, got '${show().type(rt)}' in '${show().expression(e.right)}'`;
 				}
-				if (T.isAny(T.resolveOwn(lt, scope)) || T.isAny(T.resolveOwn(rt, scope)))
-					return T.ANY;
-
-				// Interval arithmetic keeps a bounded result bounded (`x + 1` for a range-narrowed `x`), instead of always
-				// collapsing back to the base `number`/`bigint` -- falls through to the old plain-type result whenever
-				// either operand isn't numeric-range-shaped, or the operator isn't one of these four.
-				const lr = T.toRange(T.resolveOwn(lt, scope)), rr = T.toRange(T.resolveOwn(rt, scope));
-				if (lr && rr ) {
-					const nr = T.rangeBinOp(e.operator, lr, rr);
-					if (nr)
-						return T.rangeToType(nr);
-				}
-				return T.isBigint(lt, scope) || T.isBigint(rt, scope) ? T.BIGINT : T.NUMBER;
+				return result;
 			}
 
 			case 'conditional': {
@@ -3102,7 +3162,9 @@ export function checkHoisted(stmts: Stmt[], scope: Scope, err?: Err) {
 }
 // An imported module, which `exportScope` only hoists: checked as an entry file is, reports discarded. A walk without `err` is a
 // QUERY, and skips side effects codegen reads (flow stamps, assignment narrowings).
-export const checkImported = (stmts: Stmt[], scope: Scope) => checkHoisted(stmts, scope, () => () => {});
+// A check whose reports are discarded: unlike a query (no `err`), it still narrows.
+export const MUTED: Err = () => () => {};
+export const checkImported = (stmts: Stmt[], scope: Scope) => checkHoisted(stmts, scope, MUTED);
 
 // An index read is possibly-absent exactly when the program TESTS it: `a[i]` is typed `T` -- by TS and by
 // this checker alike -- yet JS really does answer `undefined` past the end, so the test is the only evidence
@@ -3145,7 +3207,7 @@ export function markAbsenceTests(stmts: Stmt[]): void {
 			(read as { testedForAbsence?: boolean }).testedForAbsence = true;
 }
 
-export function checkBlock(stmts: Stmt[], scope: Scope, typeOf = typeOf1(), checkStmt: checkStmt = checkStmt1()): Scope | undefined {
+export function checkBlock(stmts: Stmt[], scope: Scope, typeOf = typeOf1(MUTED), checkStmt: checkStmt = checkStmt1(MUTED)): Scope | undefined {
 	hoist(stmts, scope);
 	return checkStatements(stmts, scope, typeOf, checkStmt);
 }
@@ -3365,9 +3427,26 @@ function joinFlow(base: Scope, outs: (Scope | undefined)[]): Scope | undefined {
 	for (const name of names) {
 		const ts = live.map(o => o.value(name));
 		if (ts.every(t => !!t))
-			joined.addNarrowing(name, T.combineTypes(ts));
+			joined.addNarrowing(name, joinTypes(base.declared(name), ts, base));
 	}
 	return joined;
+}
+
+// Values meeting at a merge. A numeric slot's ranges merge into one range: a union of literals would grow with every iteration.
+function joinTypes(declared: Type | undefined, ts: Type[], scope: Scope): Type {
+	const slot	= declared && numericSlot(declared, scope);
+	const rs	= ts.map(t => T.toRange(t));
+	return slot && rs.every(r => r?.base === slot.base) ? T.rangeToType(rs.reduce((a, b) => a && b && T.rangeUnion(a, b))!) : T.combineTypes(ts);
+}
+
+// `next` with each numeric range still moving since `prev` widened to the next machine limit (`rangeWiden`), so a head settles.
+function widenFlow(base: Scope, prev: Scope, next: Scope): Scope {
+	const out = new Scope(base);
+	for (const n of next.outerNarrowings(base)) {
+		const a = T.toRange(prev.value(n)), b = T.toRange(next.value(n));
+		out.addNarrowing(n, a && b && a.base === b.base ? T.rangeToType(T.rangeWiden(a, b)) : next.value(n)!);
+	}
+	return out;
 }
 
 // Whether two flows descended from `base` hold the same type for every name either narrowed.
@@ -3478,8 +3557,10 @@ function checkLoop(stmt: LoopStmt, scope: Scope, labels: string[], typeOf: typeO
 		return joinFlow(scope, walk(entry, scope.isQuiet()).exits);
 	let head = entry;
 	let last = walk(head, true);
+	let widened = false;
 	for (let i = 0; ; i++) {
-		const next = joinFlow(entry, [entry, ...last.back])!;
+		const joined	= joinFlow(entry, [entry, ...last.back])!;
+		const next		= widenFlow(entry, head, joined);
 		if (sameFlow(entry, next, head))
 			break;
 		if (i === LOOP_ITERATIONS) {
@@ -3487,6 +3568,16 @@ function checkLoop(stmt: LoopStmt, scope: Scope, labels: string[], typeOf: typeO
 			last = walk(head, true);
 			break;
 		}
+		widened ||= !sameFlow(entry, next, joined);
+		head = next;
+		last = walk(head, true);
+	}
+	// Widening overshoots. Stepping down from a settled head (each step still covers every back edge) recovers the bound a test
+	// gives: `i < a.length` caps `i` at the length's range, not at the machine limit widening jumped to.
+	for (let i = 0; widened && i < 2; i++) {
+		const next = joinFlow(entry, [entry, ...last.back])!;
+		if (sameFlow(entry, next, head))
+			break;
 		head = next;
 		last = walk(head, true);
 	}

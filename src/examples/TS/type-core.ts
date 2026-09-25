@@ -395,6 +395,29 @@ export function rangeBinOp(op: JS.binaryOps, a: NumRange, b: NumRange): NumRange
 	}
 }
 
+// The machine-int limits a counter may sit in: i32, then i64.
+const machineLimits = (base: NumRange['base']): [number | bigint, number | bigint][] => base === 'bigint'
+	? [[-(2n ** 31n), 2n ** 31n - 1n], [-(2n ** 63n), 2n ** 63n - 1n]]
+	: [[-(2 ** 31), 2 ** 31 - 1], [-(2 ** 63), 2 ** 63 - 1]];
+const withinLimit = (r: NumRange, [lo, hi]: [number | bigint, number | bigint]) => r.min !== undefined && r.max !== undefined && r.min >= lo && r.max <= hi;
+
+// `r + delta` for a step (`++`, `+= a`, `-= a`): by the user's rule it never overflows the machine int both `r` and `delta` fit,
+// so a bound crossing that limit stops at it.
+export function rangeStep(r: NumRange, delta: NumRange): NumRange | undefined {
+	const sum	= rangeBinOp('+', r, delta);
+	const limit	= r.integer && delta.integer ? machineLimits(r.base).find(l => withinLimit(r, l) && withinLimit(delta, l)) : undefined;
+	return sum && limit ? { ...sum, min: sum.min! < limit[0] ? limit[0] : sum.min, max: sum.max! > limit[1] ? limit[1] : sum.max } : sum;
+}
+
+// A loop head's range `next` against the previous head's `prev`: a bound still moving jumps to the next machine limit, else to
+// unbounded, so iteration terminates. Integer ranges only have limits worth stopping at.
+export function rangeWiden(prev: NumRange, next: NumRange): NumRange {
+	const limits	= next.integer ? machineLimits(next.base) : [];
+	const up		= (p?: number | bigint, n?: number | bigint) => p === undefined || n === undefined || n <= p ? n : limits.find(([, hi]) => n <= hi)?.[1];
+	const down		= (p?: number | bigint, n?: number | bigint) => p === undefined || n === undefined || n >= p ? n : limits.find(([lo]) => n >= lo)?.[0];
+	return { ...next, min: down(prev.min, next.min), max: up(prev.max, next.max) };
+}
+
 // ===================================================================
 //  Building unions and intersections
 // ===================================================================
@@ -436,6 +459,16 @@ export function combineTypes(types: Type[]): Type {
 		for (let i = unique.length; i--; )
 			if (redundant(unique[i]))
 				unique.splice(i, 1);
+	}
+	// One base's intervals are their hull, as a flow join merges them: a representation holds one range, not a union of them.
+	// A degenerate range is a literal (`1 | 0` stays that) and stays apart.
+	for (const base of ['number', 'bigint'] as const) {
+		const at = unique.flatMap((t, i) => t.type === 'range' && t.base === base && !t.frozen && t.min !== t.max ? [i] : []);
+		if (at.length > 1) {
+			unique[at[0]] = rangeToType(at.map(i => toRange(unique[i])!).reduce((a, b) => rangeUnion(a, b)!));
+			for (const i of at.slice(1).reverse())
+				unique.splice(i, 1);
+		}
 	}
 	// TS's union reduction: `any` absorbs every member, `unknown` every member but `any`.
 	return	unique.some(t => isRef(t, 'any')) ? ANY

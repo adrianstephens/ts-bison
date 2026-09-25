@@ -106,6 +106,13 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a break carries its flow out', 'declare const c: boolean; let n: string | undefined; for (;;) { n = "a"; if (c) break; } const q: string = n;', []],
 	['a try body may be cut short', 'declare const c: boolean; let x: string | undefined; x = "a"; try { x = undefined; } catch {} const q: string = x;', ['is not assignable']],
 	['a switch clause falls out', 'declare const c: number; let x: string | undefined; x = "a"; switch (c) { case 1: x = undefined; } const q: string = x;', ['is not assignable']],
+	// a numeric `let`'s flow carries a range: a loop head widens to a machine limit, then its test bounds it again
+	['a loop exit knows its counter', 'let i = 0; for (; i < 3; i++) {} let q = ""; q = i;', ["Type '3' is not assignable to type 'string'"]],
+	['a countdown ends in range', 'let m = 10; while (m > 0) m -= 2; let q = ""; q = m;', ["Type 'number[-1..0] (int)' is not assignable"]],
+	['++ never overflows its i32 (the user\'s rule)', 'declare const c: boolean; let k = 0; while (c) k++; let q = ""; q = k;', ["Type 'number[0..2147483647] (int)' is not assignable"]],
+	['a compound assignment narrows to its result', 'let x = 2; x *= 3; let q = ""; q = x;', ["Type '6' is not assignable"]],
+	['++ on a string path is still an error', 'declare let e: { h: string }; e.h = "a"; e.h += 1; e.h++;', ["Operand of '++' must be numeric, got 'string'"]],
+	['an assignment is judged by the declaration, not an undeclared name\'s flow', 'for (var i = 0; i < 10; i++) {} for (i = 0; i < 10; i++) {} i = 0;', []],
 	['exhaustive switch narrows after',	'declare function assertNever(x: never): never; function f(x: 1 | 2) { switch (x) { case 1: return "a"; case 2: return "b"; } return assertNever(x); }', []],
 	['switch that breaks does not',		'declare function assertNever(x: never): never; function f(x: 1 | 2) { switch (x) { case 1: break; case 2: return "b"; } return assertNever(x); }', ["Argument of type '1' is not assignable to parameter 'x: never'"]],
 	['string enum members are strings', 'enum C { Y = "yes", N = "no" } function f(a: C.Y, b: C.Y | C.N) { const s: string = a + b; }', []],
