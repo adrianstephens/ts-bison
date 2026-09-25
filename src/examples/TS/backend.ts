@@ -5450,9 +5450,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `++`/`--`'s step on the value on the stack: a number's is 1, a bigint's `1n` (its own `add`/`sub`), and a boxed `any` -- a
 	// `number | bigint` -- takes whichever its value is, as JS decides at run time, told apart as `typeof` tells them.
 	function emitStep(wtype: W.Type, t: Type, method: 'add' | 'sub', ctx: FunctionContext): void {
-		if (wtype === 'i32' || wtype === 'f64')
-			return void ctx.emit(I[wtype].const(1), I[wtype][method]);
-		if (wtype === 'i64')
+		const machine = typeof wtype === 'string' && wtype !== 'void' ? toValType(wtype) : undefined;
+		if (machine === 'i32' || machine === 'f32' || machine === 'f64')
+			return void ctx.emit(I[machine].const(1), I[machine][method]);
+		if (machine === 'i64')
 			return void ctx.emit(I.i64.const(1n), I.i64[method]);
 		const big = builtinTypeOwner('bigint')!;
 		if (T.typeofName(t, ctx.scope) === 'bigint')

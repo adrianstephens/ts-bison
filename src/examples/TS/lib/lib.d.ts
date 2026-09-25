@@ -236,7 +236,7 @@ declare var BigInt: {
 //-----------------------------------------------------------------------------
 
 interface String {
-	readonly length: number;
+	readonly length: u32;
 
 	toString(): string;
 	charAt(pos: number): string;
@@ -329,7 +329,7 @@ declare var RegExp: RegExpConstructor;
 // `RawArray`'s own methods.
 declare class RawArray<T> {
 	constructor(n: number);
-	readonly length: number;
+	readonly length: u32;
 	[i: number]: T;
 	copyFrom(dstStart: number, src: RawArray<T>, srcStart: number, len: number): void;
 	fillWith(start: number, val: T, len: number): void;
@@ -337,7 +337,7 @@ declare class RawArray<T> {
 
 interface Array<T> {
 	[i: number]: T;
-	length: number;
+	get length(): u32; set length(n: number);
 
 	grow(n: i32): i32;
 	toString(): string;
@@ -388,12 +388,12 @@ interface ArrayConstructor {
 declare var Array: ArrayConstructor;
 
 interface ArrayLike<T> {
-	readonly length: number;
+	readonly length: u32;
 	readonly [n: number]: T;
 }
 
 interface ConcatArray<T> {
-	readonly length: number;
+	readonly length: u32;
 	readonly [n: number]: T;
 	join(separator?: string): string;
 	slice(start?: number, end?: number): T[];
@@ -402,7 +402,7 @@ interface ConcatArray<T> {
 // As TS's: the non-mutating part of `Array`. Physically every readonly array IS an `Array` (`READONLY_ALIAS`);
 // without this declaration a `readonly T[]` was an unknown name, assignable to anything (`undefined` included).
 interface ReadonlyArray<T> {
-	readonly length: number;
+	readonly length: u32;
 	readonly [n: number]: T;
 	toString(): string;
 	toLocaleString(): string;
@@ -465,9 +465,9 @@ interface ArrayBuffer {
 interface TypedArray<T> {
 	readonly BYTES_PER_ELEMENT: number;
 	/*readonly*/ buffer: ArrayBuffer;
-	/*readonly*/ byteOffset: number;
-	/*readonly*/ byteLength: number;
-	/*readonly*/ length: number;
+	readonly byteOffset: u32;
+	readonly byteLength: u32;
+	readonly length: u32;
 //	[i: i32]: number;
 
 	copyWithin(target: number, start: number, end?: number): this;

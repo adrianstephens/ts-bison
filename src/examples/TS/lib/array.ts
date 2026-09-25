@@ -10,7 +10,7 @@
 export class RawArray<T> {
 	[i: number]: T;
 
-	get length(): number		{ return __asm<[], u32>('array.len')(); }
+	get length(): u32			{ return __asm<[], u32>('array.len')(); }
 	__get(i: i32): T			{ return __asm<[i32], T>('array.get $this')(i); }
 	__set(i: i32, v: T): void	{ return __asm<[i32, T], void>('array.set $this')(i, v); }
 
@@ -43,7 +43,7 @@ export class Array<T> extends ArrayBase {
 	// Nothing here reassigns `this`, so `Array` no longer needs `assignsToThis`/`reassignsThis` at all.
 	private data: RawArray<T>;
 
-	get length(): number		{ return this.data.length; }
+	get length(): u32			{ return this.data.length; }
 	// Truncates, or grows with the element's default -- the holes `new Array(n)` already models that way.
 	set length(n: number) {
 		const result = new RawArray<T>(n);

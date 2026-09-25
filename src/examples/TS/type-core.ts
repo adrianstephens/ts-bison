@@ -198,7 +198,7 @@ function widen(t: Type, keepBoolean: boolean, ignoreFrozen: boolean, shallow: bo
 		:	t.type === 'union' ? combineTypes(t.types.map(m => widenLiterals(m, keepBoolean, ignoreFrozen, shallow)))
 		:	shallow ? t
 		:	t.type === 'array' ? TS.ArrayType(widenLiterals(t.element, keepBoolean, ignoreFrozen), t.readonly)
-		:	t.type === 'object' ? TS.ObjectType(t.members.map(m => m.type === 'property' ? TS.TypeProperty(m.key, widenLiterals(m.typeAnnotation, keepBoolean, ignoreFrozen), m.modifiers) : m))
+		:	t.type === 'object' ? TS.ObjectType(t.members.map(m => m.type === 'property' ? TS.TypeProperty(m.key, widenLiterals(m.typeAnnotation, keepBoolean, ignoreFrozen), m.modifiers, m.writeType) : m))
 		:	t;
 }
 
@@ -221,9 +221,22 @@ export function freeze(t: Type): Type {
 // `integer` is always true for `bigint` (every bigint value already is one).
 export interface NumRange { base: 'number' | 'bigint'; min?: number | bigint; max?: number | bigint; integer: boolean }
 
+const intRange = (min: number, max: number): NumRange => ({ base: 'number', min, max, integer: true });
+// What a value in a pseudo-type's slot can hold: the slot's representation wraps it there.
+const PSEUDO_RANGES = new Map<string, NumRange>([
+	['i8', intRange(-0x80, 0x7f)],			['u8', intRange(0, 0xff)],
+	['i16', intRange(-0x8000, 0x7fff)],		['u16', intRange(0, 0xffff)],
+	['i32', intRange(-0x80000000, 0x7fffffff)],	['u32', intRange(0, 0xffffffff)],
+	['i64', intRange(-(2 ** 63), 2 ** 63)],	['u64', intRange(0, 2 ** 64)],
+	['f32', { base: 'number', integer: false }],	['f64', { base: 'number', integer: false }],
+]);
+
 // Reduces any resolved numeric-ish `Type` to a `NumRange`, or `undefined` if `t` isn't one at all.
 export function toRange(t?: Type): NumRange | undefined {
 	if (t) {
+		const pseudo = t.type === 'ref' && !t.typeArgs && PSEUDO_RANGES.get(t.name);
+		if (pseudo)
+			return { ...pseudo };
 		if (t.type === 'range')
 			return { base: t.base, min: t.min, max: t.max, integer: t.base === 'bigint' || !!t.integer };
 		if (t.type === 'literal' && typeof t.value === 'number')
@@ -2599,6 +2612,20 @@ function matchInfer(pattern: Type, actual: Type, scope: Scope, out: Map<string, 
 // TS's choice among a type parameter's candidates: covariant ones if any -- the object/array-literal ones first pooled into one
 // union (`unionObjectAndArrayLiteralCandidates`), then literals of one primitive UNION, otherwise the leftmost candidate every
 // later one is a supertype of (`getSupertypeOrUnion`); else the contravariant ones' common subtype.
+// An inferred type argument is a TS type: a pseudo-type forces its representation only where it is written, so a candidate's is `number`.
+// Identity-preserving where nothing changes: inference recognises its literal candidates by identity.
+function unforced(t: Type): Type {
+	if (t.type === 'union') {
+		const ms = t.types.map(unforced);
+		return ms.some((m, i) => m !== t.types[i]) ? combineTypes(ms) : t;
+	}
+	if (t.type === 'array') {
+		const e = unforced(t.element);
+		return e !== t.element ? TS.ArrayType(e, t.readonly) : t;
+	}
+	return t.type === 'ref' && !t.typeArgs && WASM_PSEUDO_TYPES.has(t.name) ? NUMBER : t;
+}
+
 export function chooseInference(co: Type[], contra: Type[], scope: Scope, fromLiteral: (t: Type) => boolean = () => false): Type | undefined {
 	const literals = co.filter(fromLiteral);
 	if (literals.length > 1)
@@ -2680,7 +2707,7 @@ export class Inference {
 		const fixed = this.fixed.get(name);
 		if (fixed)
 			return fixed;
-		const co		= this.co.get(name) ?? [], contra = this.contra.get(name) ?? [];
+		const co		= (this.co.get(name) ?? []).map(unforced), contra = this.contra.get(name) ?? [];
 		const covariant	= co.length ? chooseInference(co, [], this.scope, t => this.literal.has(t)) : undefined;
 		if (!covariant || !contra.length)
 			return covariant ?? chooseInference([], contra, this.scope);

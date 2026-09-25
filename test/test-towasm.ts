@@ -1326,6 +1326,34 @@ async function main() {
 	}
 
 	{
+		// `.length` reads as the `u32` it is, and writes as a `number` (an accessor pair). The `u32` must not leak into an
+		// inferred type argument -- a `u32[]` would truncate `3.5` and wrap `-2` -- and a local holding one steps with `--`.
+		const { inferredStaysNumber, u32Countdown, lengthWrite } = await compile(`
+			export function inferredStaysNumber(): number {
+				const lens = ["a", "bb"].map(x => x.length);
+				lens.push(3.5);
+				lens[0] = -2;
+				return lens[2] + lens[0];
+			}
+			export function u32Countdown(): number {
+				const a = [1, 2, 3], b = [4];
+				let i = a.length > b.length ? a.length : b.length, n = 0;
+				while (i--)
+					n += a[i];
+				return n;
+			}
+			export function lengthWrite(): number {
+				const a = [1, 2, 3];
+				a.length = 1;
+				return a.length;
+			}
+		`);
+		check("inferredStaysNumber() (a u32 read infers number[], not u32[])", inferredStaysNumber(), 1.5);
+		check("u32Countdown() (-- on a u32 local)", u32Countdown(), 6);
+		check("lengthWrite() (length's setter takes a number)", lengthWrite(), 1);
+	}
+
+	{
 		// `String.split` was declared `string | RegExp` in lib.d.ts but only the RegExp half was ever
 		// implemented, so a string separator type-checked and then failed codegen trying to convert the
 		// string to a `RegExp`. The two degenerate cases are the ones worth pinning: an empty separator

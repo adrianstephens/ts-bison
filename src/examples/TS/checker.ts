@@ -2198,9 +2198,6 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// header comment) shape: `T.resolve` doesn't flatten an intersection, so a resolved check here
 				// would never match at all, same reason `i32`/`u8`/etc are checked by name before resolving.
 				if (T.isRefOf(objT, TYPED_ARRAY_RANGES) && !objT.typeArgs) {
-					// Bounded, not bare `number` -- a loop comparing against these should stay `i32` in backend.ts rather than promoting to `f64`
-					if (e.property === 'length' || e.property === 'byteOffset' || e.property === 'byteLength')
-						return TS.RangeType('number', 0, 0x7fffffff, true);
 					if (e.property === 'buffer')
 						return TS.RefType('ArrayBuffer');
 				}

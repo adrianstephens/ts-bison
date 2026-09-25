@@ -152,12 +152,8 @@ function withReturnType(t: Type | undefined, ret: Type): Type | undefined {
 	return undefined;
 }
 
-// The members of an array, tuple or string this checker models more precisely than `interface Array<T>`/`String` declare.
-// `length` is bounded (see `arrayMethodReturn`) on a tuple or string only: a real array's is writable (`a.length = 0`), so
-// it must stay assignable from a general `number` -- narrowing it too regressed 7 corpus files.
+// The members of an array or tuple this checker models more precisely than `interface Array<T>` declares.
 function refinedMember(t: Type, prop: string, scope: Scope, depth: number): Type | undefined {
-	if (prop === 'length')
-		return t.type === 'tuple' || isString(t) ? TS.RangeType('number', 0, 0x7fffffff, true) : t.type === 'array' ? NUMBER : undefined;
 	if (t.type !== 'array' && t.type !== 'tuple')
 		return undefined;
 	const elem	= t.type === 'array' ? t.element : combineTypes(elementTypes(t, scope));

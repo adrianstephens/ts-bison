@@ -46,7 +46,7 @@ export function stringTemplate(strings: string[], ...values: any[]): string {
 }
 
 export class String {
-	get length(): number { return __asm<[], u32>('array.len')(); }
+	get length(): u32 { return __asm<[], u32>('array.len')(); }
 
 	// @ts-expect-error - tison extension: multiple constructor implementations
 	constructor() {
