@@ -89,7 +89,8 @@ stays the representation (`backToDeclaredMembers`). Each gap a stamp read expose
 - `ensureUnionFieldDispatch` was cached without its result type, which is the CALL SITE's: a non-null site's
   dispatcher served a nullable one and trapped.
 Lesson: a stamp read that falls back to the declared type hides a missing stamp. The survey caught the one the suites
-didn't -- run it per commit while switching reads over.
+didn't -- so run it after a change to how the backend READS types. Occasionally, never as a per-commit gate: the user's
+call (it is slow and causes friction), see [[tison-session-handoff]].
 
 **Next:** delete `stmtScope`/`inNarrowed`/`typeScope` (5 `inNarrowed`, 7 narrowing-scope `checkerTypeOf`s, 77 `typeScope`
 uses that only resolve type names) and the per-statement `stmtScope` update in `emitStmt`.
