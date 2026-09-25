@@ -142,31 +142,6 @@ export function foldConstants<T extends Expr>(e: T) {
 // State-machine flattening (generators/async functions)
 //-----------------------------------------------------------------------------
 
-// Every plain-identifier local a generator/async function's own body declares via `var_decl` (its
-// enclosing statement kept alongside, for its own checker-stamped scope -- see backend.ts's own
-// `compileGeneratorFunc`, which needs it to resolve each local's type the same way `case 'var_decl'`
-// does) -- stops at a nested closure boundary, whose locals belong to *that* function, not this one.
-// backend.ts hoists every one of these into the resumable step function's frame (no precise liveness
-// analysis -- conservative, but simple and correct: a local that never actually crosses a suspend
-// point just costs an unused frame field). A destructured declarator ('const {a,b} = x') is skipped
-// here -- real, but narrower and deferred; only a plain 'let x = ...'/'const x = ...' is hoisted.
-export function collectHoistedLocals(body: Stmt[]): Map<string, { stmt: Stmt; decl: JS.Var<Type> }> {
-	const decls = new Map<string, { stmt: Stmt; decl: JS.Var<Type> }>();
-	walkerB(
-		(s, process) => {
-			if (s.type === 'var_decl') {
-				for (const d of s.declarations) {
-					if (typeof d.name === 'string' && !decls.has(d.name))
-						decls.set(d.name, { stmt: s, decl: d });
-				}
-			}
-			return process(s);
-		},
-		(e, process) => (e.type === 'arrow' || e.type === 'function') ? false : process(e)
-	).statements(body);
-	return decls;
-}
-
 // A suspend point recognized directly in statement position -- v1's only supported shape. A
 // `yield`/`await` embedded anywhere else inside a larger expression ('foo(yield x)', '(await p) +
 // 1', ...) is rejected by `containsSuspend` below rather than silently mishandled.

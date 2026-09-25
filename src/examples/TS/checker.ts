@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-expressions */
 import * as TS from './ts-parser';
 import * as JS from './js-parser';
-import { Literal, hasMod, Location, getPos } from '../common';
+import { Literal, Binary, hasMod, Location, getPos } from '../common';
 import { isTsDeclaration, walker, walkerB } from './walker';
 import * as T from './type-utils';
 import { printer } from './printer';
@@ -54,6 +54,50 @@ const TYPED_ARRAY_RANGES = new Map<string, T.NumRange>([
 // ===================================================================
 //  statement utils
 // ===================================================================
+
+// Every plain-identifier local a generator/async function's own body declares via `var_decl` (its
+// enclosing statement kept alongside, for its own checker-stamped scope -- see backend.ts's own
+// `compileGeneratorFunc`, which needs it to resolve each local's type the same way `case 'var_decl'`
+// does) -- stops at a nested closure boundary, whose locals belong to *that* function, not this one.
+// backend.ts hoists every one of these into the resumable step function's frame (no precise liveness
+// analysis -- conservative, but simple and correct: a local that never actually crosses a suspend
+// point just costs an unused frame field). A destructured declarator ('const {a,b} = x') is skipped
+// here -- real, but narrower and deferred; only a plain 'let x = ...'/'const x = ...' is hoisted.
+export function collectHoistedLocals(body: Stmt[]): Map<string, { stmt: Stmt; decl: JS.Var<Type> }> {
+	const decls = new Map<string, { stmt: Stmt; decl: JS.Var<Type> }>();
+	walkerB(
+		(s, process) => {
+			if (s.type === 'var_decl') {
+				for (const d of s.declarations) {
+					if (typeof d.name === 'string' && !decls.has(d.name))
+						decls.set(d.name, { stmt: s, decl: d });
+				}
+			}
+			return process(s);
+		},
+		(e, process) => (e.type === 'arrow' || e.type === 'function') ? false : process(e)
+	).statements(body);
+	return decls;
+}
+
+// An identifier, `this`, or a non-optional member/index chain of one: reading it again has no side effect and
+// names the same storage both times. A literal is pure only as an INDEX -- a literal BASE (`/re/.lastIndex`) can be a fresh object each read.
+export function isPurePath(e: Expr): boolean {
+	switch (e.type) {
+		case 'identifier':
+		case 'this':	return true;
+		case 'member':	return !e.optional && isPurePath(e.object);
+		// `typeof value !== 'object'` keeps out a regex (fresh each read) and a template's arbitrary sub-expressions.
+		case 'index':	return !e.optional && isPurePath(e.object) && (isPurePath(e.index) || (e.index.type === 'literal' && typeof e.index.value !== 'object'));
+		default:		return false;
+	}
+}
+
+// Whether `body` assigns to `this` anywhere -- real TS never allows this, so it has exactly one meaning
+// here: "this method replaces its own receiver's physical value" (a wasm-GC array/struct can't resize in place). Detected structurally -- any method on any class doing this gets the same treatment, not a hardcoded list.
+export function assignsToThis(body: Stmt[]): boolean {
+	return walkerB(undefined, (e, process) => e.type === 'assign' && !e.operator && e.target.type === 'this' ? true : process(e)).statements(body);
+}
 
 // A body with zero `return`s normally infers `void` -- but if every path ends in `throw`, real TS infers `never`
 // instead, which (unlike `void`) is assignable to any declared return type. Not a full CFG.
@@ -374,6 +418,137 @@ function narrowMath(func: string, params: TS.Param[]): Type | undefined {
 	//		case 'tan':
 		}
 	}
+}
+
+
+// Whether expression tree `e` references identifier `name` anywhere, not descending into a nested
+// arrow/function's own body (closure boundary) -- same idiom as the named-function self-reference
+// check a few hundred lines down (`e.type === 'identifier' && e.name === selfName`).
+function exprMentionsName(name: string, e: Expr): boolean {
+	return walkerB(undefined, (ex, process) =>
+		ex.type === 'identifier' && ex.name === name ? true
+		: (ex.type === 'arrow' || ex.type === 'function') ? false
+		: process(ex)).expression(e);
+}
+
+// For every un-annotated `let`/`var`, widens the numeric range beyond its initializer by unioning in every later
+// reassignment safe to fold in: `var_decl` codegen picks storage from the initializer alone, so `let scale = 1; ...; scale = scale * 4294967296;` inside a loop gets `i32` and silently wraps.
+//
+//  - `x++`/`x--`/`x += <int literal>`/`x -= <int literal>`/`x = x +- <int literal>`: exempt, no range change --
+//    ordinary loop counters keep today's accidentally-correct narrow type.
+//  - self-referential (RHS/compound operand mentions `x`) and inside a loop: fully unbounded. Always safe -- f64
+//    exactly represents every integer up to 2^53, so it only loses the narrow-type optimization.
+//  - self-referential but not inside a loop (runs at most once, no compounding risk), or not self-referential at
+//    all (`x = freshExpr`, no dependency on `x`'s own prior value): union in the RHS's own range.
+//
+// Built on `walkB`, matching `ownBoundNames`/`collectFreeVars`'s own idiom: every hook only relays `process(x)`'s own
+// result, or `false` at a closure boundary, never intentionally `true` (see walkB's own doc comment in walker.ts for
+// why that matters). Scope open/close is "do work, call `process(s)`, do more with what it returns" -- `for`'s own
+// init declarator opens via the ordinary `case 'var_decl'` handling below (walker.ts routes a `for`'s `init` through
+// the real statement walk, so that case fires for it), while `case 'for'` just bounds the loop variable's scope,
+// like a shared `try`/`catch`/`finally` scope (three separate `Statement[]` fields, not their own `block` nodes).
+//
+// One accepted imprecision: a `for`'s `init`/`test`/`update`/`body` are all visited within one `process(s)` call, so
+// `loopDepth` can't be incremented for only part of it -- an assignment to some *other* already-open variable in the
+// `init` clause itself (e.g. `for (let i = (x = 5); ...)`) is treated as "inside the loop" though `init` runs once.
+// Safe: only extra conservative widening, never incorrect narrowing.
+//
+// Known limitation: does not scan reassignments made from inside a nested closure body (mirrors `ownBoundNames`/
+// `collectFreeVars`'s own closure-boundary stop, needed there for correctness) -- a captured `let` mutated only via
+// a closure write keeps today's (possibly too-narrow) behavior.
+
+export function collectRangeWidenings(body: Stmt[], scope: Scope): Map<JS.Var<Type>, Type> {
+	interface OpenTarget { d: JS.Var<Type>; base: 'number' | 'bigint'; range?: T.NumRange; touched: boolean }
+	const open: OpenTarget[] = [];
+	const result = new Map<JS.Var<Type>, Type>();
+	let loopDepth = 0;
+
+	const findOpen = (name: string) => {
+		for (let i = open.length - 1; i >= 0; i--)
+			if (open[i].d.name === name)
+				return open[i];
+	};
+	function looped<T>(fn: ()=>T): T {
+		loopDepth++;
+		const r = fn();
+		loopDepth--;
+		return r;
+	}
+	function scoped<T>(fn: ()=>T): T {
+		const mark = open.length;
+		const r = fn();
+		while (open.length > mark) {
+			const o = open.pop()!;
+			if (o.touched)
+				result.set(o.d, o.range ? T.rangeToType(o.range) : o.base === 'bigint' ? T.BIGINT : T.NUMBER);
+		}
+		return r;
+	}
+	// "Small" means it can't push a value out of i32 range: checking only `Number.isInteger` exempted `i = i + 3000000000`
+	// (a real out-of-i32-range literal), silently overflowing `i`'s wasm local once reassigned.
+	const isSmallIntLit = (x: Expr) => x.type === 'literal' && typeof x.value === 'number' && Number.isInteger(x.value) && x.value >= -0x80000000 && x.value <= 0x7fffffff;
+
+	const walker = walkerB(
+		(s, process) => {
+			switch (s.type) {
+				case 'block': case 'switch': case 'try':
+					return scoped(() => process(s));
+				case 'var_decl': {
+					const r = process(s); // visits each declarator's own init first
+					if (s.kind === 'let' || s.kind === 'var')
+						s.declarations.forEach(d => {
+							if (typeof d.name === 'string' && !d.typeAnnotation && d.init) {
+								const seed = T.toRange(typeOf(d.init, scope));
+								if (seed)
+									open.push({ d, base: seed.base, range: seed, touched: false });
+							}
+						}); // open AFTER, so init can't self-reference
+					return r;
+				}
+				case 'do_while': case 'while':
+					return looped(()=> process(s));
+				case 'for':
+					return scoped(()=> looped(() => process(s)));
+				default:
+					return process(s);
+			}
+		},
+		(e, process) => {
+			if (e.type === 'arrow' || e.type === 'function')
+				return false; // separate FuncCtx, own pre-pass
+			if (e.type === 'assign' && e.target.type === 'identifier') {
+				const o = findOpen(e.target.name);
+				if (o && o.range) {
+					const op = e.operator;
+					// The exemption is for NUMBERS only: it assumes a counter stays inside i32, and a bigint that left its
+					// machine-int range would wrap where JS has arbitrary precision. An unprovable bigint reassignment
+					// widens to no range at all, which is the magnitude array.
+					const isExempt = o.base === 'number' && (
+						((op === '+' || op === '-') && isSmallIntLit(e.value))
+						|| (!op
+							&& e.value.type === 'binary'
+							&& (e.value.operator === '+' || e.value.operator === '-')
+							&& e.value.left.type === 'identifier' && e.value.left.name === e.target.name
+							&& isSmallIntLit(e.value.right)
+						));
+					if (!isExempt) {
+						o.touched = true;
+						const r =
+							!op ? (loopDepth > 0 && exprMentionsName(e.target.name, e.value) ? undefined : T.toRange(typeOf(e.value, scope)))
+						:	op === '??' || loopDepth > 0 ? undefined // every other compound op is self-referential by definition
+						:	T.toRange(typeOf(Binary(op, e.target, e.value), scope));
+						o.range = r ? T.rangeUnion(o.range, r) : undefined;
+					}
+				}
+			}
+			return process(e);
+		}
+	);
+
+	return scoped(() => {
+		walker.statements(body);
+		return result;
+	});
 }
 
 // `instance`	is `new C(...)`/`this`'s type;
