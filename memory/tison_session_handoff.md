@@ -31,30 +31,35 @@ functions; `emitResumableDispatch` owns its loop (`loadState`). Proven a pure re
 WAT is byte-identical (213,104 lines). **A WAT A/B over the suite is the check for any refactor that claims no
 behaviour change** -- stronger than difftest agreeing.
 
-## Queued, user-approved order (2026-09-25)
+## DONE 2026-09-25: the checker owns flow and numeric ranges
 
-**Goal: the sound range of a `let` comes from the checker's own flow typing, not `collectRangeWidenings`.** The
-checker checks a loop body ONCE with no back edge (tsc catches `x.length; x = undefined` in a loop body -- TS18048
--- we don't), so `collectRangeWidenings` is a syntactic stand-in. Layers, each replacing a name special case:
-1. DONE `ed1813d`: `toRange` knows the pseudo-types' ranges; `.length` (Array/string/typed arrays) declared `u32`;
-   inference unforces a pseudo-type candidate to `number` (else `xs.map(x => x.length)` was `u32[]` and truncated);
-   `emitStep` steps u32/u64. Needed first: DONE `42d3a6e`, an accessor pair is one property with a `writeType`
-   (`lookupMember(..., write)`), which fixed interface get/set pairs reading as `any` and 12 corpus false positives.
-2. **NEXT: loop fixpoint in the checker.** Loop head = entry ∪ end-of-body ∪ `continue`s, iterated unstamped and
-   muted, then one real pass. Assignments (incl. `++`/`--`, which are `unary_post`/`unary`, NOT `assign` --
-   `collectRangeWidenings` never saw `i++` at all) narrow to precise ranges in the FLOW type; declared stays `number`.
-   Widening with thresholds (i32 max, i64 max, infinity). **The user's assumption (2026-09-25): `++`/`--`, and
-   `+= a`/`-= a` where `a`'s range is within i32 (or i64), never overflow** -- they saturate at the machine-int limit
-   their operand's range sits in. `i = i + a` treated the same (my call; say so if asked). Beware false "no overlap"
-   comparisons from precise flow ranges.
-3. Then the backend takes a `let`'s representation from its stamps; delete `collectRangeWidenings`, the `Var`
-   fields `widenedType`/`countedType`/`stepped`, and `reassignedTypeOf`.
-4. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
+- `42d3a6e` accessor pairs carry a `writeType`; `ed1813d` `.length` is `u32`, pseudo-types are ranges (`toRange`),
+  inference unforces a pseudo-type candidate to `number`.
+- `c660e4c` **checkStmt returns its flow** (`undefined` = never falls out); `joinFlow` merges at every merge point;
+  `break`/`continue` deliver to a `FlowTarget` on the scope; a loop head iterates QUIETLY (`Scope.quiet`: no stamps,
+  no reports) to a fixpoint, then one real walk. Deleted assignRights/alwaysExits/endsFunction & co.
+- `6ac49b9` **numeric ranges in the flow**: declarations/assignments/steps narrow to ranges; `rangeStep` = the
+  USER'S RULE (`++`/`--`/`+= a`/`-= a`/`x = x +- a` never overflow the i32, else i64, both sides fit); loop heads
+  `rangeWiden` to machine limits then step down to recover a test's bound; `combineTypes` merges true intervals.
+- `bc05d03` **a `let`'s representation = the hull of its stamped reads+writes** (`d.flowType`, via `Scope.binding`,
+  crossing closures); backend `slotType` names an integer range as `i32`/`u32`. collectRangeWidenings is GONE.
+- Rules learned the hard way: a check narrows iff it reports, stamps, or is quiet -- a QUERY (backend
+  `checkerTypeOf`) must not mutate its scope; never RESOLVE a declared type during hoisting (bakes an interface
+  before a later lib block merges into it -- hit twice: `W.ARRAY`'s `Type`, `Intl.Collator`); never re-type an
+  expression with `err` (duplicate diagnostics -- hit twice).
+- Instruments: `assistant/src-errors.sh` (tison/src checker output, diff two trees -- the corpus misses tison-style
+  code), `official-one.ts` (one corpus file as the harness checks it), `flowtype-dump.ts`, `flow-probe.ts`,
+  `counter-bounds.ts`.
 
-`assistant/counter-bounds.ts` measures it: of 338 counter steps in tison/src, loop-test-BOUNDED 68 -> 172 after
-layer 1; the rest are cursor tests (`toks[i]`), `for-of`, `number`-param bounds -- the assumption covers them.
-Comparison narrowing still loses a pseudo bound: `applyBound` does `toRange(resolveOwn(typeOf(B)))`, and
-`resolveOwn` unwraps `u32` to `number` -- fix in layer 2.
+## Queued
+
+1. **Pseudo-types as real declared types** -- the user wants `u32` etc. user-facing ("fits in a wasm u32"). Proposed:
+   `declare type u32 = intrinsic;` bound to a range by DECLARATION, not name (retires WASM_PSEUDO_TYPES name checks).
+   Open question put to the user: is `const x: u32 = n` (n: number) an error or trusted/wrapping?
+2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
+3. Found, not fixed: `var` in a `for` initializer is not hoisted to function scope (reads as `any` after the loop);
+   numeric `let` messages print the precise value where tsc says `number`; a string literal read after `foo = "bbb"`
+   widens to `string` (message only); i32 vs u32 compares are SIGNED (`i32.lt_s`) -- wrong past 2^31.
 
 ## Waiting on the user
 
@@ -122,7 +127,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-HEAD `ed1813d`; `src/examples/scad_parser.ts` is the USER's uncommitted edit.
+HEAD `bc05d03`; `src/examples/scad_parser.ts` is the USER's uncommitted edit.
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
