@@ -5,7 +5,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import * as W from '../wasm-codegen';
 import { Literal, Identifier, Binary, Assign, Conditional, Member, hasMod, Module as CModule } from '../common';
-import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf, checkedTypeOf, widenedTypeOf, isPurePath, assignsToThis, collectHoistedLocals } from './checker';
+import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf, checkedTypeOf, isPurePath, assignsToThis, collectHoistedLocals } from './checker';
 import { Walker, walker, walkerB } from './walker';
 import { makeAsm as makeAsm0 } from '../wasm-codegen';
 import { foldConstants, BuildStateMachine, StateMachine, SuspendBoundary } from './transform';
@@ -146,6 +146,9 @@ const I				= wasm.I;
 
 // The element kind of a `RawArray<T>`: a typed-array tag names its own PACKED kind directly, since
 // resolving it as a type would widen `u8` to `u32` and silently give byte storage an i32 element.
+// A counter (reassigned only by small-int steps) is BET to stay in its range without them: unsound, the price of an `i32` loop index.
+const reassignedTypeOf = (d: JS.Var<Type>) => d.stepped ? d.countedType : d.widenedType;
+
 function rawElemKind(a: Type | undefined, resolve: (t: Type) => W.Type | undefined): W.ElementI {
 	return a && a.type === 'ref' && !a.typeArgs && T.WASM_PSEUDO_TYPES.has(a.name)
 		? W.notUnsigned(a.name as W.Element) : W.elementKind(a && resolve(a));
@@ -271,7 +274,7 @@ class FunctionContext extends W.FunctionContext {
 	// It can't go through a closure struct, since the struct being constructed can't reference itself while it's still being built -- see `emitClosureLiteral`'s `allowSelfCall`.
 	selfCall?:			FuncInfo;
 
-	// Populated once by `collectDefinePropertyTargets`: the plain local names (not full scope-aware identity like `widenedTypeOf`'s, an accepted simplification)
+	// Populated once by `collectDefinePropertyTargets`: the plain local names (not full scope-aware identity like the checker's range widening, an accepted simplification)
 	// ever used as `Object.defineProperty`'s own target later in this same body, so that declarator can allocate its class's own extension subclass instead of the plain one.
 
 	// This function's own top-level statement list (not descending into a nested closure's own body -- the same boundary `ownBoundNames`/`collectFreeVars` use), consulted only by `ensureForwardHolder`.
@@ -7346,7 +7349,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (!d.init) {
 						if (typeof d.name !== 'string')
 							throw `local '${describeBinding(d.name)}' needs an initializer`;
-						emitUninitialized(d.name, d.typeAnnotation ?? widenedTypeOf(d) ?? T.ANY, ctx);
+						emitUninitialized(d.name, d.typeAnnotation ?? reassignedTypeOf(d) ?? T.ANY, ctx);
 						continue;
 					}
 					if (typeof d.name !== 'string') {
@@ -7370,7 +7373,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 					// The widened range before `T.literalTypeOf`: a loop-reassigned local's widened range must win over its initializer's narrower literal type,
 					// or its wasm local gets fixed too tight and a later out-of-range reassignment corrupts it.
-					let tsType = d.typeAnnotation ?? widenedTypeOf(d) ?? T.literalTypeOf(d.init);
+					let tsType = d.typeAnnotation ?? reassignedTypeOf(d) ?? T.literalTypeOf(d.init);
 					if (!tsType && d.init.type === 'index') {
 						// The real declared element `Type`: `T[]`/`Array<T>` give `T`, but `Uint8Array`/etc resolve (`resolveClassAlias`, before `T.resolve`
 						// expands the alias) to `TypedArray<T>`, whose elements read back as `number` -- a physical-storage tag, not the real TS element type.
@@ -7419,13 +7422,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						}
 					}
 
-					// A `const` takes the PRECISE checked type of its initializer: nothing can reassign it, so a proven range
-					// (`3n`, `5`) is its type and picks the representation. A `let` keeps the widened one -- it must cover
-					// every later assignment, which the checker's range widening decides (`widenedTypeOf`).
-					// A `const` may take the PRECISE checked type of its initializer, but only where that lands on a scalar: nothing can
-					// reassign it, so a proven range (`3n`, `5`) is its type and picks the representation. Never for a container --
-					// precise types make `[1, 2]` a TUPLE, whose representation is not the widened `number[]`'s, and TS widens those
-					// for a `const` too. A `let` always takes the widened type, which covers its assignments.
+					// A `const` takes its initializer's PRECISE type only where that lands on a scalar: precise types make `[1, 2]` a
+					// TUPLE, not the widened `number[]`. A `let` takes the widened type (`reassignedTypeOf` covers its assignments).
 					const precise = s.kind === 'const' ? ctx.typeAt(d.init, false) : undefined;
 					tsType ??= precise && W.scalarKind(typeOf(precise)) ? precise : checkerTypeOf(d.init, stmtScope);
 					// Unstamped = synthesized after the check pass, or a generic template's stamp suppressed/stripped.
@@ -8248,7 +8246,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				continue;	// already a param field -- real JS forbids a body-level redeclaration of a param name anyway
 			if (!d.init && !d.typeAnnotation)
 				throw `local '${localName}' needs an initializer or an explicit type`;
-			const tsType = d.typeAnnotation ?? widenedTypeOf(d) ?? (d.init && T.literalTypeOf(d.init)) ?? checkerTypeOf(d.init!, (stmt as any).scope as Scope ?? libGlobal);
+			const tsType = d.typeAnnotation ?? reassignedTypeOf(d) ?? (d.init && T.literalTypeOf(d.init)) ?? checkerTypeOf(d.init!, (stmt as any).scope as Scope ?? libGlobal);
 			const wt = typeOf(tsType);
 			if (!wt || wt === 'void')
 				throw `local '${localName}' has an unsupported type`;

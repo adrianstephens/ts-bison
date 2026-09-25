@@ -434,8 +434,8 @@ function exprMentionsName(name: string, e: Expr): boolean {
 // For every un-annotated `let`/`var`, widens the numeric range beyond its initializer by unioning in every later
 // reassignment safe to fold in: `var_decl` codegen picks storage from the initializer alone, so `let scale = 1; ...; scale = scale * 4294967296;` inside a loop gets `i32` and silently wraps.
 //
-//  - `x++`/`x--`/`x += <int literal>`/`x -= <int literal>`/`x = x +- <int literal>`: exempt, no range change --
-//    ordinary loop counters keep today's accidentally-correct narrow type.
+//  - `x++`/`x--`/`x += <int literal>`/`x -= <int literal>`/`x = x +- <int literal>` (a number's STEP): counted like any
+//    other assignment in the sound range, and left out of `countedType` -- which the backend may bet a counter on.
 //  - self-referential (RHS/compound operand mentions `x`) and inside a loop: fully unbounded. Always safe -- f64
 //    exactly represents every integer up to 2^53, so it only loses the narrow-type optimization.
 //  - self-referential but not inside a loop (runs at most once, no compounding risk), or not self-referential at
@@ -457,18 +457,18 @@ function exprMentionsName(name: string, e: Expr): boolean {
 // `collectFreeVars`'s own closure-boundary stop, needed there for correctness) -- a captured `let` mutated only via
 // a closure write keeps today's (possibly too-narrow) behavior.
 
-// A `let`/`var` whose later assignments widen its range past its initializer's: that range, recorded on the declarator once its
-// body is checked. Read from the check pass's own stamps, so it needs no scope and cannot disagree with what the checker saw.
-export const widenedTypeOf = (d: JS.Var<Type>): Type | undefined => (d as { widenedType?: Type }).widenedType;
+// Recorded per `let`/`var` from the check pass's stamps: `widenedType`, the range its reassignments reach; `countedType`, that
+// range leaving out a number's small-int steps (`stepped`) -- NOT sound, so no type, only a fact a representation may bet on.
+type RangeWidening = Pick<JS.Var<Type>, 'widenedType' | 'countedType' | 'stepped'>;
 export function stampRangeWidenings(body: Stmt[]): void {
-	for (const [d, t] of collectRangeWidenings(body))
-		(d as { widenedType?: Type }).widenedType = t;
+	for (const [d, w] of collectRangeWidenings(body))
+		Object.assign(d, w);
 }
 
-function collectRangeWidenings(body: Stmt[]): Map<JS.Var<Type>, Type | undefined> {
-	interface OpenTarget { d: JS.Var<Type>; base: 'number' | 'bigint'; range?: T.NumRange; touched: boolean }
+function collectRangeWidenings(body: Stmt[]): Map<JS.Var<Type>, RangeWidening> {
+	interface OpenTarget { d: JS.Var<Type>; base: 'number' | 'bigint'; range?: T.NumRange; counted?: T.NumRange; touched: boolean; countedTouched: boolean; stepped: boolean }
 	const open: OpenTarget[] = [];
-	const result = new Map<JS.Var<Type>, Type | undefined>();
+	const result = new Map<JS.Var<Type>, RangeWidening>();
 	let loopDepth = 0;
 
 	const findOpen = (name: string) => {
@@ -487,8 +487,9 @@ function collectRangeWidenings(body: Stmt[]): Map<JS.Var<Type>, Type | undefined
 		const r = fn();
 		while (open.length > mark) {
 			const o = open.pop()!;
+			const typeOf = (r?: T.NumRange) => r ? T.rangeToType(r) : o.base === 'bigint' ? T.BIGINT : T.NUMBER;
 			// An untouched one is recorded as nothing, CLEARING it: a generic instance's copy may carry its template's record.
-			result.set(o.d, o.touched ? o.range ? T.rangeToType(o.range) : o.base === 'bigint' ? T.BIGINT : T.NUMBER : undefined);
+			result.set(o.d, { widenedType: o.touched ? typeOf(o.range) : undefined, countedType: o.countedTouched ? typeOf(o.counted) : undefined, stepped: o.stepped });
 		}
 		return r;
 	}
@@ -513,7 +514,7 @@ function collectRangeWidenings(body: Stmt[]): Map<JS.Var<Type>, Type | undefined
 							if (typeof d.name === 'string' && !d.typeAnnotation && d.init) {
 								const seed = rangeOf(d.init);
 								if (seed)
-									open.push({ d, base: seed.base, range: seed, touched: false });
+									open.push({ d, base: seed.base, range: seed, counted: seed, touched: false, countedTouched: false, stepped: false });
 							}
 						}); // open AFTER, so init can't self-reference
 					return r;
@@ -531,12 +532,11 @@ function collectRangeWidenings(body: Stmt[]): Map<JS.Var<Type>, Type | undefined
 				return false; // separate FuncCtx, own pre-pass
 			if (e.type === 'assign' && e.target.type === 'identifier') {
 				const o = findOpen(e.target.name);
-				if (o && o.range) {
+				if (o) {
 					const op = e.operator;
-					// The exemption is for NUMBERS only: it assumes a counter stays inside i32, and a bigint that left its
-					// machine-int range would wrap where JS has arbitrary precision. An unprovable bigint reassignment
-					// widens to no range at all, which is the magnitude array.
-					const isExempt = o.base === 'number' && (
+					// Steps are NUMBERS only: a bigint that left its machine-int range would wrap where JS has arbitrary
+					// precision, so an unprovable bigint reassignment widens to no range at all, which is the magnitude array.
+					const isStep = o.base === 'number' && (
 						((op === '+' || op === '-') && isSmallIntLit(e.value))
 						|| (!op
 							&& e.value.type === 'binary'
@@ -544,13 +544,18 @@ function collectRangeWidenings(body: Stmt[]): Map<JS.Var<Type>, Type | undefined
 							&& e.value.left.type === 'identifier' && e.value.left.name === e.target.name
 							&& isSmallIntLit(e.value.right)
 						));
-					if (!isExempt) {
-						o.touched = true;
-						const r =
-							!op ? (loopDepth > 0 && exprMentionsName(e.target.name, e.value) ? undefined : rangeOf(e.value))
-						:	op === '??' || loopDepth > 0 ? undefined // every other compound op is self-referential by definition
-						:	rangeOf(e);	// a compound assignment's own stamp is its result's type
-						o.range = r ? T.rangeUnion(o.range, r) : undefined;
+					const r =
+						!op ? (loopDepth > 0 && exprMentionsName(e.target.name, e.value) ? undefined : rangeOf(e.value))
+					:	op === '??' || loopDepth > 0 ? undefined // every other compound op is self-referential by definition
+					:	rangeOf(e);	// a compound assignment's own stamp is its result's type
+					const widen = (x?: T.NumRange) => x && r && T.rangeUnion(x, r);
+					o.touched	= true;
+					o.range		= widen(o.range);
+					if (isStep) {
+						o.stepped = true;
+					} else {
+						o.countedTouched	= true;
+						o.counted			= widen(o.counted);
 					}
 				}
 			}

@@ -156,7 +156,7 @@ export function  FunctionDecl<T>(name: string, sig: CallSig<T>, body?: Stmt<T>[]
 export interface ClassDecl<T> extends Class<T> { type: 'class_decl'; name: string; ambient?: boolean; }
 
 export type DeclarationKind		= 'var' | 'let' | 'const' | 'using' | 'await using';
-export interface Var<T>			{ name: BindingTarget; init?: Expr<T>; typeAnnotation?: T; definite?: boolean; }
+export interface Var<T>			{ name: BindingTarget; init?: Expr<T>; typeAnnotation?: T; definite?: boolean; widenedType?: T; countedType?: T; stepped?: boolean; }
 export function  Var<T>(name: BindingTarget, init?: Expr<T>, typeAnnotation?: T, definite?: boolean): Var<T> { return {name, init, typeAnnotation, definite}; }
 export interface VarDecl<T>		{ type: 'var_decl'; kind: DeclarationKind; ambient?: boolean; declarations: Var<T>[] }
 export function  VarDecl<T>(kind: DeclarationKind, ...declarations: Var<T>[]): VarDecl<T> { return { type: 'var_decl', kind, declarations }; }
