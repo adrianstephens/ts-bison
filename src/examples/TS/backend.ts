@@ -415,13 +415,12 @@ class FunctionContext extends W.FunctionContext {
 	}
 
 
-	// Shared by emitGeneratorDispatch/emitAsyncDispatch: `case 'switch'`'s dispatch + nested blocks (innermost =
-	// segment 0) shape, generalized to resume states. A resumed call has no structured nesting, so 'goto'/'branch'
-	// writes the new state and `br`s back; 'suspend'/'complete' are caller-supplied (both always `return`).
-	// `onSegmentStart(id)` runs first, each caller's own resume-side sent-value write-back (a generator's is
-	// unconditional; an async function's is gated to a real Promise suspension only, unboxing `#sent` first).
+	// A resumable step's loop (`emitResumableBody`): `case 'switch'`'s dispatch + nested blocks (innermost = segment 0), over
+	// resume states. A resumed call has no structured nesting, so 'goto'/'branch' write the new state and `br` back to the loop,
+	// which `loadState` re-reads. 'suspend'/'complete' are the caller's (both `return`); `onSegmentStart` runs each segment's first.
 	emitResumableDispatch(
 		machine:		StateMachine,
+		loadState:		() => void,
 		setFrame:		(state: number) => void,
 		emitTest: 		(test: Expr) => void,
 		onSegmentStart: (segmentId: number) => void,
@@ -429,6 +428,9 @@ class FunctionContext extends W.FunctionContext {
 		onComplete:		() => void,
 	): void {
 		const gotoLoop = (depth: number) => this.emit(I.br(this.depth - depth));
+		// The whole dispatch is the loop's body, and each iteration re-reads the state first.
+		const outer		= this.swapOut();
+		loadState();
 		const loopMark = this.enterLabel();
 
 		this.enterLabel(machine.segments.length);
@@ -471,6 +473,7 @@ class FunctionContext extends W.FunctionContext {
 		});
 
 		this.exitLabel();	// the outer loop's own label
+		this.emit(I.loop(undefined, this.swapOut(outer)));
 	}
 }
 
@@ -8259,9 +8262,87 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return { localFields, frameFields };
 	}
 
-	// A `function*` compiles to two real wasm functions: the exported name itself (calling it never runs the body, it just captures a fresh frame and hands it to
-	// `new Generator(step)`, as a real JS generator call never runs any code until the first `.next()`), and a separate resumable "step" function shaped like an
-	// ordinary closure -- `{code, env}` -- except the env doubles as a *frame*. `Generator<Y,R,N>`/`IteratorResult<Y,R>` (`lib/generator.ts`) are ordinary generic lib classes.
+	// The frame a resumable function keeps between calls: its state, then every local the body declares (params first), then any
+	// field the driver needs (`extra`, at `extraAt`). Hoisted locals take the type `case 'var_decl'` would give them, via the same widenings.
+	function resumableFrame(decl: FunctionDecl, params: ResolvedParam[], extra: wasm.FieldType[] = []) {
+		const widenedTypes	= collectRangeWidenings(decl.body!, libGlobal);
+		const { localFields, frameFields } = buildFrameFields(decl, params, widenedTypes);
+		const extraAt		= frameFields.push(...extra) - extra.length;
+		// `envBase` as supertype: the frame is stored as a closure's env, whose declared param type is `(ref $envBase)`.
+		const typeIndex		= types.add({ final: true, supertypes: [types.envBase()], type: { kind: 'struct', fields: frameFields } });
+		return { widenedTypes, localFields, typeIndex, extraAt, machine: BuildStateMachine(decl.body!) };
+	}
+	type ResumableFrame = ReturnType<typeof resumableFrame>;
+
+	// A resumable function's step body. Every hoisted local reads and writes through the frame (`closureEnv`, as a closure capture
+	// does), a resumed call re-enters through the dispatch loop, and a suspension's sent value lands in the local it names -- looked
+	// up once by the segment it resumes INTO, since the flattener records it on the suspending one. `driver` is what differs: its
+	// `return`, which suspensions resume with a value and how `#sent` converts to the field, and its suspend and completion arms.
+	function emitResumableBody(fnCtx: FunctionContext, frame: ResumableFrame, frameLocal: W.Local, sent: W.Local, driver: {
+		onReturn:			(setFrame: (state: number) => void) => ReturnHandler;
+		resumesWithValue:	(next: SuspendBoundary) => boolean;
+		fromSent:			(field: LocalField) => void;
+		suspend:			(next: SuspendBoundary, resumeId: number, loopMark: number, setFrame: (state: number) => void) => void;
+		complete:			() => void;
+	}): void {
+		fnCtx.closureEnv	= { envLocal: frameLocal, envTypeIndex: frame.typeIndex, fields: frame.localFields };
+		for (const [localName, { tsType }] of frame.localFields)
+			fnCtx.declareCaptured(localName, tsType);
+		fnCtx.widenedTypes	= frame.widenedTypes;
+		const setFrame		= (state: number) => fnCtx.emit(I.local.get(frameLocal.index), I.i32.const(state), I.struct.set(frame.typeIndex, 0));
+		fnCtx.onReturn		= driver.onReturn(setFrame);
+		const sentBindings	= new Map<number, LocalField>();
+		for (const seg of frame.machine.segments)
+			if (seg.next.type === 'suspend' && seg.next.resultVar && driver.resumesWithValue(seg.next))
+				sentBindings.set(seg.next.resumeId, frame.localFields.get(seg.next.resultVar)!);
+		fnCtx.emitResumableDispatch(frame.machine,
+			() => fnCtx.emit(I.local.get(frameLocal.index), I.struct.get(frame.typeIndex, 0)),
+			setFrame,
+			test => emitTruthy(test, fnCtx),
+			id => {
+				const field = sentBindings.get(id);
+				if (field) {
+					fnCtx.emit(I.local.get(frameLocal.index), I.local.get(sent.index));
+					driver.fromSent(field);
+					fnCtx.emit(I.struct.set(frame.typeIndex, field.index));
+				}
+				emitStmts(frame.machine.segments[id].stmts, fnCtx);
+			},
+			(next, resumeId, loopMark) => driver.suspend(next, resumeId, loopMark, setFrame),
+			driver.complete);
+	}
+
+	// The frame's leading field values, in declaration order: the entry state, a param's own value, every other hoisted local its
+	// default. A real `struct.new` needs them all up front -- a non-nullable object-typed field (a `Promise<T>` param) has no default.
+	function emitFrameInit(ctx: FunctionContext, params: ResolvedParam[], frame: ResumableFrame): void {
+		const paramNames = new Set(params.map(p => p.key as string));
+		ctx.emit(I.i32.const(frame.machine.entryId));
+		for (const [localName, field] of frame.localFields) {
+			if (paramNames.has(localName))
+				ctx.emit(I.local.get(ctx.lookup(localName)!.index));
+			else
+				ctx.emitDefaultValue(field.wtype, types, toValType);
+		}
+	}
+
+	// The function a caller actually calls. Registered module-qualified, as `compileFunc` registers: two modules declaring the same
+	// name otherwise overwrote one another, leaving a reserved `funcIndex` with no body -- a malformed module (`70edf4d`).
+	function compileResumableOuter(name: string, homeModule: string, params: ResolvedParam[], result: W.Type, build: (ctx: FunctionContext) => void): FuncInfo {
+		const { funcIndex, typeIndex } = types.func(toParams2(params), toResults(result));
+		const info: FuncInfo = { params: params.map(p => p.wtype), result, funcIndex, typeIndex, hasRest: false };
+		funcs.set(homeKey(homeModule, name), info);
+		worklist.push(W.withCatch(() => {
+			const ctx = new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(result), undefined, homeModule);
+			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
+			build(ctx);
+			info.body = ctx.toFuncBody(params.length, toValType);
+		}, name, homeModule));
+		return info;
+	}
+
+	// A `function*` is two wasm functions: the named one (calling it runs no body, as a JS generator call runs none until `.next()` --
+	// it captures a fresh frame and hands it to `new Generator(step)`) and a resumable "step" shaped like a closure, `{code, env}`,
+	// whose env is the frame. `Generator<Y,R,N>`/`IteratorResult<Y,R>` (`lib/generator.ts`) are ordinary generic lib classes.
 	function compileGeneratorFunc(name: string, decl: FunctionDecl, homeModule = '.'): FuncInfo {
 		if (decl.typeParams?.length)
 			throw `generic generator function '${name}' is not supported`;
@@ -8287,208 +8368,108 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		const sig: FuncSig = { params: [nWtype], result: resultWtype, hasRest: false };
 		const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
-
-		// The frame holds the resume state plus every local the body declares (conservative: hoists every one, not just those live across a yield -- see `collectHoistedLocals`).
-		// `supertypes: [envBase]` matches an ordinary closure literal's env struct -- the step function's real wasm param is declared `(ref $envBase)` (`ensureClosureType`),
-		// so whatever concrete frame struct gets stored into the closure at the creation site below must be a real subtype of it.
-		const envBase		= types.envBase();
-		const STATE_FIELD	= 0;
-		// A frame field takes the same type `case 'var_decl'` would give the local (annotation, widened range, literal, checker type):
-		// field and writes must agree -- the checker's plain `number` against an `i32` `let i = 0` write corrupted the first assignment.
-		const widenedTypes	= collectRangeWidenings(decl.body!, libGlobal);
-		const { localFields, frameFields } = buildFrameFields(decl, params, widenedTypes);
-		const frameTypeIndex = types.add({ final: true, supertypes: [envBase], type: { kind: 'struct', fields: frameFields } });
-		const machine		= BuildStateMachine(decl.body!);
-
+		const frame			= resumableFrame(decl, params);
 		const { funcIndex: stepFuncIndex } = types.funcAt(funcTypeIndex);
 		const stepInfo: FuncInfo = { params: sig.params, result: sig.result, hasRest: false, funcIndex: stepFuncIndex, typeIndex: funcTypeIndex };
 		closureLiterals.push(stepInfo);
 
 		worklist.push(W.withCatch(() => {
 			const fnCtx			= new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(resultWtype), undefined, homeModule);
-			// Param order must match `ensureClosureType`'s real wasm signature exactly (env, then `sig.params`) -- the cast-down frame local is declared
-			// *after* both real params, as one more genuine local, same as an ordinary closure literal's own `#env` (`emitClosureLiteral`).
-			const envParam		= fnCtx.declareLocal('#envParam', { typeIndex: envBase, nullable: false });
+			// Param order is `ensureClosureType`'s (env, then `sig.params`); the cast-down frame is one more local after them.
+			const envParam		= fnCtx.declareLocal('#envParam', { typeIndex: types.envBase(), nullable: false });
 			const sentParam		= fnCtx.declareLocal('#sent', nWtype);
-			const frameLocal	= fnCtx.declareLocal('#frame', { typeIndex: frameTypeIndex, nullable: false });
-			fnCtx.emit(I.local.get(envParam.index), I.ref.cast(frameTypeIndex), I.local.set(frameLocal.index));
-			// Every hoisted local reads/writes through the frame automatically from here on -- `case 'identifier'`/`emitAssignTarget` check `closureEnv.fields` first,
-			// same as a real closure capture, and `case 'var_decl'` writes one instead of declaring a real wasm local when its own name is already a frame field.
-			fnCtx.closureEnv = { envLocal: frameLocal, envTypeIndex: frameTypeIndex, fields: localFields };
-			for (const [localName, { tsType }] of localFields)
-				fnCtx.declareCaptured(localName, tsType);
-			// The same map already consulted above, building the frame's own field types -- reused (not
-			// recomputed) so `case 'var_decl'`'s actual write agrees with what the field was declared as.
-			fnCtx.widenedTypes	= widenedTypes;
-
-			const setFrame = (state: number) => fnCtx.emit(I.local.get(frameLocal.index), I.i32.const(state), I.struct.set(frameTypeIndex, STATE_FIELD));
+			const frameLocal	= fnCtx.declareLocal('#frame', { typeIndex: frame.typeIndex, nullable: false });
+			fnCtx.emit(I.local.get(envParam.index), I.ref.cast(frame.typeIndex), I.local.set(frameLocal.index));
 
 			const resultCtor = ensureCtor(resultClass, [], fnCtx);
-			// `void` is never valid as a field's own type (`addField`'s guard), so `ensureClass` already boxed this instantiation's `value: Y | R` field to `any` for
-			// `Generator<Y, void, N>`. `resultCtor.params[0]` -- not the bare `rWtype` -- is that real, already-resolved representation, and this must push a value
-			// matching what the field/constructor was actually built to accept; identical to `rWtype` whenever `R` is an ordinary type.
+			// `IteratorResult.value`'s RESOLVED representation, not `Y`/`R`'s: a `void` `R` was boxed to `any` by `ensureClass`, and
+			// both a `yield` and a `return` must push what the one constructor param was built to accept.
 			const valueWtype = resultCtor.params[0];
-			// A plain `return expr;` in a generator body means "done", not an ordinary wasm return of `expr` (the step function's real wasm result is always an `IteratorResult`).
-			fnCtx.onReturn = {
-				wtype: () => valueWtype,
-				emit(ctx, argument) {
-					setFrame(machine.completeId);
-					if (argument)
-						emitAs(argument, ctx, valueWtype);
-					else
-						ctx.emitDefaultValue(valueWtype, types, toValType);
-					ctx.emit(I.i32.const(1), I.call(resultCtor.funcIndex), I.return);
-				},
-			};
+			const result = (done: 0 | 1) => fnCtx.emit(I.i32.const(done), I.call(resultCtor.funcIndex), I.return);
+			const value = (x: Expr | undefined, ctx: FunctionContext) => x ? void emitAs(x, ctx, valueWtype) : ctx.emitDefaultValue(valueWtype, types, toValType);
 
-			// 'const v = yield x;' -- `v`'s own resume-side binding lives on the *suspending* segment's own `next` (the only place the flattener has it), not the segment it resumes into:
-			// build the reverse lookup once, of which segment (by id) must write the sent value into which frame field, right before running its own statements.
-			const sentBindings = new Map<number, number>();
-			for (const seg of machine.segments) {
-				if (seg.next.type === 'suspend' && seg.next.resultVar)
-					sentBindings.set(seg.next.resumeId, fnCtx.closureEnv!.fields.get(seg.next.resultVar)!.index);
-			}
-
-			const oldOuter = fnCtx.swapOut();
-			fnCtx.emit(I.local.get(frameLocal.index), I.struct.get(frameTypeIndex, STATE_FIELD));
-			fnCtx.emitResumableDispatch(machine,
-				setFrame,
-				test => emitTruthy(test, fnCtx),
-				id => {
-					const sentField = sentBindings.get(id);
-					if (sentField !== undefined)
-						fnCtx.emit(I.local.get(frameLocal.index), I.local.get(sentParam.index), I.struct.set(frameTypeIndex, sentField));
-					emitStmts(machine.segments[id].stmts, fnCtx);
-				},
-				(next, resumeId) => {
+			emitResumableBody(fnCtx, frame, frameLocal, sentParam, {
+				// A `return expr;` means "done": the step's wasm result is always an `IteratorResult`, never `expr` itself.
+				onReturn: setFrame => ({
+					wtype: () => valueWtype,
+					emit(ctx, argument) {
+						setFrame(frame.machine.completeId);
+						value(argument, ctx);
+						ctx.emit(I.i32.const(1), I.call(resultCtor.funcIndex), I.return);
+					},
+				}),
+				resumesWithValue:	() => true,
+				fromSent:			() => {},
+				suspend(next, resumeId, _loopMark, setFrame) {
 					if (next.kind !== 'yield')
 						throw "'await' is not supported in generators yet";
 					if (next.delegate)
 						throw "'yield*' delegation is not supported";
-					// `valueWtype` (`IteratorResult<Y,R>.value`'s own real, already-resolved type -- see its own comment above), not the bare `yWtype` (identical whenever `Y` and `R`
-					// happen to be the same type, but a real, different representation once they're not): this constructor's own single `value` param always expects exactly one
-					// physical shape, whichever path -- yield or return -- is calling it.
-					if (next.operand)
-						emitAs(next.operand, fnCtx, valueWtype);
-					else
-						fnCtx.emitDefaultValue(valueWtype, types, toValType);
+					value(next.operand, fnCtx);
 					setFrame(resumeId);
-					fnCtx.emit(I.i32.const(0), I.call(resultCtor.funcIndex), I.return);
+					result(0);
 				},
-				() => {
-					// Natural completion, or a repeat call once already pinned here -- either way,
-					// idempotent: re-pin `state` to this same segment's own id, done forever after.
+				// Natural completion, or a repeat call once already here: idempotent, done forever after.
+				complete() {
 					fnCtx.emitDefaultValue(valueWtype, types, toValType);
-					fnCtx.emit(I.i32.const(1), I.call(resultCtor.funcIndex), I.return);
-				}
-			);
-			fnCtx.emit(I.loop(undefined, fnCtx.swapOut(oldOuter)));
+					result(1);
+				},
+			});
 			fnCtx.emitTrailingUnreachable(resultWtype);
-			stepInfo.body		= fnCtx.toFuncBody(2, toValType);
+			stepInfo.body = fnCtx.toFuncBody(2, toValType);
 		}, name, homeModule));
 
-		const outerResult = genClass.thisType;
-		const { funcIndex: outerFuncIndex, typeIndex: outerTypeIndex } = types.func(toParams2(params), toResults(outerResult));
-		const info: FuncInfo = { params: params.map(p => p.wtype), result: outerResult, funcIndex: outerFuncIndex, typeIndex: outerTypeIndex, hasRest: false };
-		// Module-qualified, as `compileFunc`'s is: two modules declaring the same generator name otherwise overwrite one
-		// another here, leaving a reserved `funcIndex` with no body at all -- a malformed module, not a wrong answer.
-		funcs.set(homeKey(homeModule, name), info);
-
-		worklist.push(W.withCatch(() => {
-			const ctx			= new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(outerResult), undefined, homeModule);
-			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
-			const genCtor		= ensureCtor(genClass, [], ctx);
-			const paramNames	= new Set(params.map(p => p.key as string));
-			ctx.emit(I.ref.func(stepFuncIndex), I.i32.const(machine.entryId));
-			for (const [localName, field] of localFields) {
-				if (paramNames.has(localName))
-					ctx.emit(I.local.get(ctx.lookup(localName)!.index));
-				else
-					ctx.emitDefaultValue(field.wtype, types, toValType);
-			}
-			ctx.emit(I.struct.new(frameTypeIndex), I.i32.const(sig.params.length), I.struct.new(structTypeIndex), I.call(genCtor.funcIndex), I.return);
-			info.body = ctx.toFuncBody(params.length, toValType);
-		}, name, homeModule));
-		return info;
-
+		return compileResumableOuter(name, homeModule, params, genClass.thisType, ctx => {
+			const genCtor = ensureCtor(genClass, [], ctx);
+			ctx.emit(I.ref.func(stepFuncIndex));
+			emitFrameInit(ctx, params, frame);
+			ctx.emit(I.struct.new(frame.typeIndex), I.i32.const(sig.params.length), I.struct.new(structTypeIndex), I.call(genCtor.funcIndex), I.return);
+		});
 	}
 
-	// An `async function` reuses the generator's resumable machinery (frame, `flattenStateMachine`, the loop+block dispatch), but is driven very differently: its body
-	// starts running immediately, synchronously, up to its first real suspend or its own completion, and nothing external ever "asks" it to resume -- a suspended `await`
-	// registers itself as a continuation via `Promise.then()`, so whichever other compiled code eventually calls `.resolve()` on the awaited promise re-enters the step
-	// function next. The step function therefore needs no `IteratorResult`-shaped result (`void`) and no generic `{code,env}` closure-literal shape -- both callers call
-	// its own real `funcIndex` directly -- so the frame is simply its first real param, no `envBase`/`ref.cast` indirection the way a generator's step function needs.
+	// An `async function` shares the generator's frame and dispatch but is driven differently: its body runs at once, synchronously,
+	// up to its first real suspension, and nothing external asks it to resume -- a suspended `await` registers a continuation through
+	// `Promise.then()`. So its step needs no `IteratorResult` (`void`) and no closure shape: both callers call its `funcIndex` directly,
+	// with the frame as its first param. `closureLiterals` is reused only as "a body needing placement".
 	function compileAsyncFunc(name: string, decl: FunctionDecl, homeModule = '.'): FuncInfo {
 		if (decl.typeParams?.length)
-			throw `generic function '${name}' is not supported`;
+			throw `generic async function '${name}' is not supported`;
 		const params = resolveResumableParams(decl);
 
-		// Unlike a generator's own `decl.returnType` (see `compileGeneratorFunc`'s own comment), `checkFunctionBody`'s `skipReturn` is only ever forced for a *generator*,
-		// so a plain async function's declared/inferred `Promise<R>` is trustworthy read directly, no scope-lookup workaround needed.
 		const rt = decl.returnType;
 		if (rt?.type !== 'ref' || rt.name !== 'Promise' || (rt.typeArgs?.length ?? 0) !== 1)
 			throw `function '${name}' has an unexpected inferred return type`;
-
-		const promiseClass			= ensureClass('Promise', rt.typeArgs);
+		const promiseClass	= ensureClass('Promise', rt.typeArgs);
 		if (!promiseClass)
 			throw `the 'Promise' lib class was not found`;
-		const promiseWtype			= promiseClass.thisType;
+		const promiseWtype	= promiseClass.thisType;
 
-		const envBase				= types.envBase();
-		const STATE_FIELD			= 0;
-		const widenedTypes			= collectRangeWidenings(decl.body!, libGlobal);
-		const { localFields, frameFields } = buildFrameFields(decl, params, widenedTypes);
-
-		// One more hidden field -- this function's own result Promise, resolved directly by every return and by natural completion (emitAsyncDispatch's own 'complete' handling).
-		const resultPromiseField	= frameFields.push({ type: toValType(promiseWtype), mut: true }) - 1;
-		const frameTypeIndex		= types.add({ final: true, supertypes: [envBase], type: { kind: 'struct', fields: frameFields } });
-		const machine				= BuildStateMachine(decl.body!);
-
-		// Registered like any other function (not through `ensureClosureType`, see this function's own header comment) -- `funcs`/`closureLiterals` are the only two collections
-		// the module assembly pass (`place`) ever reads bodies from, and this one has no name to register under `funcs`, so `closureLiterals` is reused purely as "a body needing
-		// placement". It is never actually taken as a first-class closure value -- the `elem declare` segment it also feeds only *permits* `ref.func`, it doesn't require using it.
+		// One hidden field after the locals: the function's own result Promise, resolved by every `return` and by completion.
+		const frame			= resumableFrame(decl, params, [{ type: toValType(promiseWtype), mut: true }]);
+		const resultPromise	= frame.extraAt;
 		const { funcIndex: stepFuncIndex, typeIndex: stepFuncTypeIndex } = types.func(
-			[{ type: { ref: frameTypeIndex, nullable: false }, id: 'frame' }, { type: toValType(W.REF_ANY), id: 'sent' }],
-			[],
-		);
-		const stepInfo: FuncInfo = { params: [{ typeIndex: frameTypeIndex, nullable: false }, W.REF_ANY], result: 'void', hasRest: false, funcIndex: stepFuncIndex, typeIndex: stepFuncTypeIndex };
+			[{ type: { ref: frame.typeIndex, nullable: false }, id: 'frame' }, { type: toValType(W.REF_ANY), id: 'sent' }], []);
+		const stepInfo: FuncInfo = { params: [{ typeIndex: frame.typeIndex, nullable: false }, W.REF_ANY], result: 'void', hasRest: false, funcIndex: stepFuncIndex, typeIndex: stepFuncTypeIndex };
 		closureLiterals.push(stepInfo);
 
 		worklist.push(W.withCatch(() => {
 			const fnCtx			= new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(), undefined, homeModule);
-			const frameLocal	= fnCtx.declareLocal('#frame', { typeIndex: frameTypeIndex, nullable: false });
+			const frameLocal	= fnCtx.declareLocal('#frame', { typeIndex: frame.typeIndex, nullable: false });
 			const sentParam		= fnCtx.declareLocal('#sent', W.REF_ANY);
-			fnCtx.closureEnv	= { envLocal: frameLocal, envTypeIndex: frameTypeIndex, fields: localFields };
-			for (const [localName, { tsType }] of localFields)
-				fnCtx.declareCaptured(localName, tsType);
-			fnCtx.widenedTypes	= widenedTypes;
 			const resolveMethod	= ensureMethod(promiseClass, 'resolve', [], fnCtx)!;
-
-			const setFrame = (state: number) => fnCtx.emit(I.local.get(frameLocal.index), I.i32.const(state), I.struct.set(frameTypeIndex, STATE_FIELD));
-
-			// `resolveMethod.params[0]`, not the bare `rWtype`, is `Promise<T>.resolve`'s own already-resolved wasm parameter type: identical for an
-			// ordinary `T`, but `void` (e.g. `Promise<void>`) was boxed to `any` by `ensureClass` -- `void` is never valid as a field/param's own type
-			// (see `addField`'s guard) -- so push a value matching what `resolve` was actually built to accept.
-			const valueWtype = resolveMethod.params[0];
-			// A plain `return expr;` resolves the function's own result Promise with `expr` and then does a bare wasm `return`, not an ordinary
-			// return of `expr` (the step function's real wasm result type is always `void`; nothing ever reads it).
-			fnCtx.onReturn = {
-				wtype: () => valueWtype,
-				emit(ctx, argument) {
-					ctx.emit(I.local.get(frameLocal.index), I.struct.get(frameTypeIndex, resultPromiseField));
-					if (argument)
-						emitAs(argument, ctx, valueWtype);
-					else
-						ctx.emitDefaultValue(valueWtype, types, toValType);
-					ctx.emit(I.call(resolveMethod.funcIndex), I.return);
-				},
+			// `resolve`'s RESOLVED param, not `T`: a `Promise<void>`'s `T` was boxed to `any` by `ensureClass`.
+			const valueWtype	= resolveMethod.params[0];
+			const resolve		= (x: Expr | undefined, ctx: FunctionContext) => {
+				ctx.emit(I.local.get(frameLocal.index), I.struct.get(frame.typeIndex, resultPromise));
+				if (x)
+					emitAs(x, ctx, valueWtype);
+				else
+					ctx.emitDefaultValue(valueWtype, types, toValType);
+				ctx.emit(I.call(resolveMethod.funcIndex), I.return);
 			};
-			// `emitResumableDispatch`'s 'suspend'/'complete' arms, specialized for async: a suspend either unwraps a non-Promise operand inline
-			// (the synchronous fast path) or registers a trampoline via `Promise.then()`; completion resolves the result Promise directly.
 
-			// One trampoline per distinct awaited element type, shared by every await site of that type: it only needs to unbox its own value and
-			// forward it (plus the frame, as its closure env -- a real `$envBase` subtype, like any closure literal's) into `stepFuncIndex`; the
-			// frame's state field, set before `.then()`, already says which resume state that call lands on.
+			// One trampoline per awaited element type, shared by every await of it: it unboxes its value and forwards it, with the frame as
+			// its closure env, into the step -- whose state field, set before `.then()`, already says where the resume lands.
 			const trampolines = new Map<string, { funcIndex: number; structTypeIndex: number }>();
 			const ensureTrampoline = (tWtype: W.Type) => {
 				const key = W.typeKey(tWtype);
@@ -8500,9 +8481,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					closureLiterals.push(tInfo);
 					worklist.push(() => {
 						const tCtx			= new FunctionContext(fnCtx.name, new Scope(libGlobal), plainReturn(), undefined);
-						const envParam		= tCtx.declareLocal('#envParam', { typeIndex: envBase, nullable: false });
+						const envParam		= tCtx.declareLocal('#envParam', { typeIndex: types.envBase(), nullable: false });
 						const valueParam	= tCtx.declareLocal('#value', tWtype);
-						tCtx.emit(I.local.get(envParam.index), I.ref.cast(frameTypeIndex), I.local.get(valueParam.index));
+						tCtx.emit(I.local.get(envParam.index), I.ref.cast(frame.typeIndex), I.local.get(valueParam.index));
 						coerceTop(tWtype, tCtx, W.REF_ANY);
 						tCtx.emit(I.call(stepFuncIndex), I.return);
 						tInfo.body			= tCtx.toFuncBody(2, toValType);
@@ -8512,129 +8493,74 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				}
 				return info;
 			};
-
 			let awaitTemp = 0;
 
-			// Same reverse-lookup idea as `emitGeneratorDispatch`'s own `sentBindings`: only a *real* Promise suspension resumes via `#sent`. The
-			// synchronous fast path writes `resultVar` inline first, so also re-writing it from `#sent` clobbers it with an earlier resume's value.
-			const sentBindings = new Map<number, { index: number; wtype: W.Type }>();
-			for (const seg of machine.segments) {
-				if (seg.next.type === 'suspend' && seg.next.resultVar && T.asPromiseRef(checkerTypeOf(seg.next.operand!, fnCtx.scope), fnCtx.scope))
-					sentBindings.set(seg.next.resumeId, fnCtx.closureEnv!.fields.get(seg.next.resultVar)!);
-			}
-
-			const oldOuter = fnCtx.swapOut();
-			fnCtx.emit(I.local.get(frameLocal.index), I.struct.get(frameTypeIndex, STATE_FIELD));
-			fnCtx.emitResumableDispatch(machine,
-				setFrame,
-				test => emitTruthy(test, fnCtx),
-				id => {
-					const sentField = sentBindings.get(id);
-					if (sentField) {
-						fnCtx.emit(I.local.get(frameLocal.index), I.local.get(sentParam.index));
-						coerceTop(W.REF_ANY, fnCtx, sentField.wtype);
-						fnCtx.emit(I.struct.set(frameTypeIndex, sentField.index));
-					}
-					emitStmts(machine.segments[id].stmts, fnCtx);
-				},
-				(next, resumeId, loopMark) => {
+			emitResumableBody(fnCtx, frame, frameLocal, sentParam, {
+				// A `return expr;` resolves the result Promise and returns nothing: the step's result is `void`, and nothing reads it.
+				onReturn: () => ({ wtype: () => valueWtype, emit: (ctx, argument) => resolve(argument, ctx) }),
+				// Only a REAL Promise suspension resumes through `#sent`: the synchronous fast path writes the local inline, and re-writing
+				// it from `#sent` would clobber it with an earlier resume's value.
+				resumesWithValue:	next => !!T.asPromiseRef(checkerTypeOf(next.operand!, fnCtx.scope), fnCtx.scope),
+				fromSent:			field => coerceTop(W.REF_ANY, fnCtx, field.wtype),
+				suspend(next, resumeId, loopMark, setFrame) {
 					if (next.kind !== 'await')
 						throw "'yield' is not supported inside an async function";
 					if (next.delegate)
 						throw "'yield*' is not supported inside an async function";
-					const operand	= next.operand!;
-					const promiseRef = T.asPromiseRef(checkerTypeOf(operand, fnCtx.scope), fnCtx.scope);
+					const operand		= next.operand!;
+					const promiseRef	= T.asPromiseRef(checkerTypeOf(operand, fnCtx.scope), fnCtx.scope);
 					if (!promiseRef) {
-						// The synchronous fast path: `operand` isn't Promise-shaped, so there's nothing to suspend on -- real JS unwraps a non-thenable `await` immediately.
-						// Still a real state transition (simpler and no less correct than trying to fall through directly; the wasm-level cost is one extra dispatch-loop iteration).
+						// Not Promise-shaped, so nothing to suspend on: JS unwraps a non-thenable `await` at once. Still a state
+						// transition -- no less correct than falling through, at the cost of one more dispatch iteration.
 						if (next.resultVar) {
-							const field = fnCtx.closureEnv!.fields.get(next.resultVar)!;
+							const field = frame.localFields.get(next.resultVar)!;
 							fnCtx.emit(I.local.get(frameLocal.index));
 							emitAs(operand, fnCtx, field.wtype);
-							fnCtx.emit(I.struct.set(frameTypeIndex, field.index));
+							fnCtx.emit(I.struct.set(frame.typeIndex, field.index));
 						} else if (emitExpr(operand, fnCtx, 'void') !== 'void') {
 							fnCtx.emit(I.drop);
 						}
 						setFrame(resumeId);
 						fnCtx.emit(I.br(fnCtx.depth - loopMark));
-
-					} else {
-						const tType		= promiseRef.typeArgs![0];
-						const tWtype	= typeOf(tType);
-						if (!tWtype)
-							throw "'await' on a Promise of an unsupported element type";
-						// `addField`/`resolveParam` already box a bare `void` reaching a field/param position as `any` (see their comments), but the
-						// trampoline closure below is built from an already-resolved `WasmType`, bypassing that fallback, so it needs its own substitution.
-						const awaitedClass		= ensureClass('Promise', [tType]);
-						if (!awaitedClass)
-							throw `the 'Promise' lib class was not found`;
-
-						emitAs(operand, fnCtx, awaitedClass.thisType);
-						const promiseLocal = fnCtx.declareLocal(`$await$${awaitTemp++}`, awaitedClass.thisType);
-						fnCtx.emit(I.local.set(promiseLocal.index));
-
-						// `state` must already say where to resume *before* calling `.then()`: an already-settled promise invokes the trampoline
-						// synchronously, reentrantly calling `stepFuncIndex` before `.then()` returns (safe: this arm ends in `return`, so nothing is redone).
-						setFrame(resumeId);
-
-						const { funcIndex: trampolineFuncIndex, structTypeIndex: trampolineStructTypeIndex } = ensureTrampoline(tWtype === 'void' ? W.REF_ANY : tWtype);
-						const thenMethod = ensureMethod(awaitedClass, 'then', [], fnCtx)!;
-						fnCtx.emit(
-							I.local.get(promiseLocal.index),
-							I.ref.func(trampolineFuncIndex), I.local.get(frameLocal.index), I.i32.const(1), I.struct.new(trampolineStructTypeIndex),
-							I.call(thenMethod.funcIndex), I.return
-						);
+						return;
 					}
+					const tType		= promiseRef.typeArgs![0];
+					const tWtype	= typeOf(tType);
+					if (!tWtype)
+						throw "'await' on a Promise of an unsupported element type";
+					const awaitedClass = ensureClass('Promise', [tType]);
+					if (!awaitedClass)
+						throw `the 'Promise' lib class was not found`;
+					emitAs(operand, fnCtx, awaitedClass.thisType);
+					const promiseLocal = fnCtx.declareLocal(`$await$${awaitTemp++}`, awaitedClass.thisType);
+					fnCtx.emit(I.local.set(promiseLocal.index));
+					// `state` must say where to resume BEFORE `.then()`: a settled promise calls the trampoline synchronously,
+					// re-entering the step before `.then()` returns (safe -- this arm ends in `return`).
+					setFrame(resumeId);
+					// A trampoline is built from a resolved `W.Type`, bypassing the `void`-as-`any` boxing a field or param gets.
+					const tramp = ensureTrampoline(tWtype === 'void' ? W.REF_ANY : tWtype);
+					fnCtx.emit(
+						I.local.get(promiseLocal.index),
+						I.ref.func(tramp.funcIndex), I.local.get(frameLocal.index), I.i32.const(1), I.struct.new(tramp.structTypeIndex),
+						I.call(ensureMethod(awaitedClass, 'then', [], fnCtx)!.funcIndex), I.return);
 				},
-				() => {
-					fnCtx.emit(I.local.get(frameLocal.index), I.struct.get(frameTypeIndex, resultPromiseField));
-					fnCtx.emitDefaultValue(valueWtype, types, toValType);
-					fnCtx.emit(I.call(resolveMethod.funcIndex), I.return);
-				}
-			);
-			fnCtx.emit(I.loop(undefined, fnCtx.swapOut(oldOuter)));
+				complete: () => resolve(undefined, fnCtx),
+			});
 			stepInfo.body = fnCtx.toFuncBody(2, toValType);
 		}, name, homeModule));
 
-		const { funcIndex: outerFuncIndex, typeIndex: outerTypeIndex } = types.func(toParams2(params), toResults(promiseWtype));
-		const info: FuncInfo = { params: params.map(p => p.wtype), result: promiseWtype, funcIndex: outerFuncIndex, typeIndex: outerTypeIndex, hasRest: false };
-		// Module-qualified, for the reason `compileGeneratorFunc`'s own registration gives.
-		funcs.set(homeKey(homeModule, name), info);
-		worklist.push(W.withCatch(() => {
-			const ctx = new FunctionContext(name, new Scope(moduleScopeOf(homeModule) ?? libGlobal), plainReturn(promiseWtype), undefined, homeModule);
-			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
-
-			const promiseCtor = ensureCtor(promiseClass, [], ctx);
-			const resultPromiseLocal = ctx.declareLocal('#resultPromise', promiseWtype);
-			// `promiseCtor.params[0]` -- not the bare `rWtype` -- matches its own real, already-resolved `initial: T` parameter (see the step
-			// function's `valueWtype` comment for why these diverge when `T` is `void`); its value never matters -- `resolve()` overwrites it.
+		return compileResumableOuter(name, homeModule, params, promiseWtype, ctx => {
+			const promiseCtor	= ensureCtor(promiseClass, [], ctx);
+			const promiseLocal	= ctx.declareLocal('#resultPromise', promiseWtype);
+			// The constructor's RESOLVED `initial: T` (see `valueWtype`); its value never matters -- `resolve()` overwrites it.
 			ctx.emitDefaultValue(promiseCtor.params[0], types, toValType);
-			ctx.emit(I.call(promiseCtor.funcIndex), I.local.set(resultPromiseLocal.index));
-
-			// Built via a real `struct.new` (a value per field) rather than `struct.new_default` + later `struct.set`s -- same reasoning as
-			// `compileGeneratorFunc`'s own construction: a non-nullable object-typed field (e.g. a `Promise<T>` param) isn't *defaultable*.
-			// Values go in declaration order, `resultPromiseField` last since the field itself was appended after every param/hoisted local.
-			const paramNames = new Set(params.map(p => p.key as string));
-			ctx.emit(I.i32.const(machine.entryId));
-			for (const [localName, field] of localFields) {
-				if (paramNames.has(localName))
-					ctx.emit(I.local.get(ctx.lookup(localName)!.index));
-				else
-					ctx.emitDefaultValue(field.wtype, types, toValType);
-			}
-			ctx.emit(I.local.get(resultPromiseLocal.index), I.struct.new(frameTypeIndex));
-
-			// Kick the body off immediately, synchronously, up to its first real suspend or completion -- real JS runs an async body right away
-			// and only returns to its caller at an `await`. The entry segment never reads `#sent`, but its declared type is non-nullable `any`,
-			// so a real (if unused) box rather than `ref.null` keeps that true.
-			ctx.emit(
-				I.f64.const(0), I.struct.new(types.box('f64')),
-				I.call(stepFuncIndex),
-				I.local.get(resultPromiseLocal.index), I.return
-			);
-			info.body = ctx.toFuncBody(params.length, toValType);
-		}, name));
-		return info;
+			ctx.emit(I.call(promiseCtor.funcIndex), I.local.set(promiseLocal.index));
+			emitFrameInit(ctx, params, frame);
+			ctx.emit(I.local.get(promiseLocal.index), I.struct.new(frame.typeIndex));
+			// Run the body at once, up to its first real suspension, as JS does. The entry segment never reads `#sent`, but it is a
+			// non-nullable `any`, so a real (unused) box keeps that true.
+			ctx.emit(I.f64.const(0), I.struct.new(types.box('f64')), I.call(stepFuncIndex), I.local.get(promiseLocal.index), I.return);
+		});
 	}
 
 
