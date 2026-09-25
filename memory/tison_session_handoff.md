@@ -31,15 +31,30 @@ functions; `emitResumableDispatch` owns its loop (`loadState`). Proven a pure re
 WAT is byte-identical (213,104 lines). **A WAT A/B over the suite is the check for any refactor that claims no
 behaviour change** -- stronger than difftest agreeing.
 
-## Queued, user-approved order
+## Queued, user-approved order (2026-09-25)
 
-1. **DONE (`143d1d8`, `089dd07`): range widening is a checker record.** `stampRangeWidenings` (checker.ts) runs when
-   `checkFunctionBody` stamps and on transform's entry bodies, and sets three fields declared on `JS.Var`:
-   `widenedType` (SOUND union of every reassignment), `stepped` (some are a number's small-int step), `countedType`
-   (the widening without the steps -- unsound, not a type). The backend's `reassignedTypeOf` states the counter BET
-   (a stepped local takes `countedType`); the 5 producer calls and `ctx.widenedTypes` are gone. WAT byte-identical.
-   Later: bound counters by their loop condition (`i < arr.length`) so the bet becomes provable.
-2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`), the largest.
+**Goal: the sound range of a `let` comes from the checker's own flow typing, not `collectRangeWidenings`.** The
+checker checks a loop body ONCE with no back edge (tsc catches `x.length; x = undefined` in a loop body -- TS18048
+-- we don't), so `collectRangeWidenings` is a syntactic stand-in. Layers, each replacing a name special case:
+1. DONE `ed1813d`: `toRange` knows the pseudo-types' ranges; `.length` (Array/string/typed arrays) declared `u32`;
+   inference unforces a pseudo-type candidate to `number` (else `xs.map(x => x.length)` was `u32[]` and truncated);
+   `emitStep` steps u32/u64. Needed first: DONE `42d3a6e`, an accessor pair is one property with a `writeType`
+   (`lookupMember(..., write)`), which fixed interface get/set pairs reading as `any` and 12 corpus false positives.
+2. **NEXT: loop fixpoint in the checker.** Loop head = entry ∪ end-of-body ∪ `continue`s, iterated unstamped and
+   muted, then one real pass. Assignments (incl. `++`/`--`, which are `unary_post`/`unary`, NOT `assign` --
+   `collectRangeWidenings` never saw `i++` at all) narrow to precise ranges in the FLOW type; declared stays `number`.
+   Widening with thresholds (i32 max, i64 max, infinity). **The user's assumption (2026-09-25): `++`/`--`, and
+   `+= a`/`-= a` where `a`'s range is within i32 (or i64), never overflow** -- they saturate at the machine-int limit
+   their operand's range sits in. `i = i + a` treated the same (my call; say so if asked). Beware false "no overlap"
+   comparisons from precise flow ranges.
+3. Then the backend takes a `let`'s representation from its stamps; delete `collectRangeWidenings`, the `Var`
+   fields `widenedType`/`countedType`/`stepped`, and `reassignedTypeOf`.
+4. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
+
+`assistant/counter-bounds.ts` measures it: of 338 counter steps in tison/src, loop-test-BOUNDED 68 -> 172 after
+layer 1; the rest are cursor tests (`toks[i]`), `for-of`, `number`-param bounds -- the assumption covers them.
+Comparison narrowing still loses a pseudo bound: `applyBound` does `toRange(resolveOwn(typeOf(B)))`, and
+`resolveOwn` unwraps `u32` to `number` -- fix in layer 2.
 
 ## Waiting on the user
 
@@ -107,7 +122,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-HEAD `089dd07`, clean.
+HEAD `ed1813d`; `src/examples/scad_parser.ts` is the USER's uncommitted edit.
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
