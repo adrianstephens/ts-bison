@@ -33,14 +33,12 @@ behaviour change** -- stronger than difftest agreeing.
 
 ## Queued, user-approved order
 
-1. **Half DONE (`143d1d8`): range widening is a checker record.** `stampRangeWidenings` (checker.ts) runs when
-   `checkFunctionBody` stamps and on transform's entry bodies; it records each declarator's widened type as an
-   inferred field, read by the backend via `widenedTypeOf(d)` (the 5 producer calls and `ctx.widenedTypes` are
-   gone). WAT byte-identical. It is NOT `typeAnnotation` (enforced, and a pseudo-type would force representation)
-   nor the binding's checking type (TS types `let a = 1; a = 2` as `number`).
-   **NEXT: split out the loop-counter EXEMPTION** (`i++` keeps the seed range -- unsound as a type, a representation
-   bet): the checker records only the SOUND range; the exemption becomes an explicit backend rule on top. Later:
-   bound counters by their loop condition (`i < arr.length`) to make it sound and move it too.
+1. **DONE (`143d1d8`, `089dd07`): range widening is a checker record.** `stampRangeWidenings` (checker.ts) runs when
+   `checkFunctionBody` stamps and on transform's entry bodies, and sets three fields declared on `JS.Var`:
+   `widenedType` (SOUND union of every reassignment), `stepped` (some are a number's small-int step), `countedType`
+   (the widening without the steps -- unsound, not a type). The backend's `reassignedTypeOf` states the counter BET
+   (a stepped local takes `countedType`); the 5 producer calls and `ctx.widenedTypes` are gone. WAT byte-identical.
+   Later: bound counters by their loop condition (`i < arr.length`) so the bet becomes provable.
 2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`), the largest.
 
 ## Waiting on the user
@@ -109,7 +107,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-HEAD `143d1d8`, clean.
+HEAD `089dd07`, clean.
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
