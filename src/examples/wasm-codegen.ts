@@ -123,7 +123,7 @@ export function bigIntType(min: bigint, max: bigint): Type | undefined {
 }
 
 // Picks the tightest integer wasm type for a known range: i32, u32, or f64.
-export function intType(min: number, max: number): Type {
+export function intType(min: number, max: number): 'i32' | 'u32' | 'f64' {
 	if (min >= -0x80000000 && max <= 0x7fffffff)
 		return 'i32';
 	if (min >= 0 && max <= 0xffffffff)

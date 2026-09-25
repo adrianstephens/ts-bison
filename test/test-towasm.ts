@@ -1354,6 +1354,33 @@ async function main() {
 	}
 
 	{
+		// A `let`'s representation is the hull of every type the checker's flow gives it -- a closure's write and a compound
+		// operator's result included, which the syntactic pre-pass it replaced missed (both wrapped an `i32`).
+		const { closureWrite, compoundResult, counter } = await compile(`
+			export function closureWrite(): number {
+				let x = 0;
+				const f = () => { x = 3000000000; };
+				f();
+				return x;
+			}
+			export function compoundResult(): number {
+				let x = 1073741824;
+				x *= 4;
+				return x;
+			}
+			export function counter(): number {
+				let n = 0;
+				for (let i = 0; i < 10; i++)
+					n += i;
+				return n;
+			}
+		`);
+		check("closureWrite() (a closure's write widens the let)", closureWrite(), 3000000000);
+		check("compoundResult() (x *= 4 holds its product)", compoundResult(), 4294967296);
+		check("counter() (a bounded counter)", counter(), 45);
+	}
+
+	{
 		// `String.split` was declared `string | RegExp` in lib.d.ts but only the RegExp half was ever
 		// implemented, so a string separator type-checked and then failed codegen trying to convert the
 		// string to a `RegExp`. The two degenerate cases are the ones worth pinning: an empty separator

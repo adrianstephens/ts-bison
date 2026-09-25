@@ -146,8 +146,15 @@ const I				= wasm.I;
 
 // The element kind of a `RawArray<T>`: a typed-array tag names its own PACKED kind directly, since
 // resolving it as a type would widen `u8` to `u32` and silently give byte storage an i32 element.
-// A counter (reassigned only by small-int steps) is BET to stay in its range without them: unsound, the price of an `i32` loop index.
-const reassignedTypeOf = (d: JS.Var<Type>) => d.stepped ? d.countedType : d.widenedType;
+// A binding's type as its slot: an integer range named as the machine int it fits -- a bare range would widen back to
+// `number` wherever the local is read through the scope.
+function slotType<T0 extends Type | undefined>(t: T0): T0 | Type {
+	const r = t && T.toRange(t);
+	if (r?.base !== 'number' || !r.integer || r.min === undefined || r.max === undefined)
+		return t;
+	const w = W.intType(Number(r.min), Number(r.max));
+	return w === 'f64' ? T.NUMBER : TS.RefType(w);
+}
 
 function rawElemKind(a: Type | undefined, resolve: (t: Type) => W.Type | undefined): W.ElementI {
 	return a && a.type === 'ref' && !a.typeArgs && T.WASM_PSEUDO_TYPES.has(a.name)
@@ -278,7 +285,7 @@ class FunctionContext extends W.FunctionContext {
 	// ever used as `Object.defineProperty`'s own target later in this same body, so that declarator can allocate its class's own extension subclass instead of the plain one.
 
 	// This function's own top-level statement list (not descending into a nested closure's own body -- the same boundary `ownBoundNames`/`collectFreeVars` use), consulted only by `ensureForwardHolder`.
-	// It finds a sibling `const`/`let` declared LATER in this same body that an EARLIER closure literal needs to forward-reference; set once after construction, alongside `widenedTypes`.
+	// It finds a sibling `const`/`let` declared LATER in this same body that an EARLIER closure literal needs to forward-reference; set once after construction.
 	ownBody?:			Stmt[];
 	// Declarators whose initializers are compiling right now, innermost last -- see `ensureForwardHolder`.
 	initializing?:		JS.Var<Type>[];
@@ -1066,7 +1073,7 @@ function containsDefineProperty(body: Stmt[]): boolean {
 }
 
 // The plain local names (see `FunctionContext.definePropertyTargets`'s own comment on why this is
-// name-based, not full scope-aware identity like `collectRangeWidenings`) ever used as
+// name-based, not full scope-aware identity) ever used as
 // `Object.defineProperty`'s own target argument anywhere in this function body, together with the
 // literal keys ever defineProperty'd onto each -- `'dynamic'` once any one of them isn't a compile-
 // time-literal string, since a non-enumerable key set can't be given real, individually-named fields
@@ -1780,6 +1787,10 @@ function substituteTypeParams(map: ReadonlyMap<string, Type>): Walker {
 // stamps its types ON the node, so two instances sharing one would each read the other's.
 function unstamped<N extends object>(built: N): N {
 	const { scope, checkedType, ...rest } = built as N & { scope?: unknown; checkedType?: unknown };
+	// A declarator is no node of its own: its binding's hull (`flowType`) is the template's too.
+	const decl = rest as { type?: unknown; declarations?: JS.Var<Type>[] };
+	if (decl.type === 'var_decl')
+		decl.declarations = decl.declarations!.map(({ flowType, ...d }) => d);
 	return rest as N;
 }
 
@@ -7350,7 +7361,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (!d.init) {
 						if (typeof d.name !== 'string')
 							throw `local '${describeBinding(d.name)}' needs an initializer`;
-						emitUninitialized(d.name, d.typeAnnotation ?? reassignedTypeOf(d) ?? T.ANY, ctx);
+						emitUninitialized(d.name, d.typeAnnotation ?? slotType(d.flowType) ?? T.ANY, ctx);
 						continue;
 					}
 					if (typeof d.name !== 'string') {
@@ -7374,7 +7385,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 					// The widened range before `T.literalTypeOf`: a loop-reassigned local's widened range must win over its initializer's narrower literal type,
 					// or its wasm local gets fixed too tight and a later out-of-range reassignment corrupts it.
-					let tsType = d.typeAnnotation ?? reassignedTypeOf(d) ?? T.literalTypeOf(d.init);
+					let tsType = d.typeAnnotation ?? slotType(d.flowType) ?? T.literalTypeOf(d.init);
 					if (!tsType && d.init.type === 'index') {
 						// The real declared element `Type`: `T[]`/`Array<T>` give `T`, but `Uint8Array`/etc resolve (`resolveClassAlias`, before `T.resolve`
 						// expands the alias) to `TypedArray<T>`, whose elements read back as `number` -- a physical-storage tag, not the real TS element type.
@@ -7424,9 +7435,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					}
 
 					// A `const` takes its initializer's PRECISE type only where that lands on a scalar: precise types make `[1, 2]` a
-					// TUPLE, not the widened `number[]`. A `let` takes the widened type (`reassignedTypeOf` covers its assignments).
+					// TUPLE, not the widened `number[]`. A `let` takes its flow's hull (`flowType`), which covers every assignment.
 					const precise = s.kind === 'const' ? ctx.typeAt(d.init, false) : undefined;
-					tsType ??= precise && W.scalarKind(typeOf(precise)) ? precise : checkerTypeOf(d.init, stmtScope);
+					tsType ??= precise && W.scalarKind(typeOf(precise)) ? slotType(precise) : checkerTypeOf(d.init, stmtScope);
 					// Unstamped = synthesized after the check pass, or a generic template's stamp suppressed/stripped.
 					// `narrowedTypeOf`, not `ctx.scope`: a narrowed scope turns a nominal `Map<K,V>` structural.
 					if (T.isAny(tsType) && !stamped)
@@ -8247,7 +8258,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				continue;	// already a param field -- real JS forbids a body-level redeclaration of a param name anyway
 			if (!d.init && !d.typeAnnotation)
 				throw `local '${localName}' needs an initializer or an explicit type`;
-			const tsType = d.typeAnnotation ?? reassignedTypeOf(d) ?? (d.init && T.literalTypeOf(d.init)) ?? checkerTypeOf(d.init!, (stmt as any).scope as Scope ?? libGlobal);
+			const tsType = d.typeAnnotation ?? slotType(d.flowType) ?? (d.init && T.literalTypeOf(d.init)) ?? checkerTypeOf(d.init!, (stmt as any).scope as Scope ?? libGlobal);
 			const wt = typeOf(tsType);
 			if (!wt || wt === 'void')
 				throw `local '${localName}' has an unsupported type`;

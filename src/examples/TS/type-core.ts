@@ -3114,6 +3114,8 @@ export class Scope {
 	// separate name-mangling scheme (e.g. backend.ts's own `homeModule`/`homeKey`) reinventing module-scoped
 	// lookup on the side.
 	private decls?:			Map<string, TS.Stmt>;
+	// A numeric `let`/`var`'s declarator, which records the hull of every type the binding takes (`flowType`).
+	private bindings?:		Map<string, JS.Var<Type>>;
 
 	//caches
 	resolving?:				Set<Type>;
@@ -3248,6 +3250,9 @@ export class Scope {
 	ownNamespace(name: string): Scope | undefined	{ return this.namespaces?.get(name); }
 	ownValue(name: string): Type | undefined		{ return this.values.get(name); }
 	addDecl(name: string, stmt: TS.Stmt)			{ (this.decls ??= new Map()).set(name, stmt); }
+	addBinding(name: string, d: JS.Var<Type>)		{ (this.bindings ??= new Map()).set(name, d); }
+	// Through function boundaries (a closure's write is the binding's too); a nearer declaration of the name shadows it.
+	binding(name: string): JS.Var<Type> | undefined	{ return this.bindings?.get(name) ?? (this.values.has(name) ? undefined : this.parent?.binding(name)); }
 
 	mergeType(name: string, type: Type, typeParams: TS.TypeParam[] | undefined, augment = false) {
 		// `augment` (an `interface` declaration) in the GLOBAL declaration space merges with a same-named

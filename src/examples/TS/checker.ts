@@ -350,154 +350,6 @@ function narrowMath(func: string, params: TS.Param[]): Type | undefined {
 }
 
 
-// Whether expression tree `e` references identifier `name` anywhere, not descending into a nested
-// arrow/function's own body (closure boundary) -- same idiom as the named-function self-reference
-// check a few hundred lines down (`e.type === 'identifier' && e.name === selfName`).
-function exprMentionsName(name: string, e: Expr): boolean {
-	return walkerB(undefined, (ex, process) =>
-		ex.type === 'identifier' && ex.name === name ? true
-		: (ex.type === 'arrow' || ex.type === 'function') ? false
-		: process(ex)).expression(e);
-}
-
-// For every un-annotated `let`/`var`, widens the numeric range beyond its initializer by unioning in every later
-// reassignment safe to fold in: `var_decl` codegen picks storage from the initializer alone, so `let scale = 1; ...; scale = scale * 4294967296;` inside a loop gets `i32` and silently wraps.
-//
-//  - `x++`/`x--`/`x += <int literal>`/`x -= <int literal>`/`x = x +- <int literal>` (a number's STEP): counted like any
-//    other assignment in the sound range, and left out of `countedType` -- which the backend may bet a counter on.
-//  - self-referential (RHS/compound operand mentions `x`) and inside a loop: fully unbounded. Always safe -- f64
-//    exactly represents every integer up to 2^53, so it only loses the narrow-type optimization.
-//  - self-referential but not inside a loop (runs at most once, no compounding risk), or not self-referential at
-//    all (`x = freshExpr`, no dependency on `x`'s own prior value): union in the RHS's own range.
-//
-// Built on `walkB`, matching `ownBoundNames`/`collectFreeVars`'s own idiom: every hook only relays `process(x)`'s own
-// result, or `false` at a closure boundary, never intentionally `true` (see walkB's own doc comment in walker.ts for
-// why that matters). Scope open/close is "do work, call `process(s)`, do more with what it returns" -- `for`'s own
-// init declarator opens via the ordinary `case 'var_decl'` handling below (walker.ts routes a `for`'s `init` through
-// the real statement walk, so that case fires for it), while `case 'for'` just bounds the loop variable's scope,
-// like a shared `try`/`catch`/`finally` scope (three separate `Statement[]` fields, not their own `block` nodes).
-//
-// One accepted imprecision: a `for`'s `init`/`test`/`update`/`body` are all visited within one `process(s)` call, so
-// `loopDepth` can't be incremented for only part of it -- an assignment to some *other* already-open variable in the
-// `init` clause itself (e.g. `for (let i = (x = 5); ...)`) is treated as "inside the loop" though `init` runs once.
-// Safe: only extra conservative widening, never incorrect narrowing.
-//
-// Known limitation: does not scan reassignments made from inside a nested closure body (mirrors `ownBoundNames`/
-// `collectFreeVars`'s own closure-boundary stop, needed there for correctness) -- a captured `let` mutated only via
-// a closure write keeps today's (possibly too-narrow) behavior.
-
-// Recorded per `let`/`var` from the check pass's stamps: `widenedType`, the range its reassignments reach; `countedType`, that
-// range leaving out a number's small-int steps (`stepped`) -- NOT sound, so no type, only a fact a representation may bet on.
-type RangeWidening = Pick<JS.Var<Type>, 'widenedType' | 'countedType' | 'stepped'>;
-export function stampRangeWidenings(body: Stmt[]): void {
-	for (const [d, w] of collectRangeWidenings(body))
-		Object.assign(d, w);
-}
-
-function collectRangeWidenings(body: Stmt[]): Map<JS.Var<Type>, RangeWidening> {
-	interface OpenTarget { d: JS.Var<Type>; base: 'number' | 'bigint'; range?: T.NumRange; counted?: T.NumRange; touched: boolean; countedTouched: boolean; stepped: boolean }
-	const open: OpenTarget[] = [];
-	const result = new Map<JS.Var<Type>, RangeWidening>();
-	let loopDepth = 0;
-
-	const findOpen = (name: string) => {
-		for (let i = open.length - 1; i >= 0; i--)
-			if (open[i].d.name === name)
-				return open[i];
-	};
-	function looped<T>(fn: ()=>T): T {
-		loopDepth++;
-		const r = fn();
-		loopDepth--;
-		return r;
-	}
-	function scoped<T>(fn: ()=>T): T {
-		const mark = open.length;
-		const r = fn();
-		while (open.length > mark) {
-			const o = open.pop()!;
-			const typeOf = (r?: T.NumRange) => r ? T.rangeToType(r) : o.base === 'bigint' ? T.BIGINT : T.NUMBER;
-			// An untouched one is recorded as nothing, CLEARING it: a generic instance's copy may carry its template's record.
-			result.set(o.d, { widenedType: o.touched ? typeOf(o.range) : undefined, countedType: o.countedTouched ? typeOf(o.counted) : undefined, stepped: o.stepped });
-		}
-		return r;
-	}
-	// "Small" means it can't push a value out of i32 range: checking only `Number.isInteger` exempted `i = i + 3000000000`
-	// (a real out-of-i32-range literal), silently overflowing `i`'s wasm local once reassigned.
-	const isSmallIntLit = (x: Expr) => x.type === 'literal' && typeof x.value === 'number' && Number.isInteger(x.value) && x.value >= -0x80000000 && x.value <= 0x7fffffff;
-	// Widened as a declaration widens. A node with no stamp gives no range, which only ever widens further.
-	const rangeOf = (e: Expr) => {
-		const t = checkedTypeOf(e);
-		return t && T.toRange(T.widenLiterals(t));
-	};
-
-	const walker = walkerB(
-		(s, process) => {
-			switch (s.type) {
-				case 'block': case 'switch': case 'try':
-					return scoped(() => process(s));
-				case 'var_decl': {
-					const r = process(s); // visits each declarator's own init first
-					if (s.kind === 'let' || s.kind === 'var')
-						s.declarations.forEach(d => {
-							if (typeof d.name === 'string' && !d.typeAnnotation && d.init) {
-								const seed = rangeOf(d.init);
-								if (seed)
-									open.push({ d, base: seed.base, range: seed, counted: seed, touched: false, countedTouched: false, stepped: false });
-							}
-						}); // open AFTER, so init can't self-reference
-					return r;
-				}
-				case 'do_while': case 'while':
-					return looped(()=> process(s));
-				case 'for':
-					return scoped(()=> looped(() => process(s)));
-				default:
-					return process(s);
-			}
-		},
-		(e, process) => {
-			if (e.type === 'arrow' || e.type === 'function')
-				return false; // separate FuncCtx, own pre-pass
-			if (e.type === 'assign' && e.target.type === 'identifier') {
-				const o = findOpen(e.target.name);
-				if (o) {
-					const op = e.operator;
-					// Steps are NUMBERS only: a bigint that left its machine-int range would wrap where JS has arbitrary
-					// precision, so an unprovable bigint reassignment widens to no range at all, which is the magnitude array.
-					const isStep = o.base === 'number' && (
-						((op === '+' || op === '-') && isSmallIntLit(e.value))
-						|| (!op
-							&& e.value.type === 'binary'
-							&& (e.value.operator === '+' || e.value.operator === '-')
-							&& e.value.left.type === 'identifier' && e.value.left.name === e.target.name
-							&& isSmallIntLit(e.value.right)
-						));
-					const r =
-						!op ? (loopDepth > 0 && exprMentionsName(e.target.name, e.value) ? undefined : rangeOf(e.value))
-					:	op === '??' || loopDepth > 0 ? undefined // every other compound op is self-referential by definition
-					:	rangeOf(e);	// a compound assignment's own stamp is its result's type
-					const widen = (x?: T.NumRange) => x && r && T.rangeUnion(x, r);
-					o.touched	= true;
-					o.range		= widen(o.range);
-					if (isStep) {
-						o.stepped = true;
-					} else {
-						o.countedTouched	= true;
-						o.counted			= widen(o.counted);
-					}
-				}
-			}
-			return process(e);
-		}
-	);
-
-	return scoped(() => {
-		walker.statements(body);
-		return result;
-	});
-}
-
 // `instance`	is `new C(...)`/`this`'s type;
 // `value`		is the class binding's type (construct sig ∩ static members).
 // `scope`:		the class's declaring scope, stamped onto every result `ref` so a member resolved elsewhere still uses it.
@@ -1351,6 +1203,24 @@ function stampFlow(value: Expr | undefined, type: Type | undefined, scope: Scope
 	(value as { flowSlot?: FlowSlot }).flowSlot ??= { type: T.stampScope(slot, scope), element };
 }
 
+// A numeric `let`/`var`'s representation must hold everything its binding is given or read as: the hull of those stamps,
+// recorded on its declarator (`flowType`) as the check stamps them. A non-numeric one takes the whole base.
+function foldFlow(scope: Scope, name: string, t: Type) {
+	const d = scope.binding(name);
+	if (!d)
+		return;
+	const r = numericSlot(t, scope), prev = d.flowType && T.toRange(d.flowType);
+	const hull = r && prev ? T.rangeUnion(prev, r) : r ?? prev;
+	d.flowType = T.rangeToType(hull ?? { base: 'number', integer: false });
+}
+
+// A write: the flow holds `t` from here, and a stamping check records it in the binding's hull (a value never read still lands in the slot).
+function assignFlow(scope: Scope, key: string, t: Type, stamp: boolean) {
+	scope.addNarrowing(key, t);
+	if (stamp)
+		foldFlow(scope, key, t);
+}
+
 // A pseudo-type as the range it is, before splitting into union members resolves it to plain `number`.
 const asRange = (t: Type) => {
 	const r = t.type === 'ref' ? T.toRange(t) : undefined;
@@ -1590,10 +1460,13 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 			: typeAnnotation ? T.resolve(scope, T.stampScope(typeAnnotation, scope), undefined, stopAtPseudoType)
 			: isEmptyArrayLiteral(d.init) ? AUTO_ARRAY
 			: d.init ? T.widenNullish(widen ? T.widenLiterals(precise!) : precise!, scope) : T.ANY);
+		// The declared type's own shape: resolving it here would bake in an interface before a later lib block merges into it.
+		if (widen && T.toRange(scope.declared(d.name)))
+			scope.addBinding(d.name, d);
 		// A numeric `let`'s flow starts at its initializer's range: its declared type stays the widened `number`.
-		const flow = widen && precise && (err || scope.isQuiet()) && numericFlow(scope.declared(d.name)!, T.toRange(precise), scope);
+		const flow = widen && precise && (err || stamp || scope.isQuiet()) && numericFlow(scope.declared(d.name)!, T.toRange(precise), scope);
 		if (flow)
-			scope.addNarrowing(d.name, flow);
+			assignFlow(scope, d.name, flow, stamp);
 		// TS 4.4 aliased conditions: a `const`'s initializer stays true for its whole lifetime, so narrowing the const
 		// also narrows through what its initializer itself would narrow (`narrow()`'s `case 'identifier'` reads this).
 		if (!widen && d.init)
@@ -1958,8 +1831,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 		const unit	= old && unitRange(old.base);
 		const next	= old && unit && T.rangeStep(old, op === '++' ? unit : T.rangeUnOp('-', unit)!);
 		const key	= T.pathKey(operand);
-		if (key && (err || scope.isQuiet()))
-			scope.addNarrowing(key, next ? T.rangeToType(next) : T.widenLiterals(argT));
+		if (key && (err || stamp || scope.isQuiet()))
+			assignFlow(scope, key, next ? T.rangeToType(next) : T.widenLiterals(argT), stamp);
 		return next && T.rangeToType(next);
 	}
 
@@ -1970,8 +1843,11 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 			return cached;
 		const result = recurseUncached(e, expected);
 		// Unlike a scope stamp, a type stamp is taken in a generic template too: an instance is a substituted COPY, re-checked, so it never inherits one.
-		if (stamp && !narrowing)
+		if (stamp && !narrowing) {
 			(e as { checkedType?: Type }).checkedType ??= result;
+			if (e.type === 'identifier')
+				foldFlow(scope, e.name, result);
+		}
 		if (!byExpected)
 			recurseCache.set(e, byExpected = new Map());
 		byExpected.set(expected, result);
@@ -2696,8 +2572,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 
 				}
 
-				// Narrowing is flow, which a quiet loop-head walk needs too; a query (no `err`, not quiet) must not mutate the scope it is asked in.
-				if ((err || scope.isQuiet()) && (e.target.type === 'identifier' || e.target.type === 'member' || e.target.type === 'index')) {
+				// Narrowing is flow, which every check needs (reporting, stamping, or a quiet loop-head walk); a query must not mutate its scope.
+				if ((err || stamp || scope.isQuiet()) && (e.target.type === 'identifier' || e.target.type === 'member' || e.target.type === 'index')) {
 					let expando = false;
 					// An accessor pair's setter judges the value; a later read still goes through the getter (`getter`, where they differ).
 					let written: Type | undefined, getter: Type | undefined;
@@ -2745,16 +2621,16 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 							if (key && !expando)
 								// Widened, whatever this call's own `widen` -- `x = "a"` narrows `x` to `string` from here on -- except a numeric
 								// slot's range, which the flow keeps precise (`x = x + 1` is a step: see `steppedRange`).
-								scope.addNarrowing(key, getter && !T.isAssignable(rt, getter, scope) ? getter : T.isAny(lt) && isEmptyArrayLiteral(e.value) ? AUTO_ARRAY
+								assignFlow(scope, key, getter && !T.isAssignable(rt, getter, scope) ? getter : T.isAny(lt) && isEmptyArrayLiteral(e.value) ? AUTO_ARRAY
 									: numericFlow(lt, e.value.type === 'binary' && (e.value.operator === '+' || e.value.operator === '-') && T.pathKey(e.value.left) === key
-										? steppedRange(before, e.value.operator, T.toRange(recurse(e.value.right))) : T.toRange(rt), scope) ?? T.widenLiterals(rt));
+										? steppedRange(before, e.value.operator, T.toRange(recurse(e.value.right))) : T.toRange(rt), scope) ?? T.widenLiterals(rt), stamp);
 						}
 					} else if (e.operator !== '??' && e.operator !== '||' && e.operator !== '&&') {
 						// A compound operator leaves the slot holding its result: a step's range for `+=`/`-=`, else the operator's.
 						const key = T.pathKey(e.target);
 						if (key && !expando) {
 							const old = T.toRange(before), by = T.toRange(rt);
-							scope.addNarrowing(key, numericFlow(lt, e.operator === '+' || e.operator === '-' ? steppedRange(before, e.operator, by) : old && by && T.rangeBinOp(e.operator, old, by), scope) ?? T.widenLiterals(compound!));
+							assignFlow(scope, key, numericFlow(lt, e.operator === '+' || e.operator === '-' ? steppedRange(before, e.operator, by) : old && by && T.rangeBinOp(e.operator, old, by), scope) ?? T.widenLiterals(compound!), stamp);
 						}
 					} else {
 						const key = T.pathKey(e.target);
@@ -3087,8 +2963,6 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 					: T.wrapReturnIfAsync(inferredPredicate(body.length === 1 && body[0].type === 'return' ? body[0].argument : undefined, returnType), inner, async);
 			}
 		}
-		if (stampTypes)
-			stampRangeWidenings(body);
 	} else {
 		// Precise (unwidened): `expected` may itself be a narrow/literal declared return type (rare, but real), so the
 		// assignability check below must see `body`'s exact inferred type, not a pre-widened one -- only the *inference*
