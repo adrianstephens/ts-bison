@@ -1431,6 +1431,46 @@ async function main() {
 	}
 
 	{
+		// A slot given a `number[]` as well as `u8[]`s holds either storage: that slot alone is stored as `any` and read dynamically,
+		// while every other `u8[]` stays packed (300 wraps to 44) and `sum` keeps its packed instance beside an open one.
+		const { escapesToGlobal, escapesToField, openLiteral } = await compile(`
+			function sum(a: u8[]): number { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }
+			let kept: u8[] = [300, 1.5];
+			function keep(a: u8[]): void { kept = a; }
+			class Base { bytes: u8[] = [1]; }
+			class Holder extends Base { constructor(public other: u8[]) { super(); } }
+			export function openLiteral(): number { return kept[0] + kept[1]; }
+			export function escapesToGlobal(): number { const xs: number[] = [300, 4]; keep(xs); const p: u8[] = [300, 5]; return sum(kept) * 100 + sum(p); }
+			export function escapesToField(): number {
+				const h = new Holder([2, 3]);
+				const xs: number[] = [300, 4];
+				h.bytes = xs;
+				const packed: u8[] = [300, 5];
+				return sum(h.bytes) * 1000 + sum(h.other) * 10 + sum(packed);
+			}
+		`);
+		check("openLiteral() (a literal in an open u8[] slot is still packed)", openLiteral(), 45);
+		check("escapesToGlobal() (a number[] escaping into a u8[] global)", escapesToGlobal(), 30449);
+		check("escapesToField() (a number[] stored in a u8[] field)", escapesToField(), 304099);
+	}
+
+	{
+		// A flow with no declaration of its own to open (an element, a method parameter, a return) opens every slot of its type instead.
+		const { viaElement, viaMethod, viaReturn } = await compile(`
+			function sum(a: u8[]): number { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }
+			class H { b: u8[] = [1]; set(v: u8[]): void { this.b = v; } }
+			let kept: u8[] = [300];
+			function get(): u8[] { return kept; }
+			export function viaElement(): number { const all: u8[][] = []; const xs: number[] = [300, 1]; all.push(xs); const p: u8[] = [300, 2]; all.push(p); return sum(all[0]) * 100 + sum(all[1]); }
+			export function viaMethod(): number { const h = new H(); const xs: number[] = [300, 1]; h.set(xs); const p: u8[] = [300, 2]; return sum(h.b) * 100 + sum(p); }
+			export function viaReturn(): number { const xs: number[] = [300, 1]; kept = xs; const p: u8[] = [300, 2]; return sum(get()) * 100 + sum(p); }
+		`);
+		check("viaElement() (a number[] pushed into a u8[][])", viaElement(), 30146);
+		check("viaMethod() (a number[] into a u8[] method parameter)", viaMethod(), 30146);
+		check("viaReturn() (an open u8[] returned)", viaReturn(), 30146);
+	}
+
+	{
 		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),
 		// a BIGINT for the 64-bit kinds, stored modulo 2^64 as JS does.
 		const { bigElement, bigUnsigned, int8Wraps, uint32Full, float32Rounds, fromNumbers } = await compile(`

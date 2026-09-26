@@ -1447,6 +1447,7 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 			: typeAnnotation ? T.resolve(scope, T.stampScope(typeAnnotation, scope), undefined, forcesSlot)
 			: isEmptyArrayLiteral(d.init) ? AUTO_ARRAY
 			: d.init ? T.widenNullish(widen ? T.widenLiterals(precise!) : precise!, scope) : T.ANY);
+		scope.addDeclarator(d.name, d);
 		// The declared type's own shape: resolving it here would bake in an interface before a later lib block merges into it.
 		if (widen && (T.toRange(scope.declared(d.name)) || forcesSlot))
 			scope.addBinding(d.name, d);
@@ -2819,6 +2820,7 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 			p.typeAnnotation = typeof p.key === 'string' ? T.widenNullish(dt, inner) : dt;
 		if (typeof p.key === 'string') {
 			inner.addValue(p.key, anno ? T.optional(anno, hasMod(p, 'optional') && !p.default) : dt ? T.widenNullish(dt, inner) : T.ANY);
+			inner.addDeclarator(p.key, p);
 		} else {
 			// The whole argument, under a name no source can spell, is the pattern's source -- so a destructured
 			// discriminated union correlates as a `const` one does, unless the body reassigns one of its names.

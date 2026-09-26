@@ -131,6 +131,8 @@ type Module			= CModule<Stmt>;
 type BindingTarget	= JS.BindingTarget;
 type FunctionDecl	= JS.FunctionDecl<Type>;
 type MethodMember	= JS.Method<Type>;
+// What a parameter can escape from: a named function or a constructor.
+type Callable		= { params: JS.Param<Type>[]; body?: Stmt[] };
 type Scope			= T.Scope;
 const Scope			= T.Scope;
 const I				= wasm.I;
@@ -353,11 +355,14 @@ class FunctionContext extends W.FunctionContext {
 	// Nor does an array literal: its storage is its elements' as narrowed (`p.t ? [p.t] : []` is a `number[]`) --
 	// which is what the checker gave the node, so those read their stamp; everything else reads its slot.
 	physicalTypeOf(e: Expr): Type {
-		return e.type === 'call' || e.type === 'new' || e.type === 'array' ? this.typeAt(e) : checkerTypeOf(e, this.scope);
+		return openReads.has(e) ? OPEN_SLOT : e.type === 'call' || e.type === 'new' || e.type === 'array' ? this.typeAt(e) : checkerTypeOf(e, this.scope);
 	}
 
 	narrowedValueTypeOf(unwrapped: Expr): Type {
 		const base = this.physicalTypeOf(unwrapped);
+		// An open slot's value is whatever storage reached it: no narrowing of its type says which.
+		if (base === OPEN_SLOT)
+			return base;
 		// `any` counts as well as a real union: a field read off a NARROWED union receiver (`w.body` inside `if (w.kind === 'w')`)
 		// has no baseline, since `ctx.scope` still sees the whole union, on which `body` doesn't exist.
 		if (!(T.isAny(base) || T.resolve(this.scope, base).type === 'union'))
@@ -1119,8 +1124,16 @@ function genericKey(name: string, typeParams: readonly TS.TypeParam[], map: Map<
 
 // What each imported module's own flows open (`collectOpenShapes`), by its body: the same walk over the same stamped AST, so a
 // later compile in the same process replays it instead of repeating it. `DBG_VERIFYSHAPES=1` walks anyway and checks it matches.
-const openedByModule		= new WeakMap<object, string[]>();
+const openedByModule		= new WeakMap<object, { shapes: string[]; slots: Slot[] }>();
+// An open slot's type, and this compile's reads of one: `any` physically, while the checker's type still names what it holds.
+const OPEN_SLOT: Type	= { type: 'ref', name: 'any' };
+// A slot with a declaration of its own: a declarator, a parameter (a parameter property is its field too), or a class field.
+type Slot = T.Declarator | JS.Field<Type>;
+let openReads: ReadonlySet<Expr> = new Set();
 const VERIFY_OPEN_SHAPES	= !!process.env.DBG_VERIFYSHAPES;
+
+// A class's constructor implementations: `ensureCtor` specializes each for its arguments' layouts, as a named function is.
+const ctorsOf = (cls: TS.Class) => (cls.body as TS.ClassMember[]).filter((m): m is MethodMember => m.type === 'method' && m.key === 'constructor' && !!m.body);
 
 function collectOpenShapes(
 	stmtHomeModule: Map<object, string>,
@@ -1128,8 +1141,47 @@ function collectOpenShapes(
 	functionDeclByName: Map<string, FunctionDecl>,
 	namedImportsByModule: Map<string, Map<string, {module: string; name: string }>>
 ) {
-	const escaping = escapingParams();
-	const openShapes = new Set<string>();
+	const escaping		= escapingParams();
+	const openShapes	= new Set<string>();
+	// A SLOT (`Slot`) that holds more than one array storage is opened alone, and so is every read of it.
+	const openSlots		= new Set<Slot>();
+	const openReads		= new Set<Expr>();
+	// The slot each flowing value lands in, where that slot is a declaration of its own.
+	const slotOf		= new WeakMap<Expr, Slot>();
+
+	// The class a value of type `t` is an instance of, and the declaration of its field `key`, inherited ones included.
+	const classDeclOf = (t: Type, scope: Scope): TS.Class | undefined => {
+		const n = T.nonNullable(t, scope);
+		const d = n.type === 'ref' ? T.ownScope(n, scope).decl(n.name) ?? LIB_DECL_MAP.get(n.name) : undefined;
+		return d?.type === 'class_decl' ? d : undefined;
+	};
+	const fieldSlot = (cls: TS.Class | undefined, key: string, scope: Scope): Slot | undefined => {
+		if (!cls)
+			return undefined;
+		for (const m of cls.body as TS.ClassMember[]) {
+			if (m.type === 'field' && m.key === key)
+				return m;
+			if (m.type === 'method' && m.key === 'constructor') {
+				const p = m.params.find(p => T.isParamProperty(p) && p.key === key);
+				if (p)
+					return p;
+			}
+		}
+		const base = cls.superClass?.type === 'identifier' ? scope.decl(cls.superClass.name) : undefined;
+		return base?.type === 'class_decl' ? fieldSlot(base, key, scope) : undefined;
+	};
+	const memberSlot = (e: Expr & { type: 'member' }, scope: Scope) => fieldSlot(classDeclOf(checkerTypeOf(e.object, scope), scope), e.property, scope);
+
+	const readsOpen = (e: Expr, scope: Scope): boolean => propagating && readsOpenIn(e, scope);
+	const readsOpenIn = (e: Expr, scope: Scope): boolean => {
+		const u = unwrapAs(e);
+		return u.type === 'identifier' ? (d => !!d && openSlots.has(d))(scope.declarator(u.name))
+			: u.type === 'member' ? (f => !!f && openSlots.has(f))(memberSlot(u, scope))
+			: u.type === 'conditional' ? readsOpenIn(u.consequent, scope) || readsOpenIn(u.alternate, scope)
+			: u.type === 'binary' && (u.operator === '??' || u.operator === '||' || u.operator === '&&') ? readsOpenIn(u.left, scope) || readsOpenIn(u.right, scope)
+			: u.type === 'assign' && !u.operator && readsOpenIn(u.value, scope);
+	};
+	const open = (id: Slot | undefined, slot: Type, scope: Scope) => id ? openSlots.add(id) : openShapes.add(openKey(slot, scope));
 
 	function importedFunction(name: string, homeModule: string) {
 		const imported = namedImportsByModule.get(homeModule)?.get(name);
@@ -1138,20 +1190,24 @@ function collectOpenShapes(
 
 	// A declared slot meeting a VALUE: an object/array literal is built AT the slot and has no layout of its own yet, so only what it holds can widen anything -- hence the descent.
 	// `erased`: an array ELEMENT slot does not survive to the literal's emit site -- `Array<T>` collapses `T` to `any` -- so the literal builds its own shape, and only then can it widen anything.
-	function noteSlot(slot: Type | undefined, value: Expr, scope: Scope, depth = 4, erased = false): void {
+	// `id`: the declaration the slot is, when it is one -- only that slot opens, not every slot of its type.
+	function noteSlot(slot: Type | undefined, value: Expr, scope: Scope, depth = 4, erased = false, id?: Slot): void {
 		if (!slot || depth < 0)
 			return;
 		// `a = b` is `b`, and `c ? a : b` or `a ?? b` either; a `new` of the slot's own class takes the slot's type arguments, built there as a literal is.
 		if (value.type === 'assign' && !value.operator)
-			return noteSlot(slot, value.value, scope, depth, erased);
+			return noteSlot(slot, value.value, scope, depth, erased, id);
 		if (value.type === 'conditional') {
-			noteSlot(slot, value.consequent, narrow(value.test, scope, true), depth, erased);
-			return noteSlot(slot, value.alternate, narrow(value.test, scope, false), depth, erased);
+			noteSlot(slot, value.consequent, narrow(value.test, scope, true), depth, erased, id);
+			return noteSlot(slot, value.alternate, narrow(value.test, scope, false), depth, erased, id);
 		}
 		if (value.type === 'binary' && (value.operator === '??' || value.operator === '||' || value.operator === '&&')) {
-			noteSlot(slot, value.left, scope, depth, erased);
-			return noteSlot(slot, value.right, value.operator === '??' ? scope : narrow(value.left, scope, value.operator === '&&'), depth, erased);
+			noteSlot(slot, value.left, scope, depth, erased, id);
+			return noteSlot(slot, value.right, value.operator === '??' ? scope : narrow(value.left, scope, value.operator === '&&'), depth, erased, id);
 		}
+		// A value read from an open slot may be any storage of its type, so an array slot it reaches holds more than one.
+		if (readsOpen(value, scope) && T.unionMembers(slot, scope).some(m => arrayPartOf(m, scope)))
+			return void open(id, slot, scope);
 		const part = T.nonNullable(slot, scope);
 		if (value.type === 'new' && value.callee.type === 'identifier' && part.type === 'ref' && (READONLY_ALIAS.get(part.name) ?? part.name) === value.callee.name)
 			return;
@@ -1187,12 +1243,12 @@ function collectOpenShapes(
 		}
 		// Typed in the slot's context, as it is built: an uncontextual `new Map` is `Map<any, any>`, and a literal may fit only in context.
 		// A call's type arguments may come from that context (`xs.find(isCtor)` as a `CallSig`), yet it returns what it was given.
-		noteTypes(slot, checkerTypeOf(unwrapAs(value), scope, true, slot), scope, depth);
+		noteTypes(slot, checkerTypeOf(unwrapAs(value), scope, true, slot), scope, depth, id);
 		if (unwrapAs(value).type === 'call')
-			noteTypes(slot, checkerTypeOf(unwrapAs(value), scope), scope, depth);
+			noteTypes(slot, checkerTypeOf(unwrapAs(value), scope), scope, depth, id);
 	}
 	// The same question with no expression to descend: a value's TYPE meeting a slot's, member-wise and through elements.
-	function noteTypes(slot: Type | undefined, value: Type | undefined, scope: Scope, depth = 4): void {
+	function noteTypes(slot: Type | undefined, value: Type | undefined, scope: Scope, depth = 4, id?: Slot): void {
 		if (!slot || !value || depth < 0)
 			return;
 		// A nullable slot holds its non-null part's values, and a readonly view is its container, physically.
@@ -1201,8 +1257,12 @@ function collectOpenShapes(
 		if (T.typeKey(s) === T.typeKey(v))
 			return;
 		const se = T.arrayLikeElement(s), ve = T.arrayLikeElement(v);
-		if (se && ve)
+		if (se && ve) {
+			// A scalar element's storage (packed `u8`, `f64`) is the array's own layout.
+			if ((ownsLayout(se, scope) || ownsLayout(ve, scope)) && layoutSketch(se, scope) !== layoutSketch(ve, scope) && T.isAssignable(v, s, scope))
+				open(id, physical(slot), scope);
 			return noteTypes(se, ve, scope, depth - 1);
+		}
 		// What a method of the value returns is what the slot's method is read as returning. Not a level deeper: the member step that reached it was.
 		// A PARAMETER is contravariant: what the slot's signature passes is what the value's own parameter has to hold, so the two
 		// swap sides. Without this a function value's parameter never meets the layouts its callers actually send it, and a slot
@@ -1247,11 +1307,16 @@ function collectOpenShapes(
 		const sub = (p: JS.Param<Type>) => ({ ...p, typeAnnotation: p.typeAnnotation && T.substituteType(p.typeAnnotation, map) });
 		return { ...sig, typeParams: undefined, params: sig.params.map(sub), rest: sig.rest && sub(sig.rest) };
 	}
-	// A named function's parameters whose value LEAVES it -- stored, returned, or passed where no per-layout instance is compiled (a
-	// closure call) -- so an instance cannot retype them. A least fixpoint: an argument to another named function escapes only if its parameter does.
-	function escapingParams(): Map<FunctionDecl, Set<string>> {
-		const escaping	= new Map<FunctionDecl, Set<string>>();
-		const decls		= [...new Set(functionDeclByName.values())].filter(d => d.body);
+	// A named function's or constructor's parameters whose value LEAVES it -- stored, returned, or passed where no per-layout instance is
+	// compiled (a closure call) -- so an instance cannot retype them. A least fixpoint: an argument to another named function escapes only if its parameter does.
+	function escapingParams(): Map<Callable, Set<string>> {
+		const escaping	= new Map<Callable, Set<string>>();
+		const classes	= [...[...moduleBodies.values()].flatMap(m => m.body.map(s => s.type === 'export_decl' ? s.declaration : s)), ...LIB_DECL_MAP.values()];
+		const ctors		= classes.flatMap(c => c?.type === 'class_decl' ? ctorsOf(c) : []);
+		// A parameter property is stored in its field.
+		for (const c of ctors)
+			escaping.set(c, new Set(c.params.flatMap(p => T.isParamProperty(p) && typeof p.key === 'string' ? [p.key] : [])));
+		const decls: Callable[] = [...[...new Set(functionDeclByName.values())].filter(d => d.body), ...ctors];
 		const calleeOf	= (callee: Expr, home: string) => callee.type === 'identifier'
 			? functionDeclByName.get(homeKey(home, callee.name)) ?? (imp => imp && functionDeclByName.get(homeKey(imp.module, imp.name)))(importedFunction(callee.name, home))
 			: undefined;
@@ -1296,78 +1361,135 @@ function collectOpenShapes(
 	}
 
 
-	for (const [moduleId, m] of moduleBodies) {
-		const modScope = m.scope as Scope;
-		if (!modScope)
-			continue;
-		// An imported module's own flows open the same shapes every time -- the same walk over the same stamped AST -- so what it
-		// opened is remembered and replayed. Only the ENTRY is walked afresh: it is the module that differs from call to call.
-		const remembered = moduleId === '.' ? undefined : openedByModule.get(m.body);
-		if (remembered && !VERIFY_OPEN_SHAPES) {
-			remembered.forEach(k => openShapes.add(k));
-			continue;
-		}
-		const before = new Set(openShapes);
-		let scope = modScope;
-		// A named function's declared parameter is NOT a slot: the callee is compiled per argument layout (test `structuralParam`).
-		// A literal argument is still built AS that parameter's type, so what it holds does meet that type's members.
-		const notASlot = new WeakSet<object>();
-		walkerB(
-			(st, process) => {
+	// One walk of every module's flows. `propagating`: a read of an open slot opens the slots it reaches, which crosses modules, so
+	// only the first walk (which does not) may replay an imported module's result from an earlier compile.
+	let propagating = false;
+	function walk() {
+		for (const [moduleId, m] of moduleBodies) {
+			const modScope = m.scope as Scope;
+			if (!modScope)
+				continue;
+			// An imported module's own flows open the same shapes every time -- the same walk over the same stamped AST -- so what it
+			// opened is remembered and replayed. Only the ENTRY is walked afresh: it is the module that differs from call to call.
+			const remembered = !propagating && moduleId !== '.' ? openedByModule.get(m.body) : undefined;
+			if (remembered && !VERIFY_OPEN_SHAPES) {
+				remembered.shapes.forEach(k => openShapes.add(k));
+				remembered.slots.forEach(d => openSlots.add(d));
+				continue;
+			}
+			const before = new Set(openShapes), slotsBefore = new Set(openSlots);
+			let scope = modScope;
+			const within = <R>(inner: Scope | undefined, fn: () => R): R => {
 				const saved = scope;
-				scope = (st as unknown as { scope?: Scope }).scope ?? scope;
-				const r = process(st);
+				scope = inner ?? scope;
+				const r = fn();
 				scope = saved;
 				return r;
-			},
-			(e, process) => {
-				if (e.type === 'call' || e.type === 'new') {
-					const callee		= unwrapAs(e.callee);
-					const calleeDecl	= callee.type === 'identifier' ? scope.decl(callee.name)
-						: callee.type === 'member' && callee.object.type === 'identifier' ? scope.namespace(callee.object.name)?.decl(callee.property) : undefined;
-					const imported		= callee.type === 'identifier' && (!calleeDecl || calleeDecl.type === 'import') ? namedImportsByModule.get(moduleId)?.get(callee.name) : undefined;
-					const monomorphized	= calleeDecl?.type === 'function_decl' || (!!imported && functionDeclByName.has(homeKey(imported.module, imported.name)));
-					if (monomorphized) {
-						// ...except at a FUNCTION-typed parameter: `structuralParams` only ever retypes one whose argument is a
-						// different STRUCT, so a closure argument gets no instance of its own and has to meet the parameter's
-						// declared signature as written -- every layout in that signature is a slot after all.
-						const decl	= calleeDecl?.type === 'function_decl' ? calleeDecl : imported && functionDeclByName.get(homeKey(imported.module, imported.name));
-						const fnAt	= (i: number) => { const a = decl?.params[i]?.typeAnnotation; return !!a && T.resolve(scope, a).type === 'function'; };
-						const escapes = (i: number) => { const k = decl?.params[i]?.key; return typeof k === 'string' && !!escaping.get(decl!)?.has(k); };
-						e.arguments.forEach((a, i) => a.type !== 'object' && a.type !== 'array' && !fnAt(i) && !escapes(i) && notASlot.add(a));
-					// The checker stamps the overload IT chose; codegen resolves its own (`resolveOverload`), so every candidate's
-					// parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
-					// Over-approximating costs speed; missing a slot miscompiles.
-					} else {
-						const fn	= T.resolve(scope, checkerTypeOf(unwrapAs(e.callee), scope));
-						const sigs	= (fn.type === 'object' ? fn.members.filter(m => m.type === (e.type === 'new' ? 'construct' : 'call')) : [])
-							.map(sig => e.type === 'new' ? instantiateConstruct(sig as TS.CallSig, checkerTypeOf(e, scope)) : sig as TS.CallSig);
-						for (const sig of sigs.length > 1 ? sigs : []) {
-							if (!sig.rest && sig.params.length < e.arguments.length)
-								continue;
-							e.arguments.forEach((arg, i) => {
-								const declared = sig.params[i]?.typeAnnotation;
-								// A parameter written over the signature's own type parameters is no slot's type.
-								if (arg.type !== 'spread' && declared && !sig.typeParams?.some(p => T.mentionsTypeParam(declared, p.name)))
-									noteSlot(declared, arg, scope);
+			};
+			// A named function's declared parameter is NOT a slot: the callee is compiled per argument layout (test `structuralParam`).
+			// A literal argument is still built AS that parameter's type, so what it holds does meet that type's members.
+			const notASlot = new WeakSet<object>();
+			walkerB(
+				(st, process) => {
+					if (st.type === 'var_decl')
+						for (const d of st.declarations)
+							if (typeof d.name === 'string' && d.init)
+								slotOf.set(d.init, d);
+					if (st.type === 'class_decl')
+						for (const m of st.body as TS.ClassMember[])
+							if (m.type === 'field' && m.value)
+								slotOf.set(m.value, m);
+					return within((st as unknown as { scope?: Scope }).scope, () => process(st));
+				},
+				(e, process) => {
+					if (e.type === 'arrow' || e.type === 'function')
+						return within((e as unknown as { scope?: Scope }).scope, () => process(e));
+					if (e.type === 'assign') {
+						const d = e.target.type === 'identifier' ? scope.declarator(e.target.name) : e.target.type === 'member' ? memberSlot(e.target, scope) : undefined;
+						if (d)
+							slotOf.set(e.value, d);
+					}
+					// A class's constructor, as a named function below: an argument lands in its parameter (a parameter property's field too),
+					// and one that does not escape is no slot, since the constructor is compiled per argument layout.
+					// The overload `ensureCtor` picks: the checker's, unless an `any` argument leaves it to the widest (`overloadForArgs`).
+					const ctors = e.type === 'new' ? (all => all.length > 1 && !e.arguments.some(a => T.isAny(checkerTypeOf(a, scope))) ? [resolveOverload('', all, e.arguments, scope)] : all)
+						((c => c ? ctorsOf(c) : [])(classDeclOf(checkerTypeOf(e, scope), scope))) : [];
+					if (e.type === 'new' && ctors.length)
+						e.arguments.forEach((a, i) => {
+							const p = ctors.length === 1 ? ctors[0].params[i] : undefined;
+							if (p && typeof p.key === 'string')
+								slotOf.set(a, p);
+							if (a.type !== 'object' && a.type !== 'array' && ctors.every(c => (p => !!p && typeof p.key === 'string' && !escaping.get(c)?.has(p.key)
+								&& !(p.typeAnnotation && T.resolve(scope, p.typeAnnotation).type === 'function'))(c.params[i])))
+								notASlot.add(a);
+						});
+					if (readsOpen(e, scope))
+						openReads.add(e);
+					if (e.type === 'call' || e.type === 'new') {
+						const callee		= unwrapAs(e.callee);
+						const calleeDecl	= callee.type === 'identifier' ? scope.decl(callee.name)
+							: callee.type === 'member' && callee.object.type === 'identifier' ? scope.namespace(callee.object.name)?.decl(callee.property) : undefined;
+						const imported		= callee.type === 'identifier' && (!calleeDecl || calleeDecl.type === 'import') ? namedImportsByModule.get(moduleId)?.get(callee.name) : undefined;
+						const monomorphized	= calleeDecl?.type === 'function_decl' || (!!imported && functionDeclByName.has(homeKey(imported.module, imported.name)));
+						if (monomorphized) {
+							// ...except at a FUNCTION-typed parameter: `structuralParams` only ever retypes one whose argument is a
+							// different STRUCT, so a closure argument gets no instance of its own and has to meet the parameter's
+							// declared signature as written -- every layout in that signature is a slot after all.
+							const decl	= calleeDecl?.type === 'function_decl' ? calleeDecl : imported && functionDeclByName.get(homeKey(imported.module, imported.name));
+							const fnAt	= (i: number) => { const a = decl?.params[i]?.typeAnnotation; return !!a && T.resolve(scope, a).type === 'function'; };
+							const escapes = (i: number) => { const k = decl?.params[i]?.key; return typeof k === 'string' && !!escaping.get(decl!)?.has(k); };
+							e.arguments.forEach((a, i) => {
+								const p = decl?.params[i];
+								if (p && typeof p.key === 'string')
+									slotOf.set(a, p);
+								if (a.type !== 'object' && a.type !== 'array' && !fnAt(i) && !escapes(i))
+									notASlot.add(a);
 							});
+						// The checker stamps the overload IT chose; codegen resolves its own (`resolveOverload`), so every candidate's
+						// parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
+						// Over-approximating costs speed; missing a slot miscompiles.
+						} else {
+							const fn	= T.resolve(scope, checkerTypeOf(unwrapAs(e.callee), scope));
+							const sigs	= (fn.type === 'object' ? fn.members.filter(m => m.type === (e.type === 'new' ? 'construct' : 'call')) : [])
+								.map(sig => e.type === 'new' ? instantiateConstruct(sig as TS.CallSig, checkerTypeOf(e, scope)) : sig as TS.CallSig);
+							for (const sig of sigs.length > 1 ? sigs : []) {
+								if (!sig.rest && sig.params.length < e.arguments.length)
+									continue;
+								e.arguments.forEach((arg, i) => {
+									const declared = sig.params[i]?.typeAnnotation;
+									// A parameter written over the signature's own type parameters is no slot's type.
+									if (arg.type !== 'spread' && declared && !notASlot.has(arg) && !sig.typeParams?.some(p => T.mentionsTypeParam(declared, p.name)))
+										noteSlot(declared, arg, scope);
+								});
+							}
 						}
 					}
-				}
-				// Every flow the CHECKER accepted, stamped on the value it accepted (`checkFlow`): a declaration, an assignment,
-				// an argument, a return, a yield, a field. Enumerating them here instead left spreads, returns and generic calls out.
-				const flow = flowSlotOf(e);
-				if (flow && !notASlot.has(e))
-					noteSlot(flow.type, e, scope, 4, flow.element);
-				return process(e);
-			}).statements(m.body);
-		const opened = [...openShapes].filter(k => !before.has(k));
-		if (remembered && remembered.slice().sort().join('\n') !== opened.slice().sort().join('\n'))
-			throw `internal: '${moduleId}' opened different shapes than the compile before it (${remembered.length} then, ${opened.length} now)`;
-		if (moduleId !== '.')
-			openedByModule.set(m.body, opened);
+					// Every flow the CHECKER accepted, stamped on the value it accepted (`checkFlow`): a declaration, an assignment,
+					// an argument, a return, a yield, a field. Enumerating them here instead left spreads, returns and generic calls out.
+					// An unannotated declarator's initializer has no stamp, yet is what the declarator holds.
+					const flow	= flowSlotOf(e);
+					const id	= flow?.element ? undefined : slotOf.get(e);
+					if (flow && !notASlot.has(e))
+						noteSlot(flow.type, e, scope, 4, flow.element, id);
+					else if (!flow && id)
+						noteSlot(checkerTypeOf(e, scope), e, scope, 4, false, id);
+					return process(e);
+				}).statements(m.body);
+			if (propagating)
+				continue;
+			const opened	= { shapes: [...openShapes].filter(k => !before.has(k)), slots: [...openSlots].filter(d => !slotsBefore.has(d)) };
+			const key		= (r: typeof opened) => [...r.shapes].sort().join('\n') + `\n${r.slots.length} slots`;
+			if (remembered && key(remembered) !== key(opened))
+				throw `internal: '${moduleId}' opened different shapes than the compile before it (${remembered.shapes.length} then, ${opened.shapes.length} now)`;
+			if (moduleId !== '.')
+				openedByModule.set(m.body, opened);
+		}
 	}
-	return openShapes;
+	walk();
+	propagating = true;
+	for (let n = -1; openSlots.size && openSlots.size !== n; walk())
+		n = openSlots.size;
+	return { openShapes, openSlots, openReads };
 }
 
 // The expando fields `collectExpandoFields` found for this shape, appended before its struct type is finalized. `optional`, because no
@@ -1937,7 +2059,7 @@ function layoutKey(name: string, args: readonly Type[], scope: Scope): string {
 // A shape opens under its struct's key, so `Iterable<[string, X]>` opens `Iterable<Y>` too; a class instantiation by its own.
 // An alias opens what it names (`TS.CallSig` is `JS.CallSig<Type>`), under the bare name its struct is registered by.
 function openKey(t: Type, scope: Scope): string {
-	let part = T.nonNullable(t, scope);
+	let part = (n => n.type === 'array' ? TS.RefType('Array', [n.element]) : n)(T.nonNullable(t, scope));
 	for (let next = T.expandRefOnce(scope, part); next.type === 'ref' && part.type === 'ref' && next.name !== part.name; next = T.expandRefOnce(scope, part))
 		part = next;
 	const entry	= part.type === 'ref' && part.typeArgs?.length && !T.isClassRef(part, scope) ? T.ownScope(part, scope).lookupType(part.name) : undefined;
@@ -1974,6 +2096,9 @@ function layoutSketch(t: Type | undefined, scope: Scope, depth = 3): string {
 	// `TemplatePart<unknown>` and `TemplatePart<Type>` are one instantiation, which substituting them apart would hide.
 	if (t.type === 'ref' && t.typeArgs?.length && !scope.type(t.name)?.isTypeParam)
 		return `${t.name}<${t.typeArgs.map(a => ownsLayout(a, scope) ? layoutArgKey(a, scope) : 'ref').join(',')}>`;
+	const machine = T.machineOf(t, scope);
+	if (machine)
+		return machine;
 	// A literal is stored as its base type: `'k'` is a string and `1 | 2` a number.
 	const r = T.widenLiterals(T.resolve(scope, t), false, true);
 	const members = T.unionMembers(r, scope).filter(m => !T.isNullish(m, scope));
@@ -2423,7 +2548,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// an all-call-signature one), so give it the same synthesized struct an object literal targeting that
 		// shape already gets, or a `const D: {a: number} = {...}` has no representation to cache into.
 		const resolved = checkedType && T.resolve(global, checkedType);
-		const wt = (checkedType && typeOf(checkedType))
+		const wt = (checkedType && typeOf(openedAs(d, checkedType)))
 			?? (resolved?.type === 'object' ? ensureAnonObjectShape(resolved)?.thisType : undefined);
 		if (!wt || wt === 'void' || !d.init)
 			return undefined;
@@ -2679,6 +2804,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (t.type === 'ref' && t.name === 'RawArray')
 			return W.ARRAY[rawElemKind(t.typeArgs?.[0], typeOf)];
 
+		// An open shape is stored as `any` and may hold any layout (`ownerFor` agrees); a union's nullable part is its members' business.
+		if (openShapes.size && t.type !== 'union' && openShapes.has(openKey(t, global)))
+			return W.REF_ANY;
 		// `T[]` is `Array<T>`, an ORDINARY lib class -- the compiler has no array representation of its own (see
 		// [[tison-array-identity]]); `Array<T>`/`ReadonlyArray<T>` already reach the class via the generic-ref branch below.
 		if (t.type === 'array') {
@@ -2692,10 +2820,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (cls)
 				return cls.thisType;
 		}
-
-		// An open shape is stored as `any` and may hold any layout (`ownerFor` agrees); a union's nullable part is its members' business.
-		if (openShapes.size && t.type !== 'union' && openShapes.has(openKey(t, global)))
-			return W.REF_ANY;
 		if (t.type === 'ref' && t.typeArgs?.length) {
 			const name = READONLY_ALIAS.get(t.name) ?? t.name;
 			const decl = LIB_DECL_MAP.get(name) ?? userGenericClassDecls.get(name);
@@ -2825,8 +2949,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// of `T | undefined` (`if (!r) return; r.min`) comes back `any` there.
 		const unwrapped	= unwrapAs(e);
 		const base		= ctx.physicalTypeOf(unwrapped);
-		if (!T.isAny(base))
-			return typeOf(base);
+		const w			= !T.isAny(base) ? typeOf(base) : undefined;
+		// A local of one concrete class holds that class, though its type reads `any` (an opened type, a dispatcher's arm).
+		const local		= unwrapped.type === 'identifier' && (!w || W.isAny(w)) ? ctx.lookup(unwrapped.name)?.wtype : undefined;
+		if (W.isRef(local) && !W.isAny(local))
+			return local;
+		if (w)
+			return w;
 		// A narrowing to just null/undefined (`a = undefined`) says nothing about the slot, which is still `any`; `void` is not
 		// one of those -- it is a real answer. A call that yields nothing (`u.forEach(...)`, whose receiver `ctx.scope` alone
 		// sees as possibly-undefined, so `base` is `any`) must stay `void`, or the union dispatch that compiles it asks every
@@ -3351,9 +3480,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		//	return 'ref';
 		// `narrowedTypeOf`, not `arrayKindOf`'s plain `ctx.scope` view: a value NARROWED out of `T | undefined` still reads
 		// as the whole union there, so a field off it comes back `any` with no array kind (`[...a.rights, ...b.rights]` after `a && b`).
+		// A value STORED as `any` (an opened `u8[]`) holds whatever storage reached it, whatever its type's element says.
 		const nt = ctx.narrowedTypeOf(e);
 		const wt = typeOf(nt);
-		return storageKindOf(wt) ?? elementKindOfType(nt, ctx.scope);
+		return W.isAny(wt) ? undefined : storageKindOf(wt) ?? elementKindOfType(nt, ctx.scope);
 	}
 
 	// `ownerOf` for a value about to be indexed into (`e[i]`) via generic class-method dispatch (`Array<T>.get(i)`); the
@@ -4043,7 +4173,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// A slot that is itself such a class is what the literal was built AS: `coerceValue` boxes straight into it.
 			if (W.isArr(got) && !W.isArr(want) && !(W.isRef(want) && storageKindOf(want) === got.arr)) {
 				const k = got.arr;
-				const owner = (t: Type | undefined) => { const w = t && typeOf(t); return W.isRef(w) && storageKindOf(w) === k ? w : undefined; };
+				// An array's own class even where its type is an OPEN slot (stored as `any`): the value in that slot is still that class.
+				const classOf = (t: Type) => (el => el ? ensureClass('Array', [el])?.thisType : typeOf(t))(T.arrayLikeElement(T.nonNullable(t, ctx.scope)));
+				const owner = (t: Type | undefined) => { const w = t && classOf(t); return W.isRef(w) && storageKindOf(w) === k ? w : undefined; };
 				const ownT = checkerTypeOf(unwrapAs(e), ctx.scope);
 				const ownW = typeOf(ownT);
 				const isArrayValue = W.isRef(ownW) && storageKindOf(ownW) !== undefined;
@@ -4485,6 +4617,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const want = typeOf(p.typeAnnotation);
 			if (arg.type === 'array' && storageKindOf(want))
 				return p;
+			// A read of an open slot may be any storage of its type: an instance of its own takes it as it is.
+			if (ctx.narrowedTypeOf(arg) === OPEN_SLOT && W.isRef(want) && !W.isAny(want)) {
+				changed = true;
+				return { ...p, typeAnnotation: OPEN_SLOT };
+			}
 			const got = wtypeOf(arg, ctx);
 			if (!W.isRef(want) || !W.isRef(got)
 				|| want.ref === got.ref || want.ref === 'any' || got.ref === 'any' || isSubclassOf(got.ref, want.ref))
@@ -6491,9 +6628,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// An empty literal has no elements for `arrayKindOf` to read and the checker types it `never[]`/`any[]` (always 'ref'): `want`'s kind, else the CONTEXTUAL
 				// element type, which is what its non-empty sibling would infer (`[]` beside `[1,2]` in `number[][]` must be the same `f64` array, not boxed-`any`).
 				// A slot naming its storage is what the literal is built AS (a `u8[]` is packed bytes), whatever its elements' own kind.
-				const kind = wantArr === 'ref' || (W.isAny(want) && contextForcesAny) ? 'ref'
-					: wantArr ?? (e.elements.length === 0 ? (contextualElement && W.elementKind(typeOf(T.resolve(ctx.scope, contextualElement)))) ?? arrayKindOf(e, ctx)
-					: arrayKindOf(e, ctx));
+				const contextKind = contextualElement && (e.elements.length === 0 || !contextForcesAny) ? rawElemKind(contextualElement, typeOf) : undefined;
+				const kind = wantArr === 'ref' || (W.isAny(want) && contextForcesAny) ? 'ref' : wantArr ?? contextKind ?? arrayKindOf(e, ctx);
 				if (!kind)
 					throw 'array literals are only supported for number[]/boolean[]/T[]';
 				// A packed element is pushed as the `i32` it is stored from.
@@ -7404,7 +7540,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (!d.init) {
 						if (typeof d.name !== 'string')
 							throw `local '${describeBinding(d.name)}' needs an initializer`;
-						emitUninitialized(d.name, d.typeAnnotation ?? slotType(d.flowType) ?? T.ANY, ctx);
+						emitUninitialized(d.name, openedAs(d, d.typeAnnotation ?? slotType(d.flowType) ?? T.ANY), ctx);
 						continue;
 					}
 					if (typeof d.name !== 'string') {
@@ -7486,7 +7622,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (T.isAny(tsType) && !stamped)
 						tsType = ctx.narrowedTypeOf(d.init);
 
-					const wtype = typeOf(tsType);
+					// The declared type stays the initializer's context: a literal is built as a `u8[]` even into an open slot.
+					const slotT = openedAs(d, tsType);
+					const wtype = typeOf(slotT);
 					if (!wtype) {
 						// Let the actual lowering throw its own more specific error first (e.g. indexing a `string`) -- only fall back to this generic message if it didn't.
 						emitExpr(d.init, ctx);
@@ -7517,7 +7655,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// must BE a holder from the start (`needsHolder`), declared before `d.init` compiles so a closure inside the initializer captures the holder too,
 							// and the store below goes through the same path a forward reference already took.
 							if (!ctx.lookup(d.name)?.holderInner && needsHolder(ctx, d.name))
-								declareHolder(ctx, d.name, wtype, tsType);
+								declareHolder(ctx, d.name, wtype, slotT);
 							// A value read through an ERASED instantiation (`Parser<Expr[]>` is `Parser<any>`) is built with `any` where the checker's type
 							// names a reference, and no conversion reaches the precise layout; the local keeps what was built, and its reads cast back.
 							const mayKeep	= s.kind === 'const' && !d.typeAnnotation && !ctx.lookup(d.name)?.holderInner && typeof wtype === 'string';
@@ -7535,7 +7673,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 								ctx.emit(I.local.set(scratch), I.local.get(forwardHolder.index), I.local.get(scratch));
 								ctx.emit(I.struct.set((forwardHolder.wtype as { typeIndex: number }).typeIndex, 0));
 							} else {
-								ctx.emit(I.local.set(ctx.declareValue(d.name, storage, tsType).index));
+								ctx.emit(I.local.set(ctx.declareValue(d.name, storage, slotT).index));
 							}
 						}
 					} finally {
@@ -8092,7 +8230,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `earlierNames`/`scope` are only ever passed by `resolveParams` below -- needed both to validate an earlier-parameter-referencing default
 	// (`isReemittableDefault`) and to infer that default's type against a scope that actually has those earlier parameters declared (`libGlobal` can't see them).
 	function resolveParam(p: JS.Param<Type>, earlierNames?: ReadonlySet<string>, scope: Scope = libGlobal, calleeOnly = false): ResolvedParam {
-		let tsType = p.typeAnnotation;
+		let tsType = p.typeAnnotation && openedAs(p, p.typeAnnotation);
 		const calleeSide = !!p.default && (calleeOnly || !isReemittableDefault(p.default, earlierNames));
 		if (p.default)
 			tsType ??= checkerTypeOf(p.default, scope);
@@ -9142,7 +9280,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					else if (!m.modifiers?.includes('static') && !(hasMod(m, 'declare') && info.superClass?.fieldIndex.has(m.key)))
 						// Neither an annotation nor an initializer (`opts;`): the type lives only in the constructor's `this.opts = ...`,
 						// which `classShapes` already infers -- ask the checker for the member rather than re-deriving it from the AST here.
-						addField(info, m.key, m.typeAnnotation ?? (m.value ? checkerTypeOf(m.value, homeScope) : T.lookupMember(info.thisTsType, m.key, homeScope)), !m.value && (hasMod(m, 'optional') || hasMod(m, 'declare')));
+						addField(info, m.key, (t => t && openedAs(m, t))(m.typeAnnotation ?? (m.value ? checkerTypeOf(m.value, homeScope) : T.lookupMember(info.thisTsType, m.key, homeScope))), !m.value && (hasMod(m, 'optional') || hasMod(m, 'declare')));
 
 				} else if (m.type === 'method') {
 					// A computed name with a static spelling (`[Symbol.iterator]`, via `T.memberKey`) is registered under it:
@@ -9162,7 +9300,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							if (T.isParamProperty(p)) {
 								if (typeof p.key !== 'string')
 									throw `computed field names in '${name}' are not supported`;
-								addField(info, p.key, p.typeAnnotation ?? (p.default ? checkerTypeOf(p.default, libGlobal) : undefined), !p.default && hasMod(p, 'optional'));
+								addField(info, p.key, (t => t && openedAs(p, t))(p.typeAnnotation ?? (p.default ? checkerTypeOf(p.default, libGlobal) : undefined)), !p.default && hasMod(p, 'optional'));
 							}
 						}
 					}
@@ -10037,7 +10175,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 	// Both read the functions just registered: which parameters escape, and where an imported call lands.
-	const openShapes = collectOpenShapes(stmtHomeModule, moduleBodies, functionDeclByName, namedImportsByModule);
+	const { openShapes, openSlots, openReads: opened } = collectOpenShapes(stmtHomeModule, moduleBodies, functionDeclByName, namedImportsByModule);
+	openReads = opened;
+	// A slot holding more than one array storage (`collectOpenShapes`) is stored as `any`, and so is what is read from it.
+	const openedAs = (d: Slot, t: Type) => openSlots.has(d) ? OPEN_SLOT : t;
 	const { accessorKeys, pendingExtensions } = collectExpandoFields(stmtHomeModule, moduleBodies, namedImportsByModule);
 
 	// Only *functions* are seeded across every module; a non-entry module's classes/scalar globals aren't yet

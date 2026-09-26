@@ -3120,6 +3120,8 @@ export interface Semantics {
 // Where `break`/`continue` deliver their flow: a loop, a `switch`, or a labeled statement.
 export interface FlowTarget { labels: string[]; loop: boolean; breaks: Scope[]; continues: Scope[] }
 
+export type Declarator = JS.Var<Type> | JS.Param<Type>;
+
 export class Scope {
 	private values		= new Map<string, Type>();
 	private types		= new Map<string, TypeEntry>();
@@ -3137,6 +3139,8 @@ export class Scope {
 	private decls?:			Map<string, TS.Stmt>;
 	// A numeric `let`/`var`'s declarator, which records the hull of every type the binding takes (`flowType`).
 	private bindings?:		Map<string, JS.Var<Type>>;
+	// The node declaring each value named by an identifier (a declarator or a parameter): a slot's identity, where its type is not.
+	private declarators?:	Map<string, Declarator>;
 
 	//caches
 	resolving?:				Set<Type>;
@@ -3275,6 +3279,8 @@ export class Scope {
 	addBinding(name: string, d: JS.Var<Type>)		{ (this.bindings ??= new Map()).set(name, d); }
 	// Through function boundaries (a closure's write is the binding's too); a nearer declaration of the name shadows it.
 	binding(name: string): JS.Var<Type> | undefined	{ return this.bindings?.get(name) ?? (this.values.has(name) ? undefined : this.parent?.binding(name)); }
+	addDeclarator(name: string, d: Declarator)		{ (this.declarators ??= new Map()).set(name, d); }
+	declarator(name: string): Declarator | undefined	{ return this.declarators?.get(name) ?? (this.values.has(name) ? undefined : this.parent?.declarator(name)); }
 
 	mergeType(name: string, type: Type, typeParams: TS.TypeParam[] | undefined, augment = false) {
 		// `augment` (an `interface` declaration) in the GLOBAL declaration space merges with a same-named
