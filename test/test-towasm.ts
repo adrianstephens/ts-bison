@@ -1486,6 +1486,17 @@ async function main() {
 	}
 
 	{
+		// A bigint held as limbs goes into a 64-bit slot as its low 64 bits: a literal past i64's range, and a sum computed as limbs.
+		const { u64Literal, u64Sum } = await compile(`
+			export function u64Literal(): number { const x: u64 = 9223372036854775808n; return x > 1n ? 1 : 0; }
+			export function u64Sum(): number { const h: u64 = 4611686018427387904n; const x: u64 = h + h; const y: i64 = -1n; return x > y ? 1 : 0; }
+		`);
+		check("u64Literal() (a limb bigint into a u64 slot)", u64Literal(), 1);
+		check("u64Sum() (a u64 past 2^63 compares above -1n)", u64Sum(), 1);
+	}
+
+
+	{
 		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),
 		// a BIGINT for the 64-bit kinds, stored modulo 2^64 as JS does.
 		const { bigElement, bigUnsigned, int8Wraps, uint32Full, float32Rounds, fromNumbers } = await compile(`

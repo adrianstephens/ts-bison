@@ -169,6 +169,9 @@ const machineSlot = (m: T.Machine): W.Type => m === 'i8' || m === 'i16' ? 'i32' 
 // What an element of `kind` storage is emitted as before it is stored: a packed element from the `i32` it is stored from.
 const elementValueType = (kind: W.ElementI): W.Type => kind === 'ref' ? W.REF_ANY_NULLABLE : kind === 'i8' || kind === 'i16' ? 'i32' : kind;
 
+// A bigint's own representation, its limb array, whatever its nullability.
+const isBigLimbs = (w: W.Type): boolean => W.typeEq(W.isNullable(w) ? { ...w, nullable: false } : w, W.ARRAY.i32);
+
 // A function value's own properties that its closure struct stores, by field index (after `code` and `env`).
 export const CLOSURE_FIELDS = new Map([['length', 2]]);
 
@@ -3902,6 +3905,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return want;
 	}
 
+	// A lib function's index, compiled on first use.
+	function libFuncIndex(name: string): number {
+		const decl = LIB_DECL_MAP.get(name);
+		if (decl?.type !== 'function_decl')
+			throw `internal: no lib function '${name}'`;
+		return ensureFunc(name, decl).funcIndex;
+	}
+
 	function coerceTop(got: W.Type, ctx: FunctionContext, want: W.Type): void {
 		if (W.typeEq(got, want))
 			return;
@@ -4057,15 +4068,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		// A bigint (its limb array) to a NUMBER -- the mirror of `bigFromNumber` below: `6 > 5n` needs it, because a mixed comparison
 		// dispatches on the LEFT operand, so a number on the left never reaches `BigInt.compare`.
-		if (want === 'f64' && W.typeEq(W.isNullable(got) ? { ...got, nullable: false } : got, W.ARRAY.i32)) {
-			const decl = LIB_DECL_MAP.get('bigToNumber');
-			if (decl && decl.type === 'function_decl') {
-				const info = ensureFunc('bigToNumber', decl);
-				if (info) {
-					ctx.emit(I.call(info.funcIndex));
-					return;
-				}
-			}
+		if (want === 'f64' && isBigLimbs(got)) {
+			ctx.emit(I.call(libFuncIndex('bigToNumber')));
+			return;
 		}
 		if (want === 'f64') {
 			switch (got) {
@@ -4090,9 +4095,20 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				case 'u32': ctx.emit(I.i64.extend_i32_u); return;
 			}
 		}
+		// A bigint into a 64-bit slot keeps the low 64 bits of its two's complement, as a `BigInt64Array` element does.
+		if ((want === 'i64' || want === 'u64') && isBigLimbs(got)) {
+			const word	= libFuncIndex('bigWord');
+			const big	= ctx.temp('$big', got);
+			ctx.emit(
+				I.local.tee(big), I.i32.const(0), I.call(word), I.i64.extend_i32_u,
+				I.local.get(big), I.i32.const(1), I.call(word), I.i64.extend_i32_u, I.i64.const(32n), I.i64.shl,
+				I.i64.or
+			);
+			return;
+		}
 		// Must track `bigint`'s own physical representation (`builtinTypes.bigint.wtype`, currently `{arr:'u32'}`, see `lib/bigint.ts`),
 		// not assume a fixed `{arr:'i32'}`. Nullability is ignored: a non-nullable `(ref array)` is already a subtype of the nullable slot.
-		if (W.typeEq(W.isNullable(want) ? { ...want, nullable: false } : want, W.ARRAY.i32)) {
+		if (isBigLimbs(want)) {
 			const array = I.array(types.array('i32'));
 
 			// Limbs are two's complement, so an UNSIGNED value whose top bit is set takes one more, zero, limb for its sign.
@@ -4124,17 +4140,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// step with the limb encoding it has to produce. A mixed `bigint`/`number` comparison -- legal TS, and what
 				// `BigInt.toString`'s own `i > 0` loop depends on -- needs it.
 					//fall through
-				case 'f64': {
-					const decl = LIB_DECL_MAP.get('bigFromNumber');
-					if (decl && decl.type === 'function_decl') {
-						const info = ensureFunc('bigFromNumber', decl);
-						if (info) {
-							ctx.emit(I.call(info.funcIndex));
-							return;
-						}
-					}
-					break;
-				}
+				case 'f64':
+					ctx.emit(I.call(libFuncIndex('bigFromNumber')));
+					return;
 
 			}
 		}
