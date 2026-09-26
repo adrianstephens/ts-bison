@@ -1530,13 +1530,15 @@ async function main() {
 	}
 
 	{
-		// An i32 cannot hold -0: a result JS gives as -0 is computed as a float.
-		const { negZero, mulZero, modZero, negCounter } = await compile(`
+		// A literal operand is as narrow as its value, so integer arithmetic on one stays integer -- but never where JS gives -0.
+		const { literalOps, negZero, mulZero, modZero, negCounter } = await compile(`
+			export function literalOps(): number { let s = 0; for (let i = 0; i < 10; i++) s = s + i * 2; const x: i32 = 7; return s + x * 0.5; }
 			export function negZero(): number { return 1 / -0; }
 			export function mulZero(): number { const a = 0; const b = -5; return 1 / (a * b); }
 			export function modZero(): number { const a: i32 = -4; const b: i32 = 2; return 1 / (a % b); }
 			export function negCounter(): number { let s = 0; for (let i = 0; i < 1; i++) s = -i; return 1 / s; }
 		`);
+		check("literalOps() (i * 2, x * 0.5)", literalOps(), 93.5);
 		check("negZero() (-0 is a float)", negZero(), -Infinity);
 		check("mulZero() (0 * -5 is -0)", mulZero(), -Infinity);
 		check("modZero() (-4 % 2 is -0)", modZero(), -Infinity);

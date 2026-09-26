@@ -82,8 +82,9 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    DONE: 32-bit `+ - *` keeps 32 bits only where the checker's stamp (`typeAt(e, false)`) is i32/u32,
    else it is `f64` (exact JS); a compound op's proof is its SLOT. The checker stamps `x + a` in `x = x + a` with the
    STEPPED range (`stampStep`), so the user's never-overflows rule keeps such loops in `i32.add`.
-   **Perf gap, pre-existing:** a numeric LITERAL operand's wtype is `number` -> f64 (`operandInfo` reads the widened
-   `narrowedTypeOf`), so `i * 2` computes in f64; `bigintNative` already reads a literal's precise range instead.
+   DONE: a literal operand's wtype is its own value's range, and a 32-bit `+ - *` operand's is what its op emits
+   (`operandInfo`), so `s = s + i * 2` is all `i32`. `NumRange.integer` now EXCLUDES -0 (an i32 cannot hold it): `-x`
+   with x possibly 0, `0 * -n`, a `-0` literal (`T.isIntValue`) are not ints; unary `-` reads the proven result too.
    u64 values compare/add via limbs (`BigInt_add`), correct but not the cheap path.
 
 ## Waiting on the user

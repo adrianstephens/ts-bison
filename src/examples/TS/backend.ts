@@ -3557,8 +3557,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (!T.isAny(t))
 				return { wtype: typeOf(t), owner };
 		}
-		const t = ctx.narrowedTypeOf(e);
-		return { wtype: typeOf(t), owner: ownerFor(t) };
+		const t		= ctx.narrowedTypeOf(e);
+		const owner	= ownerFor(t);
+		if (e.type === 'binary' && (e.operator === '+' || e.operator === '-' || e.operator === '*')) {
+			const l = operandInfo(e.left, ctx).wtype, r = operandInfo(e.right, ctx).wtype;
+			// 32-bit arithmetic is what its own op emits: the width the checker proved, as `numericOpInline` picks it.
+			if (isInt32(l) && isInt32(r))
+				return { wtype: numericOpInline(BINARY_OP_NAMES[e.operator], l, r, ctx, typeOf(ctx.typeAt(e, false))).result, owner };
+		}
+		// A literal is emitted as a constant of any width, so its own value's range is its representation, not its widened type.
+		return { wtype: typeOf(e.type === 'literal' ? ctx.typeAt(e, false) : t), owner };
 	}
 
 	// The `ClassInfo` a static `Type` dispatches method calls against -- derived directly from the `Type` itself, never by reverse-decoding an already-collapsed `WasmType`
@@ -7089,10 +7097,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const bigintNative = () => {
 							if (method !== 'add' && method !== 'sub' && method !== 'mul')
 								return undefined;
-							// What the operand can actually PUT on the stack: its own representation, or -- for a literal, which is emitted
-							// straight as a constant -- what its proven range fits. Anything else is the magnitude array, which never narrows.
-							const kindOf = (x: Expr, w: W.Type | undefined) => W.scalarKind(w) ?? (x.type === 'literal' ? W.scalarKind(typeOf(ctx.typeAt(x, false))) : undefined);
-							const lk = kindOf(left, leftInfo.wtype), rk = kindOf(right, rightInfo.wtype);
+							// A non-scalar operand is the magnitude array, which never narrows.
+							const lk = W.scalarKind(leftInfo.wtype), rk = W.scalarKind(rightInfo.wtype);
 							if (!lk || !rk || T.typeofName(ctx.narrowedTypeOf(left), ctx.scope) !== 'bigint')
 								return undefined;
 							const result = typeOf(ctx.typeAt(e, false));
