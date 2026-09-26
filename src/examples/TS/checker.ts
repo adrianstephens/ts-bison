@@ -2763,6 +2763,9 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 
 	const inner = new Scope(scope);
 	inner.functionKind = { async, yield: generatorTypes?.yield, next: generatorTypes?.next };
+	// Every non-arrow function has its own `arguments`; an arrow reads its enclosing one's.
+	if (!('type' in fn && fn.type === 'arrow'))
+		inner.addValue('arguments', TS.RefType('IArguments'));
 	// `noStamp`: true only for the exact case the early-return above used to swallow entirely -- a muted
 	// (no `err`), declared-return-type, first-ever-walked (`fn.scope` unset, or this line wouldn't be
 	// reached at all) method belonging to a generic class's own instance scope
