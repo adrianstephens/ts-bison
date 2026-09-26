@@ -72,8 +72,8 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    copying; aliasing kept). `Scope.declarator` gives a name's declaring node; `collectOpenShapes` returns `openSlots`/
    `openReads`; codegen's `OPEN_SLOT` marks an open slot's type. **Still per-TYPE (correct, program-wide):** flows into an
    array element, a method parameter (methods aren't specialised per layout; overrides share a signature), a closure
-   parameter, a function return. **Also open:** `a.push(x)` on a `u8[]` doesn't compile (packed rest bundle, backend
-   `'push' rest param` throw).
+   parameter, a function return. A packed rest bundle (`a.push(x)` on a `u8[]`, `...xs: u8[]`) is built as a packed
+   literal is (`elementValueType`); out-of-range values WRAP (packed `array.set`), not saturate.
 2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
 3. Found, not fixed: `var` in a `for` initializer is not hoisted to function scope; numeric `let` messages print the
    precise value where tsc says `number`; mixed i32/u32 compares are SIGNED (`i32.lt_s`) -- wrong past 2^31.

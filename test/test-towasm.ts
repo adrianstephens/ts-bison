@@ -1471,6 +1471,21 @@ async function main() {
 	}
 
 	{
+		// A packed rest bundle is built as a packed literal is: `push` onto a `u8[]`/`i16[]` and a `...xs: u8[]` parameter.
+		const { pushOne, pushSpread, pushI16, restFn } = await compile(`
+			function sum(...xs: u8[]): number { let s = 0; for (const x of xs) s += x; return s; }
+			export function pushOne(): number { const a: u8[] = [1, 2]; a.push(300); return a.length * 1000 + a[2]; }
+			export function pushSpread(): number { const a: u8[] = [1]; const b: u8[] = [2, 3]; a.push(...b); return a.length * 100 + a[1] * 10 + a[2]; }
+			export function pushI16(): number { const a: i16[] = []; a.push(-5, 40000); return a[0] * 100000 + a[1]; }
+			export function restFn(): number { return sum(1, 2, 257); }
+		`);
+		check("pushOne() (push onto a u8[] wraps like a literal)", pushOne(), 3044);
+		check("pushSpread() (a u8[] spread into push)", pushSpread(), 323);
+		check("pushI16() (push onto an i16[] sign-wraps)", pushI16(), -525536);
+		check("restFn() (a u8[] rest parameter)", restFn(), 4);
+	}
+
+	{
 		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),
 		// a BIGINT for the 64-bit kinds, stored modulo 2^64 as JS does.
 		const { bigElement, bigUnsigned, int8Wraps, uint32Full, float32Rounds, fromNumbers } = await compile(`

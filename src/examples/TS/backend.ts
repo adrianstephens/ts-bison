@@ -166,6 +166,9 @@ function rawElemKind(a: Type | undefined, resolve: (t: Type) => W.Type | undefin
 // A machine type's slot, as a value or an asm operand: a narrow int is held in the 32-bit type it widens to.
 const machineSlot = (m: T.Machine): W.Type => m === 'i8' || m === 'i16' ? 'i32' : m === 'u8' || m === 'u16' ? 'u32' : m;
 
+// What an element of `kind` storage is emitted as before it is stored: a packed element from the `i32` it is stored from.
+const elementValueType = (kind: W.ElementI): W.Type => kind === 'ref' ? W.REF_ANY_NULLABLE : kind === 'i8' || kind === 'i16' ? 'i32' : kind;
+
 // A function value's own properties that its closure struct stores, by field index (after `code` and `env`).
 export const CLOSURE_FIELDS = new Map([['length', 2]]);
 
@@ -4586,10 +4589,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const kind = storageKindOf(restArrWtype) ?? elementKindOfType(resolvedParams?.[fixedCount]?.tsType, ctx.scope);
 			if (!kind)
 				throw `internal: '${label}' rest param has a non-array type`;
-			if (kind === 'i16' || kind === 'i8')
-				throw `'${label}' rest param: a 'string[]'/packed-byte-array element is not supported`;
 			const restTs = resolvedParams?.[fixedCount]?.tsType;
-			emitArrayElements(args.slice(fixedCount), ctx, kind === 'ref' ? W.REF_ANY_NULLABLE : kind, kind, types.array(kind), restTs && (k => T.restArgType(restTs, k, ctx.scope)));
+			emitArrayElements(args.slice(fixedCount), ctx, elementValueType(kind), kind, types.array(kind), restTs && (k => T.restArgType(restTs, k, ctx.scope)));
 			coerceTop(W.ARRAY[kind], ctx, restArrWtype);
 		}
 	}
@@ -6632,8 +6633,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const kind = wantArr === 'ref' || (W.isAny(want) && contextForcesAny) ? 'ref' : wantArr ?? contextKind ?? arrayKindOf(e, ctx);
 				if (!kind)
 					throw 'array literals are only supported for number[]/boolean[]/T[]';
-				// A packed element is pushed as the `i32` it is stored from.
-				emitArrayElements(e.elements, ctx, kind === 'ref' ? W.REF_ANY_NULLABLE : kind === 'i8' || kind === 'i16' ? 'i32' : kind, kind, types.array(kind), contextualElement);
+				emitArrayElements(e.elements, ctx, elementValueType(kind), kind, types.array(kind), contextualElement);
 				return W.ARRAY[kind];
 			}
 
