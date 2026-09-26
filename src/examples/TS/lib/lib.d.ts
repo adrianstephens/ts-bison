@@ -55,25 +55,21 @@ declare function bigToNumber(a: bigint): number;
 
 declare function pure(target: any, propertyKey: string, descriptor: PropertyDescriptor): void;
 
-// Pseudo-types for `__asm`'s own `P`/`R` generic args, purely so an asm-backed method can declare its
-// *real* wasm-level param/result type when it isn't `number`'s usual `f64` -- e.g. `String.charCodeAt`'s
-// index param is a genuine wasm `i32` (an array index), not a general-purpose `number`; declaring it
-// `i32` here is what tells `backend.ts` to actually emit that param as i32, not silently widen/narrow it.
-// Not used for arithmetic (never resolved by the general checker either) -- matched directly in
-// `backend.ts`'s `builtinTypes`, ahead of `T.resolve`'s alias-unwrapping, same as any other builtin name --
-// so a *plain* class field/method can use one too, not just an `__asm<P,R>` type argument (see
-// `lib/typedarray.ts`'s own fields/`get`/`set`). `u32` is wasm's usual `i32` storage, just tagged so a
-// caller/comparison knows to treat it as unsigned (see `Uint32Array.get`).
-declare type u8 = number;
-declare type i8 = number;
-declare type i16 = number;
-declare type u16 = number;
-declare type i32 = number;
-declare type i64 = number;
-declare type f32 = number;
-declare type f64 = number;
-declare type u32 = number;
-declare type u64 = number;
+// Machine types: a value that fits, and forces, the wasm slot named -- `Int<Bits, Signed>` a machine integer, `Float<Bits>` a float.
+// Built in, found through these declarations (never by a type's own name); an annotation wraps silently into its slot. To tsc,
+// which checks this lib too, each is just the JS type its value has.
+declare type Int<Bits extends 8 | 16 | 32 | 64, Signed extends boolean> = number;
+declare type Float<Bits extends 32 | 64> = number;
+declare type i8 = Int<8, true>;
+declare type u8 = Int<8, false>;
+declare type i16 = Int<16, true>;
+declare type u16 = Int<16, false>;
+declare type i32 = Int<32, true>;
+declare type u32 = Int<32, false>;
+declare type i64 = Int<64, true>;
+declare type u64 = Int<64, false>;
+declare type f32 = Float<32>;
+declare type f64 = Float<64>;
 
 declare var NaN: number;
 declare var Infinity: number;

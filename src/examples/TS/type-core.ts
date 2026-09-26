@@ -38,7 +38,6 @@ const PRIMITIVES		= new TypeSet(_PRIMITIVES);
 const TOP_TYPES			= new TypeSet(['any', 'unknown']);
 export const INTRINSIC_TYPES	= PRIMITIVES.or(TOP_TYPES);
 
-export const WASM_PSEUDO_TYPES	= new TypeSet(['i8', 'u8', 'i16', 'u16', 'i32', 'i64', 'f32', 'f64', 'u32', 'u64']);
 
 const OPAQUE		= new Set(['keyof', 'indexed_access', 'conditional', 'infer', 'mapped', 'this', 'predicate']);
 
@@ -221,22 +220,48 @@ export function freeze(t: Type): Type {
 // `integer` is always true for `bigint` (every bigint value already is one).
 export interface NumRange { base: 'number' | 'bigint'; min?: number | bigint; max?: number | bigint; integer: boolean }
 
-const intRange = (min: number, max: number): NumRange => ({ base: 'number', min, max, integer: true });
-// What a value in a pseudo-type's slot can hold: the slot's representation wraps it there.
-const PSEUDO_RANGES = new Map<string, NumRange>([
-	['i8', intRange(-0x80, 0x7f)],			['u8', intRange(0, 0xff)],
-	['i16', intRange(-0x8000, 0x7fff)],		['u16', intRange(0, 0xffff)],
-	['i32', intRange(-0x80000000, 0x7fffffff)],	['u32', intRange(0, 0xffffffff)],
-	['i64', intRange(-(2 ** 63), 2 ** 63)],	['u64', intRange(0, 2 ** 64)],
-	['f32', { base: 'number', integer: false }],	['f64', { base: 'number', integer: false }],
-]);
+// A machine type: what an application of the lib's `Int<Bits, Signed>` or `Float<Bits>` denotes.
+export type Machine = 'i8' | 'u8' | 'i16' | 'u16' | 'i32' | 'u32' | 'i64' | 'u64' | 'f32' | 'f64';
+
+// The lib's `Int`/`Float` -- declared in the ROOT scope, which is the lib's -- have their meaning built in, as TS's own `intrinsic`
+// aliases do (tsc accepts that keyword only in its own libs, and checks this one too). A user's own `Int` is just an alias.
+const isIntrinsic = (name: string, scope: Scope) => (name === 'Int' || name === 'Float') && scope.typeDeclaredIn(name) === scope.root();
+
+function intrinsicMachine(name: string, args: readonly Type[] | undefined): Machine | undefined {
+	const arg		= (i: number) => { const a = args?.[i]; return a?.type === 'literal' ? a.value : undefined; };
+	const bits		= arg(0), signed = arg(1);
+	return name === 'Int' && (bits === 8 || bits === 16 || bits === 32 || bits === 64) && typeof signed === 'boolean' ? `${signed ? 'i' : 'u'}${bits}` as const
+		: name === 'Float' && (bits === 32 || bits === 64) ? `f${bits}` as const
+		: undefined;
+}
+
+// The machine type `t` names: its alias chain from where it is declared, to an `Int`/`Float` application. By DECLARATION, never
+// by name -- a user's `type Index = Int<32, false>` is one, a user's own `type u32 = string` is not. Follows aliases only, resolving
+// nothing, so it is safe while declarations are still being hoisted.
+export function machineOf(t: Type, scope: Scope, depth = 8): Machine | undefined {
+	if (t.type !== 'ref' || depth < 0 || INTRINSIC_TYPES.has(t.name))
+		return undefined;
+	const [ns, name]	= declScopeOf(t, scope).qualified(t.name);
+	const entry			= ns?.type(name);
+	return !ns || !entry ? undefined
+		: isIntrinsic(name, ns) ? intrinsicMachine(name, t.typeArgs)
+		: !entry.typeParams?.length && entry.type.type === 'ref' ? machineOf(entry.type, ns, depth - 1)
+		: undefined;
+}
+
+// What a value in a machine type's slot can hold: the slot wraps it there.
+export function machineRange(m: Machine): NumRange {
+	if (m[0] === 'f')
+		return { base: 'number', integer: false };
+	const bits = Number(m.slice(1));
+	return m[0] === 'i'
+		? { base: 'number', integer: true, min: -(2 ** (bits - 1)), max: 2 ** (bits - 1) - 1 }
+		: { base: 'number', integer: true, min: 0, max: 2 ** bits - 1 };
+}
 
 // Reduces any resolved numeric-ish `Type` to a `NumRange`, or `undefined` if `t` isn't one at all.
 export function toRange(t?: Type): NumRange | undefined {
 	if (t) {
-		const pseudo = t.type === 'ref' && !t.typeArgs && PSEUDO_RANGES.get(t.name);
-		if (pseudo)
-			return { ...pseudo };
 		if (t.type === 'range')
 			return { base: t.base, min: t.min, max: t.max, integer: t.base === 'bigint' || !!t.integer };
 		if (t.type === 'literal' && typeof t.value === 'number')
@@ -1151,13 +1176,8 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 			// element-kind lookup (`ownerFor`'s `w.type === 'array'` case) never got a chance to see the real, concrete
 			// element type as a result, silently defaulting a scalar array field to boxed/`any` storage instead.
 			case 'array': {
-				// A wasm pseudo-type element (`i8[]`/etc, see `WASM_PSEUDO_TYPES`'s own comment) must survive resolution
-				// intact, same reason `hoistVar`'s own `stopAtPseudoType` guard exists -- backend.ts's `wasmTypeOf` matches
-				// `WASM_PSEUDO_TYPES` names directly off `t.element`, never through `resolve`'s own alias-unwrapping;
-				// resolving `i8` down to its declared `number` alias here would silently pick the wrong physical element
-				// kind for a typed-array-backed field/local (a real, observed regression -- `Uint8Array`'s own literal-
-				// argument constructor picked `f64` storage for what should stay `i8`).
-				if (t.element.type === 'ref' && !t.element.typeArgs && WASM_PSEUDO_TYPES.has(t.element.name))
+				// A machine-type element (`i8[]`) stays unresolved: resolved it is plain `number`, and the element kind it forces is lost.
+				if (machineOf(t.element, scope))
 					return t;
 				// Always `stopAtRef` here, regardless of the outer call's own value -- the element is a nested part of
 				// the *array* type, not the value resolution ultimately returns, so a named class/interface/alias element
@@ -1796,12 +1816,9 @@ export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, sk
 					return matches[0];
 				// Declaration merging is the common reason more than one part declares `prop`, usually with the *identical* type --
 				// dedupe first, which collapses back to the `matches.length === 1` case and keeps single-declaration behavior untouched.
-				// A wasm pseudo-type (`i32`/etc, see `WASM_PSEUDO_TYPES`) keys as its real alias target `number` here -- an ambient
-				// interface merged with a towasm-internal class implementing it (e.g. `TypedArray`/`lib/typedarray.ts`) commonly
-				// redeclares the same member once each way (`number` vs `i32`), which are the *same* declared type, not a genuine
-				// conflict; `hoist`'s own pre-pass always processes interfaces before classes, so `matches`' later (class) entry -
-				// the physically-precise one backend.ts itself needs - is what survives this `Map`'s last-write-wins dedup.
-				const dedupKey = (m: Type) => typeKey(m.type === 'ref' && !m.typeArgs && WASM_PSEUDO_TYPES.has(m.name) ? NUMBER : m);
+				// A machine type keys as its value type `number`: an ambient interface and the lib class implementing it declare one
+				// member each way (`number` vs `i32`), the same type. Interfaces hoist first, so the class's precise one survives.
+				const dedupKey = (m: Type) => typeKey(machineOf(m, scope) ? NUMBER : m);
 				const distinct = [...new Map(matches.map(m => [dedupKey(m), m])).values()];
 				if (distinct.length === 1)
 					return distinct[0];
@@ -2645,18 +2662,18 @@ function matchInfer(pattern: Type, actual: Type, scope: Scope, out: Map<string, 
 // TS's choice among a type parameter's candidates: covariant ones if any -- the object/array-literal ones first pooled into one
 // union (`unionObjectAndArrayLiteralCandidates`), then literals of one primitive UNION, otherwise the leftmost candidate every
 // later one is a supertype of (`getSupertypeOrUnion`); else the contravariant ones' common subtype.
-// An inferred type argument is a TS type: a pseudo-type forces its representation only where it is written, so a candidate's is `number`.
+// An inferred type argument is a TS type: a machine type forces its slot only where it is written, so a candidate's is `number`.
 // Identity-preserving where nothing changes: inference recognises its literal candidates by identity.
-function unforced(t: Type): Type {
+function unforced(t: Type, scope: Scope): Type {
 	if (t.type === 'union') {
-		const ms = t.types.map(unforced);
+		const ms = t.types.map(m => unforced(m, scope));
 		return ms.some((m, i) => m !== t.types[i]) ? combineTypes(ms) : t;
 	}
 	if (t.type === 'array') {
-		const e = unforced(t.element);
+		const e = unforced(t.element, scope);
 		return e !== t.element ? TS.ArrayType(e, t.readonly) : t;
 	}
-	return t.type === 'ref' && !t.typeArgs && WASM_PSEUDO_TYPES.has(t.name) ? NUMBER : t;
+	return machineOf(t, scope) ? NUMBER : t;
 }
 
 export function chooseInference(co: Type[], contra: Type[], scope: Scope, fromLiteral: (t: Type) => boolean = () => false): Type | undefined {
@@ -2740,7 +2757,7 @@ export class Inference {
 		const fixed = this.fixed.get(name);
 		if (fixed)
 			return fixed;
-		const co		= (this.co.get(name) ?? []).map(unforced), contra = this.contra.get(name) ?? [];
+		const co		= (this.co.get(name) ?? []).map(t => unforced(t, this.scope)), contra = this.contra.get(name) ?? [];
 		const covariant	= co.length ? chooseInference(co, [], this.scope, t => this.literal.has(t)) : undefined;
 		if (!covariant || !contra.length)
 			return covariant ?? chooseInference([], contra, this.scope);
@@ -3179,6 +3196,7 @@ export class Scope {
 
 	value(name: string): Type | undefined			{ return this.narrowings?.get(name) ?? this.values.get(name) ?? (this.flowBoundary ? this.parent?.declared(name) : this.parent?.value(name)); }
 	type(name: string): TypeEntry | undefined		{ return this.types.get(name) ?? this.parent?.type(name); }
+	typeDeclaredIn(name: string): Scope | undefined	{ return this.types.has(name) ? this : this.parent?.typeDeclaredIn(name); }
 	declared(name: string): Type | undefined		{ return this.values.get(name) ?? this.parent?.declared(name); }
 	alias(name: string): Expr | undefined			{ return this.aliases?.get(name) ?? (this.values.has(name) ? undefined : this.parent?.alias(name)); }
 	source(name: string): Expr | undefined			{ return this.sources?.get(name) ?? (this.values.has(name) ? undefined : this.parent?.source(name)); }

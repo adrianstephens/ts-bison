@@ -157,9 +157,15 @@ function slotType<T0 extends Type | undefined>(t: T0): T0 | Type {
 }
 
 function rawElemKind(a: Type | undefined, resolve: (t: Type) => W.Type | undefined): W.ElementI {
-	return a && a.type === 'ref' && !a.typeArgs && T.WASM_PSEUDO_TYPES.has(a.name)
-		? W.notUnsigned(a.name as W.Element) : W.elementKind(a && resolve(a));
+	const m = a && T.machineOf(a, LIB_TYPES);
+	return m ? W.notUnsigned(m) : W.elementKind(a && resolve(a));
 }
+
+// A machine type as an asm operand: a narrow int is carried in the 32-bit type it widens to.
+const machineOperand = (m: T.Machine): W.Type => m === 'i8' || m === 'i16' ? 'i32' : m === 'u8' || m === 'u16' ? 'u32' : m;
+// ...and as a VALUE slot. The narrow ints are storage kinds (an element, an operand), and `u64` has no value type here: those are
+// held as their `number`.
+const MACHINE_VALUE: Partial<Record<T.Machine, W.Type>> = { i32: 'i32', u32: 'u32', i64: 'i64', f32: 'f32', f64: 'f64' };
 
 // A function value's own properties that its closure struct stores, by field index (after `code` and `env`).
 export const CLOSURE_FIELDS = new Map([['length', 2]]);
@@ -183,6 +189,11 @@ const LIB_DIR		= path.join(__dirname, 'lib');
 const LIB_FILES		= ['lib.d.ts', ...fs.readdirSync(LIB_DIR).filter(f => f.endsWith('.ts') && f !== 'lib.d.ts').sort()];
 export const LIB_AST	= LIB_FILES.flatMap(f => TS.parse(fs.readFileSync(path.join(LIB_DIR, f), 'utf8')).body);
 const LIB_EXPORTS	= LIB_AST.filter(n => n.type === 'export_decl').map(n =>n.declaration);
+// The lib's type aliases alone, where each machine type is declared (`T.machineOf`), for what runs before any compile scope exists.
+const LIB_TYPES		= new T.Scope(T.TS_SEMANTICS);
+for (const n of LIB_AST)
+	if (n.type === 'type_alias_decl')
+		LIB_TYPES.addType(n.name, n.value, n.typeParams);
 const LIB_DECLS		= [
 	...[...LIB_EXPORTS, ...LIB_AST].filter(n => n.type === 'function_decl' || n.type === 'class_decl'),
 	...[...LIB_EXPORTS, ...LIB_AST].filter(n => n.type === 'var_decl').flatMap(d => d.declarations.map(decl => ({type: 'var_decl', ambient: d.ambient, kind: d.kind, ...decl} as const)))
@@ -539,15 +550,15 @@ function asmDeclaredType(t: Type, resolve?: (t: Type) => W.Type | undefined): W.
 			const builtin = builtinTypes.get(t.name)?.wtype;
 			if (builtin)
 				return builtin;
-			if (T.WASM_PSEUDO_TYPES.has(t.name))
-				return	t.name === 'i8' || t.name === 'i16' ? 'i32'
-					:	t.name === 'u8' || t.name === 'u16' ? 'u32'
-					:	t.name;
 		}
+		const m = T.machineOf(t, LIB_TYPES);
+		if (m)
+			return machineOperand(m);
 	}
 	if (t.type === 'array') {
-		if (t.element.type === 'ref' && T.WASM_PSEUDO_TYPES.has(t.element.name))
-			return W.ARRAY[W.notUnsigned(t.element.name)];
+		const m = T.machineOf(t.element, LIB_TYPES);
+		if (m)
+			return W.ARRAY[W.notUnsigned(m)];
 		const arr = W.notUnsigned(W.scalarKind(asmDeclaredType(t.element, resolve)));
 		return arr ? { arr } : W.ARRAY.ref;
 	}
@@ -675,15 +686,6 @@ const builtinTypes = new Map<string, { wtype: W.Type; class?: string }>([
 	['String',	{ wtype: W.ARRAY.i16,		class: 'String' }],
 	['bigint',	{ wtype: W.ARRAY.i32,		class: 'BigInt' }],
 	['symbol',	{ wtype: { ref: 'Symbol' },	class: 'Symbol' }],
-	// Pseudo-types from `lib.d.ts` (`declare type i32 = number`, etc) -- real wasm value types, for a field/method whose storage isn't the usual `number`->`f64` mapping (see `lib/typedarray.ts`'s `Uint8Array`).
-	// `class: 'Number'` because that is exactly what each one is an alias OF: without it a value that
-	// happened to get a storage refinement had no method owner at all, so `let i = 0; i.toString()`
-	// failed as "unknown method" where `const n: number = 0; n.toString()` worked.
-	['i32',		{ wtype: 'i32',				class: 'Number' }],
-	['i64',		{ wtype: 'i64',				class: 'Number' }],
-	['f32',		{ wtype: 'f32',				class: 'Number' }],
-	['f64',		{ wtype: 'f64',				class: 'Number' }],
-	['u32',		{ wtype: 'u32',				class: 'Number' }],
 ]);
 
 const UNARY_OP_NAMES = {
@@ -1905,7 +1907,7 @@ function hiddenFieldType(name: string): Type {
 // A type argument that changes a generic's physical layout: a value stored unboxed, or a typed-array tag. Any other
 // occupies one ref slot whatever it is, and keying on the finite set of these also bounds `Box<T[]>`-style recursion.
 function ownsLayout(t: Type, scope: Scope): boolean {
-	if (t.type === 'ref' && !t.typeArgs && T.WASM_PSEUDO_TYPES.has(t.name))
+	if (T.machineOf(t, scope))
 		return true;
 	const r = T.resolve(scope, t);
 	return r.type === 'ref' && (r.name === 'number' || r.name === 'boolean' || r.name === 'any');
@@ -1913,8 +1915,9 @@ function ownsLayout(t: Type, scope: Scope): boolean {
 
 // The tag is read UNRESOLVED on purpose: `T.resolve` collapses every `TypedArray` tag alike to plain `number`.
 function layoutArgKey(t: Type, scope: Scope): string {
-	if (t.type === 'ref' && !t.typeArgs && T.WASM_PSEUDO_TYPES.has(t.name))
-		return t.name;
+	const m = T.machineOf(t, scope);
+	if (m)
+		return m;
 	// A structural shape keys by its members in sorted order: `E & {id}` and a literal's `{id, ...E's}` are one type and one layout.
 	const r		= resolveParts(t, scope);
 	const shape	= r.type === 'object' || r.type === 'intersection' ? T.resolveObjectType(r, scope) : undefined;
@@ -2117,6 +2120,9 @@ function touchesMemory(instrs: readonly wasm.LooseInstr[]): boolean {
 
 // Checks builtinTypes before T.resolve to avoid expanding a hoisted class name and losing it.
 function wasmTypeOf(t: Type, global: Scope): W.Type | undefined {
+	const m = T.machineOf(t, global);
+	if (m)
+		return MACHINE_VALUE[m] ?? 'f64';
 	if (t.type === 'ref' && !t.typeArgs && builtinTypes.has(t.name))
 		return builtinTypes.get(t.name)!.wtype;
 	if (t.type === 'range' && t.base === 'number')
@@ -2140,8 +2146,8 @@ function wasmTypeOf(t: Type, global: Scope): W.Type | undefined {
 	const w = T.widenLiterals(t.type === 'union' ? T.combineTypes(t.types.map(m => T.resolve(global, m))) : T.resolve(global, t), false, true);
 	if (w.type === 'array' || (w.type === 'ref' && (w.name === 'Array' || w.name === 'ReadonlyArray'))) {
 		const elemType = w.type === 'array' ? w.element : w.typeArgs![0];
-		const we = elemType.type === 'ref' && !elemType.typeArgs && (elemType.name === 'i8' || elemType.name === 'u8') ? 'i8'
-			: W.elementKind(wasmTypeOf(elemType, global));
+		const em = T.machineOf(elemType, global);
+		const we = em === 'i8' || em === 'u8' ? 'i8' : W.elementKind(wasmTypeOf(elemType, global));
 		return we ? W.ARRAY[we] : undefined;
 	}
 
@@ -2668,6 +2674,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 	}
 	function typeOfUncached(t: Type): W.Type | undefined {
+		// A machine type's representation is the slot it names, which resolving (to its value type) would lose.
+		if (T.machineOf(t, global))
+			return wasmTypeOf(t, global);
 		if (t.type === 'ref' && t.name === 'RawArray')
 			return W.ARRAY[rawElemKind(t.typeArgs?.[0], typeOf)];
 
@@ -3404,6 +3413,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// Same fast path `wasmTypeOf` needs, for the same reason -- a hoisted `builtinTypes` name would
 		// otherwise fully expand via its own `declScope` before reaching the `w.type === 'ref'` check below.
 		if (t.type === 'ref') {
+			if (T.machineOf(t, global))
+				return builtinTypeOwner('number');
 			if (builtinTypes.has(t.name))
 				return builtinTypeOwner(t.name);
 /*
@@ -8115,7 +8126,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const context = checkerInferTypeArgMap({ params: [], returnType, typeParams }, [], undefined, scope, undefined, want);
 			for (const [name, t] of map) {
 				const wanted = context.get(name);
-				if (wanted && (T.isRef(wanted, 'number') || T.isRef(wanted, 'bigint')) && T.isRefOf(t, T.WASM_PSEUDO_TYPES) && T.isAssignable(t, wanted, scope))
+				if (wanted && (T.isRef(wanted, 'number') || T.isRef(wanted, 'bigint')) && T.machineOf(t, scope) && T.isAssignable(t, wanted, scope))
 					map.set(name, wanted);
 			}
 		}
@@ -8933,9 +8944,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	function ensureClass(name: string, typeArgs?: Type[], declScope?: Scope): ClassInfo | undefined {
 		// A generic instantiation whose surviving type argument (`Box<number>`) is cached under a composite key -- keying off
 		// the *unresolved* class name, not `T.resolve`'s expanded form, keeps identically-shaped classes from colliding.
-		// A wasm pseudo-type argument (`TypedArray<u8>`/`<i32>`, see `T.WASM_PSEUDO_TYPES`) is kept by its own name because
-		// `T.resolve` collapses every one to plain `number`, which would key `TypedArray<u8>` and `<i32>` identically and
-		// wrongly share one physical class, $elem-tagged by whichever instantiated first.
+		// A machine-type argument (`TypedArray<u8>`/`<i32>`) keys by its machine type: `T.resolve` collapses every one to plain
+		// `number`, which would key `TypedArray<u8>` and `<i32>` identically and share one physical class.
 		// An argument earns its own physical instantiation only when it changes the LAYOUT -- when the value is stored
 		// UNBOXED. A reference type occupies one ref slot, so swapping refs cannot reshape a struct; only a scalar
 		// (`number` -> f64, `boolean` -> i32) or a typed-array tag can. Everything else collapses to `any`, so a conversion
@@ -9182,9 +9192,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 		if (decl.typeParams && typeArgs) {
 			decl.typeParams.forEach((p, i) => {
-				const t = typeArgs[i];
-				if (t.type === 'ref' && T.WASM_PSEUDO_TYPES.has(t.name)) {
-					defines[p.name] = t.name;
+				const m = T.machineOf(typeArgs[i], global);
+				if (m) {
+					defines[p.name] = m;
 				} else {
 					const w = typeOf(typeArgs[i]);
 					if (typeof w === 'string')

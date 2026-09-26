@@ -34,8 +34,6 @@
 // (`new Uint8Array([1, 2, 3])`, see the last overload's own comment for the one optimization opportunity
 // still on the table there).
 
-declare type i8 = number;
-
 export class ArrayBuffer {
 	get byteLength(): number	{ return __asm<[], u32>('array.len')(); }
 	[i: number]: u8;

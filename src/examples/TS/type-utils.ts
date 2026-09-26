@@ -4,7 +4,7 @@ import { Literal, hasMod } from '../common';
 import { Expr } from './js-parser';
 import { Type } from './ts-parser';
 import {
-	ANY, BIGINT, BOOLEAN, INTRINSIC_TYPES, NEVER, NUMBER, REGEXP, SIMPLE_TYPES, STRING, Scope, Semantics, UNDEFINED, UNKNOWN, WASM_PSEUDO_TYPES,
+	ANY, BIGINT, BOOLEAN, INTRINSIC_TYPES, NEVER, NUMBER, REGEXP, SIMPLE_TYPES, STRING, Scope, Semantics, UNDEFINED, UNKNOWN,
 	arrayLikeElement, awaitType, combineTypes, elementTypes, findFunctionType, freshTypeParamName, objectMember, isAny, isBoolean, isLiteral, isNullish,
 	isRef, isString, lookupMember, ownScope, paramTypeAt, rangeIncludesZero, resolve, resolveMembers, resolveOwn, substituteThisType,
 	typeArgMap, unionMembers, widenLiterals,
@@ -230,14 +230,8 @@ export function makeGlobal() {
 // declaration itself does.
 function widenedDefaultType(d: JS.Expr<any> | undefined): Type | undefined {
 	const t = d && literalTypeOf(d);
-	if (!t)
-		return undefined;
-	// `literalTypeOf` types an integer literal as the wasm pseudo-type `i32` (`declare type i32 = number`),
-	// a storage refinement `widenLiterals` has no reason to touch. In a signature the declared type is
-	// plainly `number`, which is also what the declaration side infers -- same collapse `combineTypes`
-	// already does when deduplicating union members.
-	const w = widenLiterals(t);
-	return w.type === 'ref' && !w.typeArgs && WASM_PSEUDO_TYPES.has(w.name) ? NUMBER : w;
+	// A numeric literal's is its value's type: `literalTypeOf` gives it the storage it fits (`i32`), which a signature does not declare.
+	return !t ? undefined : d.type === 'literal' && typeof d.value === 'number' ? NUMBER : d.type === 'literal' && typeof d.value === 'bigint' ? BIGINT : widenLiterals(t);
 }
 
 // TS's getTypeFromBindingPattern: what a destructuring pattern implies about what it destructures. It is the parameter's own type

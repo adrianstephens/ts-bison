@@ -1381,6 +1381,28 @@ async function main() {
 	}
 
 	{
+		// A machine type is found through its DECLARATION (the lib's `Int`/`Float`), never its name: a user's alias of `Int`
+		// forces the slot (and wraps into it), a user's own `u32` is just an alias.
+		const { aliasSlot } = await compile(`
+			type Index = Int<32, false>;
+			export function aliasSlot(): number {
+				let x: Index = 0;
+				x = 1.5;
+				return x;
+			}
+		`);
+		check("aliasSlot() (type Index = Int<32, false> forces an integer slot)", aliasSlot(), 1);
+		const { shadowed } = await compile(`
+			type u32 = string;
+			export function shadowed(): number {
+				const s: u32 = "abc";
+				return s.length;
+			}
+		`);
+		check("shadowed() (a user's own u32 is a string)", shadowed(), 3);
+	}
+
+	{
 		// `String.split` was declared `string | RegExp` in lib.d.ts but only the RegExp half was ever
 		// implemented, so a string separator type-checked and then failed codegen trying to convert the
 		// string to a `RegExp`. The two degenerate cases are the ones worth pinning: an empty separator
