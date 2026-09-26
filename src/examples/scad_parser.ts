@@ -47,22 +47,22 @@ export function getLoc(node: unknown): Location | undefined {
 	return (node as {loc?: Location})?.loc;
 }
 
-interface Assignment {
+export interface Assignment {
 	name:	string;
 	expr?:	Expr;
 };
 
-class UserModule {
+export class UserModule {
 	body	= new LocalScope;
 	constructor(public name: string, public parameters: Assignment[]) {
 	}
 }
 
-class UserFunction {
+export class UserFunction {
 	constructor(public name: string, public parameters: Assignment[], public expr: Expr) {}
 };
 
-class LocalScope {
+export class LocalScope {
 	assignments:			Assignment[] = [];
   	moduleInstantiations:	ModuleInstantiation[] = [];
 	functions	= new Map<string, UserFunction>;
@@ -75,7 +75,7 @@ class LocalScope {
 	hasChildren() 							{ return this.moduleInstantiations.length > 0; }
 };
 
-class ModuleInstantiation {
+export class ModuleInstantiation {
 	scope				= new LocalScope;
 	tag_root?:			boolean;
 	tag_highlight?: 	boolean;
@@ -85,7 +85,7 @@ class ModuleInstantiation {
 	}
 }
 
-class IfElseModuleInstantiation extends ModuleInstantiation {
+export class IfElseModuleInstantiation extends ModuleInstantiation {
 	else_scope = new LocalScope;
 
 	constructor(public expr: Expr) {
@@ -93,7 +93,7 @@ class IfElseModuleInstantiation extends ModuleInstantiation {
 	}
 }
 
-class SourceFile {
+export class SourceFile {
 	scope		= new LocalScope;
 	includes	= new Map<string, string>;
 	usedlibs:	string[]	= [];
@@ -120,71 +120,71 @@ export type binaryOps	= ','|'+'|'-'|'*'|'/'|'%'|'^'|'<<'|'>>'
 						|'<'|'>'|'<='|'>='|'=='|'!='
 
 
-interface FunctionDefinition {
+export interface FunctionDefinition {
 	type: 'funcdef';
 	expr: Expr;
 	args: Assignment[];
 }
 
-interface ArrayLookup {
+export interface ArrayLookup {
 	type: 'arraylookup';
 	array: Expr;
 	index: Expr;
 }
 
-interface Range {
+export interface Range {
 	type:'range';
 	begin: Expr;
 	step?: Expr;
 	end: Expr;
 }
 
-interface MemberLookup {
+export interface MemberLookup {
 	type: 'memberlookup';
 	expr: Expr;
 	member: string;
 }
 
-interface FunctionCall {
+export interface FunctionCall {
 	type: 'functioncall';
 	name: string;
 	expr: Expr;
 	arguments: Assignment[];
 }
 
-interface Assert {
+export interface Assert {
 	type: 'assert';
 	expr?: Expr;
 	arguments: Assignment[];
 }
 
-interface Echo {
+export interface Echo {
 	type: 'echo';
 	expr?: Expr;
 	arguments: Assignment[];
 }
 
-interface Let {
+export interface Let {
 	type: 'let';
 	expr: Expr;
 	arguments: Assignment[];
 }
 
-interface LcIf {
+export interface LcIf {
 	type: 'lcif';
 	cond: Expr;
 	ifexpr: Expr;
 	elseexpr?: Expr;
 }
 
-interface LcFor {
+export interface LcFor {
 	type: 'lcfor';
 	args: Assignment[];
 //	cond: Expr;
 	expr: Expr;
 }
 
-interface LcForC {
+export interface LcForC {
 	type: 'lcforc';
 	args: Assignment[];
 	incrargs: Assignment[];
@@ -192,23 +192,23 @@ interface LcForC {
 	expr: Expr;
 }
 
-interface LcEach {
+export interface LcEach {
 	type: 'lceach';
 	expr: Expr;
 }
 
-interface LcLet {
+export interface LcLet {
 	type: 'lcletp';
 	args: Assignment[];
 	expr: Expr;
 }
 
-interface Vector {
+export interface Vector {
 	type: 'vector';
 	value: Expr[];
 }
 
-type Expr =
+export type Expr =
 	| Literal<boolean | number | string | null | undefined>
 	| Identifier
 	| Binary<Expr, binaryOps>
