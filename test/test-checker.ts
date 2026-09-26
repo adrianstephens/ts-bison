@@ -110,6 +110,12 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a loop exit knows its counter', 'let i = 0; for (; i < 3; i++) {} let q = ""; q = i;', ["Type '3' is not assignable to type 'string'"]],
 	['a countdown ends in range', 'let m = 10; while (m > 0) m -= 2; let q = ""; q = m;', ["Type 'number[-1..0] (int)' is not assignable"]],
 	['++ never overflows its i32 (the user\'s rule)', 'declare const c: boolean; let k = 0; while (c) k++; let q = ""; q = k;', ["Type 'number[0..2147483647] (int)' is not assignable"]],
+	// `var` is function-scoped: it binds in its body's scope, from any nested block, and a namespace body is its own
+	['var after its loop',			'function f() { for (var i = 0; i < 3; i++) {} const q: string = i; }',					[NOT_ASSIGNABLE('number', 'string')]],
+	['var for-in binding',			'function f(o: {a: number}) { for (var k in o) {} const q: number = k; }',				[NOT_ASSIGNABLE('string', 'number')]],
+	['closure in the var\'s block',	'function f() { if (true) { var j = 0; const g = () => j; const q: string = g; } }',		[NOT_ASSIGNABLE('() => number', 'string')]],
+	['var redeclared keeps its type', 'function f() { var r = 1; var r = r + 1; const q: string = r; }',					[NOT_ASSIGNABLE('number', 'string')]],
+	['a namespace var stays inside', 'var x: string = ""; namespace M { export var x = 1; } const q: number = x;',			[NOT_ASSIGNABLE('string', 'number')]],
 	// an i32 cannot hold -0, so a result that may be -0 is not an int: `-k` or `k * -2` with k possibly 0
 	['-0 is not an int: negation',	'declare const c: boolean; let k = 0; while (c) k++; let q = ""; q = -k;',		["Type 'number[-2147483647..0]' is not assignable"]],
 	['a nonzero negation is an int', 'declare const c: boolean; let k = 1; while (c) k++; let q = ""; q = -k;',	["Type 'number[-2147483647..-1] (int)' is not assignable"]],

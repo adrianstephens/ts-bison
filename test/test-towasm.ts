@@ -1546,6 +1546,27 @@ async function main() {
 	}
 
 	{
+		// `var` is function-scoped: one binding for the whole function, from a loop head or any nested block.
+		const { afterLoop, forIn, forOf, inBlock, redecl, param, inClosure } = await compile(`
+			export function afterLoop(): number { for (var i = 0; i < 5; i++) {} return i; }
+			export function forIn(): number { const o = { a: 1, b: 2 }; for (var k in o) {} return k === 'b' ? 1 : 0; }
+			export function forOf(): number { for (var v of [3, 4, 5]) {} return v; }
+			export function inBlock(): number { if (true) { for (var n = 0; n < 3; n++) {} var b = 4; } return n * 10 + b; }
+			export function redecl(): number { var r = 1; var r = r + 1; return r; }
+			function paramRedecl(p: number): number { var p; return p; }
+			export function param(): number { return paramRedecl(7); }
+			export function inClosure(): number { const f = () => { if (true) { var z = 4; } return z; }; return f(); }
+		`);
+		check("afterLoop() (a for-loop var after the loop)", afterLoop(), 5);
+		check("forIn() (a for-in var after the loop)", forIn(), 1);
+		check("forOf() (a for-of var after the loop)", forOf(), 5);
+		check("inBlock() (vars from nested blocks)", inBlock(), 34);
+		check("redecl() (a redeclared var is one binding)", redecl(), 2);
+		check("param() (a var redeclaring a parameter is it)", param(), 7);
+		check("inClosure() (a closure body's own var)", inClosure(), 4);
+	}
+
+	{
 		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),
 		// a BIGINT for the 64-bit kinds, stored modulo 2^64 as JS does.
 		const { bigElement, bigUnsigned, int8Wraps, uint32Full, float32Rounds, fromNumbers } = await compile(`

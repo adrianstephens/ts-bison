@@ -308,6 +308,8 @@ class FunctionContext extends W.FunctionContext {
 	// This function's own top-level statement list (not descending into a nested closure's own body -- the same boundary `ownBoundNames`/`collectFreeVars` use), consulted only by `ensureForwardHolder`.
 	// It finds a sibling `const`/`let` declared LATER in this same body that an EARLIER closure literal needs to forward-reference; set once after construction.
 	ownBody?:			Stmt[];
+	// The function's `var`s, declared up front (`hoistVars`).
+	readonly vars		= new Set<string>();
 	// Declarators whose initializers are compiling right now, innermost last -- see `ensureForwardHolder`.
 	initializing?:		JS.Var<Type>[];
 
@@ -5476,6 +5478,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 			if (Array.isArray(body)) {
 				fnCtx.ownBody = body;
+				hoistVars(body, params, fnCtx);
 			}
 			pending.forEach(st => emitStmt(st, fnCtx));
 			if (Array.isArray(body)) {
@@ -7567,6 +7570,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 			case 'var_decl':
 				for (const d of s.declarations) {
+					if (s.kind === 'var' && typeof d.name === 'string' && ctx.vars.has(d.name)) {
+						if (d.init)
+							emitExpr(Assign<Expr, never>(Identifier(d.name), d.init), ctx, 'void');
+						continue;
+					}
 					if (!d.init) {
 						if (typeof d.name !== 'string')
 							throw `local '${describeBinding(d.name)}' needs an initializer`;
@@ -8424,6 +8432,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const ctx	= new FunctionContext(name, new Scope(homeScope ?? libGlobal), plainReturn(result, decl.returnType as Type | undefined), undefined, homeModule);
 				ctx.ownBody = decl.body!;
 				ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
+				hoistVars(decl.body!, params, ctx);
 				emitStmts(decl.body!, ctx);
 				ctx.emitTrailingUnreachable(result);
 				info.body		= ctx.toFuncBody(params.length, toValType);
@@ -8450,6 +8459,20 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				throw `parameter '${p.key}' cannot be optional`;
 			return resolveParam(p);
 		});
+	}
+
+	// `var` is function-scoped: each is declared once, before the body, and its declarations assign it (`case 'var_decl'`).
+	// Its type is the checker's binding in the body's own scope, stamped on the first statement; a `var` redeclaring a parameter is that parameter.
+	function hoistVars(body: Stmt[], params: ResolvedParam[], ctx: FunctionContext) {
+		const home = (body[0] as { scope?: Scope } | undefined)?.scope;
+		for (const [name, { decl }] of collectHoistedLocals(body, true)) {
+			const declared = decl.typeAnnotation ?? slotType(decl.flowType) ?? home?.declared(name);
+			if (!declared)
+				throw `internal: 'var ${name}' has no checked type`;
+			if (!params.some(p => p.key === name))
+				emitUninitialized(name, openedAs(decl, declared), ctx);
+			ctx.vars.add(name);
+		}
 	}
 
 	// Shared by compileGeneratorFunc/compileAsyncFunc -- the frame's own field map (one per param, then one per hoisted local -- state and any extra hidden field,
@@ -9578,6 +9601,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const ctx		= new FunctionContext(key, new Scope(moduleScopeOf(cls.homeModule) ?? cls.declScope ?? libGlobal), plainReturn(thisWtype), cls, cls.homeModule);
 			ctx.ownBody = ctor.body!;
 			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
+			hoistVars(ctor.body!, params, ctx);
 			// This constructor supplies `this` directly via its own return value (`ctorReturnsValue`)
 			// `cls`'s own `thisWtype`/`typeIndex` already say so; ordinary statement compilation does the right thing once `ctx.ctorThis` is unset.
 			const last = ctor.body?.at(-1);
@@ -9755,6 +9779,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 			ctx.ownBody = decl.body!;
 			ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
+			hoistVars(decl.body!, params, ctx);
 			emitStmts(decl.body!, ctx);
 			ctx.emitTrailingUnreachable(result);
 			info.body = ctx.toFuncBody((isStatic ? 0 : 1) + params.length, toValType);

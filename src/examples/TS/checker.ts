@@ -48,12 +48,14 @@ const LOGICAL_OPS		= new Set(['&&', '||', '??']);
 // backend.ts hoists every one of these into the resumable step function's frame (no precise liveness
 // analysis -- conservative, but simple and correct: a local that never actually crosses a suspend
 // point just costs an unused frame field). A destructured declarator ('const {a,b} = x') is skipped
-// here -- real, but narrower and deferred; only a plain 'let x = ...'/'const x = ...' is hoisted.
-export function collectHoistedLocals(body: Stmt[]): Map<string, { stmt: Stmt; decl: JS.Var<Type> }> {
+// here -- real, but narrower and deferred; only a plain 'let x = ...'/'const x = ...' is hoisted. `varsOnly`: just the `var`s.
+export function collectHoistedLocals(body: Stmt[], varsOnly = false): Map<string, { stmt: Stmt; decl: JS.Var<Type> }> {
 	const decls = new Map<string, { stmt: Stmt; decl: JS.Var<Type> }>();
 	walkerB(
 		(s, process) => {
-			if (s.type === 'var_decl') {
+			if (s.type === 'function_decl' || s.type === 'class_decl')
+				return false;
+			if (s.type === 'var_decl' && (!varsOnly || s.kind === 'var')) {
 				for (const d of s.declarations) {
 					if (typeof d.name === 'string' && !decls.has(d.name))
 						decls.set(d.name, { stmt: s, decl: d });
@@ -61,7 +63,7 @@ export function collectHoistedLocals(body: Stmt[]): Map<string, { stmt: Stmt; de
 			}
 			return process(s);
 		},
-		(e, process) => (e.type === 'arrow' || e.type === 'function') ? false : process(e)
+		(e, process) => (e.type === 'arrow' || e.type === 'function' || e.type === 'class') ? false : process(e)
 	).statements(body);
 	return decls;
 }
@@ -1426,7 +1428,8 @@ function hoist(stmts: Stmt[], scope: Scope) {
 const AUTO_ARRAY			= TS.ArrayType(T.ANY);
 const isEmptyArrayLiteral	= (e?: Expr) => e?.type === 'array' && !e.elements.length;
 
-function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation = d.typeAnnotation, err?: Err, stamp = false) {
+// `home` is where the name binds (a `var`'s is its body's scope); `scope` is the flow the initializer is typed and narrows in.
+function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation = d.typeAnnotation, err?: Err, stamp = false, home = scope) {
 	if (typeof d.name === 'string') {
 		// A machine-type annotation stays unresolved: it resolves to plain `number`, and the slot it forces would be lost for
 		// every later read (a top-level `let heap: i32 = 0` was treated as `f64`).
@@ -1439,7 +1442,7 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 		// The annotation's written shape (not resolved: that must wait for its scope stamp below).
 		const precise = d.init && !isEmptyArrayLiteral(d.init) && (!typeAnnotation || T.toRange(typeAnnotation) || forcesSlot)
 			? typeOf(d.init, scope, false, typeAnnotation, undefined, typeAnnotation ? undefined : err, stamp && !typeAnnotation) : undefined;
-		scope.addValue(d.name, bareRef && !d.init && !forcesSlot ? T.stampScope(typeAnnotation, scope)
+		home.addValue(d.name, bareRef && !d.init && !forcesSlot ? T.stampScope(typeAnnotation, scope)
 			: bareRef && typeAnnotation.declScope ? T.resolve(typeAnnotation.declScope as Scope, typeAnnotation, undefined, forcesSlot)
 			// Stamped before resolving: `resolve` is shallow, so a ref NESTED in the annotation (`Type[]`, `Box<Type>`,
 			// `Record<K, Type>`) survives into the result and would otherwise be re-resolved in whatever scope reads the
@@ -1447,10 +1450,10 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 			: typeAnnotation ? T.resolve(scope, T.stampScope(typeAnnotation, scope), undefined, forcesSlot)
 			: isEmptyArrayLiteral(d.init) ? AUTO_ARRAY
 			: d.init ? T.widenNullish(widen ? T.widenLiterals(precise!) : precise!, scope) : T.ANY);
-		scope.addDeclarator(d.name, d);
+		home.addDeclarator(d.name, d);
 		// The declared type's own shape: resolving it here would bake in an interface before a later lib block merges into it.
 		if (widen && (T.toRange(scope.declared(d.name)) || forcesSlot))
-			scope.addBinding(d.name, d);
+			home.addBinding(d.name, d);
 		// A numeric `let`'s flow starts at its initializer's range: its declared type stays the widened `number`.
 		const flow = widen && precise && (err || stamp || scope.isQuiet()) && numericFlow(scope.declared(d.name)!, () => numericSlot(precise, scope), scope);
 		if (flow)
@@ -1471,9 +1474,9 @@ function hoistVar(scope: Scope, d: JS.Var<Type>, widen: boolean, typeAnnotation 
 	} else {
 		const t = typeAnnotation ?? (d.init && T.widenNullish(typeOf(d.init, scope, widen, undefined, undefined, err, stamp), scope));
 		if (t)
-			bindPattern(scope, d.name, t, d.init, !widen, err);
+			bindPattern(home, d.name, t, d.init, !widen, err);
 		else
-			T.bindingNames(d.name).forEach(n => scope.addValue(n, T.ANY));
+			T.bindingNames(d.name).forEach(n => home.addValue(n, T.ANY));
 	}
 }
 
@@ -3045,7 +3048,14 @@ export function markAbsenceTests(stmts: Stmt[]): void {
 			(read as { testedForAbsence?: boolean }).testedForAbsence = true;
 }
 
+// A body: its scope is where its `var`s bind.
 export function checkBlock(stmts: Stmt[], scope: Scope, typeOf = typeOf1(MUTED), checkStmt: checkStmt = checkStmt1(MUTED)): Scope | undefined {
+	scope.varBoundary = true;
+	return checkNestedBlock(stmts, scope, typeOf, checkStmt);
+}
+
+// A block statement's body: a `var` in it binds further out.
+function checkNestedBlock(stmts: Stmt[], scope: Scope, typeOf: typeOf, checkStmt: checkStmt): Scope | undefined {
 	hoist(stmts, scope);
 	return checkStatements(stmts, scope, typeOf, checkStmt);
 }
@@ -3089,7 +3099,8 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 			// lib.d.ts plus the real `class String` in string.ts, both bind the name `String`, and the
 			// real class's own constructor -- checked *after* this re-clobber -- saw the ambient stub's
 			// type when resolving its own self-referential `String.alloc(...)` call).
-			const pos = (stmt as any).pos;
+			const pos	= (stmt as any).pos;
+			const home	= stmt.kind === 'var' ? scope.varScope() : scope;
 			for (const d of stmt.declarations) {
 				// Like a signature's: a module-private type named by a local (`let c: CacheFile`) must resolve where it was written.
 				if (d.typeAnnotation)
@@ -3097,8 +3108,9 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 				// A block-scoped name is bound for its whole block, so a closure in its own initializer (`const f = (n): R => f(n - 1)`)
 				// reaches it, not a same-named outer binding: as its annotation, else a function expression's written signature, else
 				// `any`, as TS types a name read inside its own unannotated initializer. `hoistVar` then binds the real type.
-				if (typeof d.name === 'string' && d.init && !stmt.ambient)
-					scope.addValue(d.name, d.typeAnnotation ? T.resolve(scope, d.typeAnnotation)
+				// A `var` already declared keeps that binding.
+				if (typeof d.name === 'string' && d.init && !stmt.ambient && !(stmt.kind === 'var' && home.ownValue(d.name)))
+					home.addValue(d.name, d.typeAnnotation ? T.resolve(scope, d.typeAnnotation)
 						: d.init.type === 'function' || d.init.type === 'arrow' ? { type: 'function', ...T.FixSig(d.init, T.ANY) } : T.ANY);
 				if (d.typeAnnotation && d.init) {
 					const anno = d.typeAnnotation;
@@ -3113,7 +3125,7 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 					}
 				}
 				if (!stmt.ambient)
-					hoistVar(scope, d, stmt.kind !== 'const', undefined, err, !quiet);
+					hoistVar(scope, d, stmt.kind !== 'const', undefined, err, !quiet, home);
 			}
 			break;
 		}
@@ -3122,7 +3134,7 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 			return scope;
 
 		case 'block':
-			return joinFlow(scope, [checkBlock(stmt.body, new Scope(scope), typeOf, checkStmt)]);
+			return joinFlow(scope, [checkNestedBlock(stmt.body, new Scope(scope), typeOf, checkStmt)]);
 
 		case 'if': {
 			typeOf(stmt.test, scope);
@@ -3159,7 +3171,7 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 				}
 				if (c.consequent.length) {
 					const test = any(pending);
-					fall = checkBlock(c.consequent, new Scope(joinFlow(inner, [test ? narrow(test, inner, true) : inner, fall])!), typeOf, checkStmt);
+					fall = checkNestedBlock(c.consequent, new Scope(joinFlow(inner, [test ? narrow(test, inner, true) : inner, fall])!), typeOf, checkStmt);
 					pending = [];
 				}
 			}
@@ -3187,7 +3199,7 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 		}
 
 		case 'try': {
-			const body = checkBlock(stmt.body, new Scope(scope), typeOf, checkStmt);
+			const body = checkNestedBlock(stmt.body, new Scope(scope), typeOf, checkStmt);
 			// Any statement of the body may throw, so a handler starts from the entry with whatever the body assigns reset.
 			const handlers = stmt.handlers.map(h => {
 				const inner = havoc(scope, assignedNames(stmt.body));
@@ -3197,13 +3209,13 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 					else
 						T.bindingNames(h.param).forEach(n => inner.addValue(n, T.ANY));
 				}
-				return checkBlock(h.body, inner, typeOf, checkStmt);
+				return checkNestedBlock(h.body, inner, typeOf, checkStmt);
 			});
 			const normal = joinFlow(scope, [body, ...handlers]);
 			if (!stmt.finalizer)
 				return normal;
 			// The finalizer runs after any of those, completed or not; its own assignments then hold.
-			const done = checkBlock(stmt.finalizer, havoc(scope, assignedNames([...stmt.body, ...stmt.handlers.flatMap(h => h.body)])), typeOf, checkStmt);
+			const done = checkNestedBlock(stmt.finalizer, havoc(scope, assignedNames([...stmt.body, ...stmt.handlers.flatMap(h => h.body)])), typeOf, checkStmt);
 			return done && normal && havoc(normal, assignedNames(stmt.finalizer));
 		}
 
@@ -3242,9 +3254,12 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 
 		// In the namespace's MERGED scope, where every same-named block hoisted: re-hoisting one block into a fresh scope shadowed
 		// the merged declarations with its own (`Intl.Locale` lost the members lib.esnext.intl adds to lib.es2020.intl's).
-		case 'namespace_decl':
-			checkStatements(stmt.body, new Scope(namespaceInner.get(scope.namespace(stmt.name)!)!), typeOf, checkStmt);
+		case 'namespace_decl': {
+			const body = new Scope(namespaceInner.get(scope.namespace(stmt.name)!)!);
+			body.varBoundary = true;
+			checkStatements(stmt.body, body, typeOf, checkStmt);
 			return scope;
+		}
 
 		// type_alias_decl / interface_decl / enum_decl / import / empty / debugger: declaration-only or nothing to check (hoist saw them)
 	}
@@ -3379,8 +3394,9 @@ function checkLoop(stmt: LoopStmt, scope: Scope, labels: string[], typeOf: typeO
 		}
 		const inner = new Scope(h);
 		if (stmt.init.type === 'var_decl') {
+			const home = stmt.init.kind === 'var' ? inner.varScope() : inner;
 			for (const d of stmt.init.declarations)
-				hoistVar(inner, d, true, d.typeAnnotation ?? elemT, report, !quiet);
+				hoistVar(inner, d, true, d.typeAnnotation ?? elemT, report, !quiet, home);
 		} else {
 			typeOf(stmt.init, inner);
 		}

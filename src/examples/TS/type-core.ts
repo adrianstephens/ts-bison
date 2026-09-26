@@ -3173,6 +3173,8 @@ export class Scope {
 
 	// A loop head's speculative walk: nothing under it stamps or reports, only its flow is read.
 	quiet = false;
+	// Where a `var` binds: a body's own scope (a function's, a program's, a static block's), never a nested block's.
+	varBoundary = false;
 	flowTarget?: FlowTarget;
 
 	readonly parent?:	Scope;
@@ -3185,6 +3187,7 @@ export class Scope {
 	}
 
 	enclosingFunction(): Scope['functionKind']		{ return this.functionKind ?? this.parent?.enclosingFunction(); }
+	varScope(): Scope								{ return this.varBoundary || !this.parent ? this : this.parent.varScope(); }
 	strictNullChecks(): boolean						{ return this.nullChecks ?? this.parent?.strictNullChecks() ?? true; }
 
 	hitDepthLimit(fn: string): void					{ this.parent?.hitDepthLimit(fn); }
