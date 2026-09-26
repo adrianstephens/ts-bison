@@ -110,6 +110,10 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a loop exit knows its counter', 'let i = 0; for (; i < 3; i++) {} let q = ""; q = i;', ["Type '3' is not assignable to type 'string'"]],
 	['a countdown ends in range', 'let m = 10; while (m > 0) m -= 2; let q = ""; q = m;', ["Type 'number[-1..0] (int)' is not assignable"]],
 	['++ never overflows its i32 (the user\'s rule)', 'declare const c: boolean; let k = 0; while (c) k++; let q = ""; q = k;', ["Type 'number[0..2147483647] (int)' is not assignable"]],
+	// an i32 cannot hold -0, so a result that may be -0 is not an int: `-k` or `k * -2` with k possibly 0
+	['-0 is not an int: negation',	'declare const c: boolean; let k = 0; while (c) k++; let q = ""; q = -k;',		["Type 'number[-2147483647..0]' is not assignable"]],
+	['a nonzero negation is an int', 'declare const c: boolean; let k = 1; while (c) k++; let q = ""; q = -k;',	["Type 'number[-2147483647..-1] (int)' is not assignable"]],
+	['-0 is not an int: product',	'declare const c: boolean; let k = 0; while (c) k++; let q = ""; q = k * -2;',	["Type 'number[-4294967294..0]' is not assignable"]],
 	['a compound assignment narrows to its result', 'let x = 2; x *= 3; let q = ""; q = x;', ["Type '6' is not assignable"]],
 	['++ on a string path is still an error', 'declare let e: { h: string }; e.h = "a"; e.h += 1; e.h++;', ["Operand of '++' must be numeric, got 'string'"]],
 	['an assignment is judged by the declaration, not an undeclared name\'s flow', 'for (var i = 0; i < 10; i++) {} for (i = 0; i < 10; i++) {} i = 0;', []],

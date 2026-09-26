@@ -169,6 +169,11 @@ const machineSlot = (m: T.Machine): W.Type => m === 'i8' || m === 'i16' ? 'i32' 
 // What an element of `kind` storage is emitted as before it is stored: a packed element from the `i32` it is stored from.
 const elementValueType = (kind: W.ElementI): W.Type => kind === 'ref' ? W.REF_ANY_NULLABLE : kind === 'i8' || kind === 'i16' ? 'i32' : kind;
 
+const isInt32 = (w: W.Type | undefined): boolean => {
+	const k = W.scalarKind(w);
+	return k === 'i32' || k === 'u32';
+};
+
 // A bigint's own representation, its limb array, whatever its nullability.
 const isBigLimbs = (w: W.Type): boolean => W.typeEq(W.isNullable(w) ? { ...w, nullable: false } : w, W.ARRAY.i32);
 
@@ -2273,7 +2278,7 @@ function wasmTypeOf(t: Type, global: Scope): W.Type | undefined {
 	}
 	// rangeToType collapses a single-value range to a Literal -- needs the same bounds check or it widens to f64.
 	if (t.type === 'literal' && typeof t.value === 'number')
-		return Number.isInteger(t.value) ? W.intType(t.value, t.value) : 'f64';
+		return T.isIntValue(t.value) ? W.intType(t.value, t.value) : 'f64';
 	// A type with no inhabitant but null/undefined (`Literal<null>` from a narrowed `e.value === null`) holds only `ref.null`.
 	if (T.isNullish(t, global) && !T.isRef(T.resolveOwn(t, global), 'void'))
 		return W.REF_ANY_NULLABLE;
@@ -6714,16 +6719,19 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const t = W.notUnsigned(W.scalarKind(info.wtype));
 				if (t) {
 					switch (e.operator) {
-						case '-':
-							if (t === 'i64' || t === 'i32') {
-								ctx.emit(I[t](0));
-								emitAs(e.operand, ctx, t);
-								ctx.emit(I[t].sub);
+						case '-': {
+							// A 32-bit negation only where the checker proved the result an int: `-0` is a float's alone.
+							const nt = t === 'i32' && !isInt32(typeOf(ctx.typeAt(e, false))) ? 'f64' : t;
+							if (nt === 'i64' || nt === 'i32') {
+								ctx.emit(I[nt](0));
+								emitAs(e.operand, ctx, nt);
+								ctx.emit(I[nt].sub);
 							} else {
-								emitAs(e.operand, ctx, t);
-								ctx.emit(I[t].neg);
+								emitAs(e.operand, ctx, nt);
+								ctx.emit(I[nt].neg);
 							}
-							return t;
+							return nt;
+						}
 						case '+':
 							emitAs(e.operand, ctx, t);
 							return t;

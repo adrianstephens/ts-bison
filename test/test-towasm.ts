@@ -1530,6 +1530,20 @@ async function main() {
 	}
 
 	{
+		// An i32 cannot hold -0: a result JS gives as -0 is computed as a float.
+		const { negZero, mulZero, modZero, negCounter } = await compile(`
+			export function negZero(): number { return 1 / -0; }
+			export function mulZero(): number { const a = 0; const b = -5; return 1 / (a * b); }
+			export function modZero(): number { const a: i32 = -4; const b: i32 = 2; return 1 / (a % b); }
+			export function negCounter(): number { let s = 0; for (let i = 0; i < 1; i++) s = -i; return 1 / s; }
+		`);
+		check("negZero() (-0 is a float)", negZero(), -Infinity);
+		check("mulZero() (0 * -5 is -0)", mulZero(), -Infinity);
+		check("modZero() (-4 % 2 is -0)", modZero(), -Infinity);
+		check("negCounter() (-i at i = 0 is -0)", negCounter(), -Infinity);
+	}
+
+	{
 		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),
 		// a BIGINT for the 64-bit kinds, stored modulo 2^64 as JS does.
 		const { bigElement, bigUnsigned, int8Wraps, uint32Full, float32Rounds, fromNumbers } = await compile(`

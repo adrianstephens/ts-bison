@@ -957,7 +957,7 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 									const mr = T.toRange(m);
 									if (mr && mr.base === typeof v) {
 										if (keepMatch) {
-											const merged = T.rangeIntersect(mr, { base: mr.base, min: v, max: v, integer: typeof v === 'bigint' || Number.isInteger(v) });
+											const merged = T.rangeIntersect(mr, { base: mr.base, min: v, max: v, integer: typeof v === 'bigint' || T.isIntValue(v) });
 											return merged ? T.rangeToType(merged) : false;
 										}
 										return mr.min !== undefined && mr.min === mr.max && mr.min === v ? false : true;
@@ -966,7 +966,7 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 								// TS's areTypesComparable: on the matching branch a member the value is comparable with neither way (an object
 								// shape against a string) cannot be it.
 								// In this checker's own representation: a numeric unit is a one-value range, as a numeric literal types.
-								const lit: Type = typeof v === 'number' ? TS.RangeType('number', v, v, Number.isInteger(v)) : typeof v === 'bigint' ? TS.RangeType('bigint', v, v) : Literal(v);
+								const lit: Type = typeof v === 'number' ? TS.RangeType('number', v, v, T.isIntValue(v)) : typeof v === 'bigint' ? TS.RangeType('bigint', v, v) : Literal(v);
 								return !keepMatch || T.isAssignable(lit, m, scope) || T.isAssignable(m, lit, scope);
 							});
 						if (l.type === 'identifier' && unitKeep)

@@ -218,7 +218,12 @@ export function freeze(t: Type): Type {
 // A canonical, base-uniform view of "how much do we know about a number/bigint value" -- consumed/produced by
 // `narrow()`'s relational/equality handling in checker.ts. `min`/`max` undefined means unbounded on that side;
 // `integer` is always true for `bigint` (every bigint value already is one).
+// `integer`: never a fraction nor -0 -- what an `i32` holds (JS's integer `-0` is a float's alone).
 export interface NumRange { base: 'number' | 'bigint'; min?: number | bigint; max?: number | bigint; integer: boolean }
+
+export const isIntValue	= (v: number) => Number.isInteger(v) && !Object.is(v, -0);
+const holdsZero		= (r: NumRange) => (r.min === undefined || r.min <= 0) && (r.max === undefined || r.max >= 0);
+const holdsNegative	= (r: NumRange) => r.min === undefined || r.min < 0;
 
 // A machine type: what an application of the lib's `Int<Bits, Signed>` or `Float<Bits>` denotes.
 export type Machine = 'i8' | 'u8' | 'i16' | 'u16' | 'i32' | 'u32' | 'i64' | 'u64' | 'f32' | 'f64';
@@ -269,7 +274,7 @@ export function toRange(t?: Type): NumRange | undefined {
 		if (t.type === 'range')
 			return { base: t.base, min: t.min, max: t.max, integer: t.base === 'bigint' || !!t.integer };
 		if (t.type === 'literal' && typeof t.value === 'number')
-			return { base: 'number', min: t.value, max: t.value, integer: Number.isInteger(t.value) };
+			return { base: 'number', min: t.value, max: t.value, integer: isIntValue(t.value) };
 		if (t.type === 'literal' && typeof t.value === 'bigint')
 			return { base: 'bigint', min: t.value, max: t.value, integer: true };
 		if (t.type === 'ref' && t.name === 'number')
@@ -371,7 +376,7 @@ export function rangeUnOp(op: JS.unaryOps, a: NumRange): NumRange | undefined {
 	switch (op) {
 		case '+':	return a;
 		case '-':	return {
-			base, integer: a.integer,
+			base, integer: a.integer && (base === 'bigint' || !holdsZero(a)),
 			min: a.max !== undefined ? negValue(a.max) : undefined,
 			max: a.min !== undefined ? negValue(a.min) : undefined
 		};
@@ -397,10 +402,11 @@ export function rangeBinOp(op: JS.binaryOps, a: NumRange, b: NumRange): NumRange
 			max: a.max !== undefined && b.min !== undefined ? subValue(a.max, b.min) : undefined };
 	}
 	function mul(a: NumRange, b: NumRange): NumRange | undefined {
+		const integer = a.integer && b.integer && (base === 'bigint' || !((holdsZero(a) && holdsNegative(b)) || (holdsZero(b) && holdsNegative(a))));
 		if (a.min === undefined || a.max === undefined || b.min === undefined || b.max === undefined)
-			return { base, integer: a.integer && b.integer };
+			return { base, integer };
 		const corners = [mulValue(a.min, b.min), mulValue(a.min, b.max), mulValue(a.max, b.min), mulValue(a.max, b.max)];
-		return { base, integer: a.integer && b.integer, min: minOfValues(corners), max: maxOfValues(corners) };
+		return { base, integer, min: minOfValues(corners), max: maxOfValues(corners) };
 	}
 	function div(a: NumRange, b: NumRange): NumRange | undefined {
 		if (a.min === undefined || a.max === undefined || b.min === undefined || b.max === undefined || (b.min <= 0 && b.max >= 0))
