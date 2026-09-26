@@ -61,9 +61,11 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
 
 ## Queued
 
-1. **Step 2: `Int<64>` is bigint-valued** -- lib.d.ts `Int = Bits extends 64 ? bigint : number`; fixes BigInt64Array
-   precision and WASI `i64` params; rewrite number.ts `ieeeSplit`/`ieeeFrom` and bigint.ts `__towasm_mulWide` without
-   `as unknown as RawArray<u32>` casts (needs native `i64.and`/`shr_u` on machine-int bigints).
+1. DONE `6de123e`: `Int<64>` is bigint-valued. **NEXT candidate: typed-array ELEMENTS typed `T`** -- the class's
+   `[i: i32]: number` and the lib.d.ts interface's element positions say `number`; `__get`/`__set` only handle <= 4-byte
+   elements; the checker's name-keyed `TYPED_ARRAY_RANGES` (wrong Int32Array/float ranges) types reads and forces writes
+   to `number`, so `bigArr[0] = 5n` is rejected. Doing it right also means narrow ints as VALUES map to i32/u32 (step 1
+   preserved `MACHINE_VALUE`'s f64 for i8..u16/u64), and 8-byte get/set producing a machine-int bigint.
 2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
 3. Found, not fixed: `var` in a `for` initializer is not hoisted to function scope; numeric `let` messages print the
    precise value where tsc says `number`; mixed i32/u32 compares are SIGNED (`i32.lt_s`) -- wrong past 2^31.
@@ -134,7 +136,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-HEAD `e155b70`; `src/examples/scad_parser.ts` is the USER's uncommitted edit.
+HEAD `6de123e`; `src/examples/scad_parser.ts` is the USER's uncommitted edit.
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
