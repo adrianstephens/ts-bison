@@ -745,7 +745,7 @@ const builtins = new Map<string, Builtin>([
 	}),
 ]);
 
-interface AssignTarget { wtype: W.Type; old?: number; write(tee: boolean): number }
+interface AssignTarget { wtype: W.Type; old?: number; write(tee: boolean): void }
 
 
 
@@ -4943,338 +4943,248 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return wtype;
 	}
 
-	// Two questions: whether the current value needs reading at all (`'none'`, only a plain `=` skips it),
-	// and whether it needs preserving for `.old` (`'keep'`, only postfix `++`/`--`) or just combining once (`'discard'`, every compound op and prefix `++`/`--`) -- `'discard'` skips the extra scratch `'keep'` needs.
-	function emitAssignTarget(target: Expr, ctx: FunctionContext, old: 'none' | 'discard' | 'keep'): AssignTarget {
+	// Where a value is read or written: `push` evaluates its operands (a receiver, an index) onto the stack, typed `operands`;
+	// `load` turns them into the value, `store` consumes them with the value above. `tee` stores and keeps it, where cheaper.
+	interface Place { wtype: W.Type; operands: W.Type[]; push(): void; load(): void; store(): void; tee?(): void }
 
-		function captureOld(wtype: W.Type, readCore: () => void): number | undefined {
-			let savedOld: number | undefined;
-			if (old !== 'none') {
-				readCore();
-				if (old === 'keep') {
-					savedOld = ctx.temp(`$old$${ctx.tempCounter++}`, wtype);
-					ctx.emit(I.local.tee(savedOld));
-				}
-			}
-			return savedOld;
-		}
-		function makeWrite(wtype: W.Type, storeCore: (val: number, name: string) => void): (tee: boolean) => number {
-			return tee => {
-				const name	= `$new$${ctx.tempCounter++}`;
-				const val	= ctx.temp(name, wtype);
-				ctx.emit(I.local.set(val));
-				storeCore(val, name);
-				if (tee)
-					ctx.emit(I.local.get(val));
-				return val;
-			};
-		}
+	function resolvePlace(target: Expr, ctx: FunctionContext): Place {
+		// The value into a named local, for a store that calls a method with it; a chainable result (`Map.set`'s `this`) is dropped.
+		const storeByCall = (wtype: W.Type, call: (name: string) => W.Type) => () => {
+			const name = `$new$${ctx.tempCounter++}`;
+			ctx.emit(I.local.set(ctx.temp(name, wtype)));
+			if (call(name) !== 'void')
+				ctx.emit(I.drop);
+		};
 
-
-		// `this = expr` (only inside a `reassignsThis` method): `this` parses as its own `{type:'this'}` node, not an `identifier`,
-		// so its name needs the same separate derivation `case 'this'`'s read side does.
+		// `this = expr` (only inside a `reassignsThis` method) parses as its own `this` node.
 		if (target.type === 'identifier' || target.type === 'this') {
 			const name = target.type === 'this' ? 'this' : target.name;
-			// A captured free variable has no real local and no `local.tee` to lean on (wasm-GC has no `struct.tee`), so the write goes through a `$new` scratch local, same shape as `member` below.
+			// A holder holds the binding, not a copy, so every read and write of the name goes through it (`declareHolder`).
+			const viaHolder = (holder: W.Type, inner: W.Type, push: () => void): Place => {
+				const holderType = (holder as { typeIndex: number }).typeIndex;
+				return { wtype: inner, operands: [holder], push, load: () => ctx.emitHolderRead(holderType, inner), store: () => ctx.emit(I.struct.set(holderType, 0)) };
+			};
 			const captured = ctx.closureEnv?.fields.get(name);
 			if (captured) {
-				const { wtype, index } = captured;
-				const envLocal		= ctx.closureEnv!.envLocal;
-				const envTypeIndex	= ctx.closureEnv!.envTypeIndex;
-				const getField		= () => ctx.emit(I.local.get(envLocal.index), I.struct.get(envTypeIndex, index));
-				// A captured HOLDER holds the binding, not a copy of it, so a write from in here has to go through the holder -- that is the
-				// whole reason the capture is a holder (`declareHolder`). The env field itself is never rebound.
-				if (captured.holderInner) {
-					const holderType = (wtype as { typeIndex: number }).typeIndex;
-					return {
-						wtype: captured.holderInner,
-						old: captureOld(captured.holderInner, () => { getField(); ctx.emitHolderRead(holderType, captured.holderInner!); }),
-						write: makeWrite(captured.holderInner, val => { getField(); ctx.emit(I.local.get(val), I.struct.set(holderType, 0)); }),
-					};
-				}
-				return {
-					wtype,
-					old: captureOld(wtype, getField),
-					write: makeWrite(wtype, val => ctx.emit(I.local.get(envLocal.index), I.local.get(val), I.struct.set(envTypeIndex, index))),
-				};
+				const { envLocal, envTypeIndex } = ctx.closureEnv!;
+				const pushEnv = () => ctx.emit(I.local.get(envLocal.index));
+				if (captured.holderInner)
+					return viaHolder(captured.wtype, captured.holderInner, () => { pushEnv(); ctx.emit(I.struct.get(envTypeIndex, captured.index)); });
+				return { wtype: captured.wtype, operands: [envLocal.wtype], push: pushEnv,
+					load:	() => ctx.emit(I.struct.get(envTypeIndex, captured.index)),
+					store:	() => ctx.emit(I.struct.set(envTypeIndex, captured.index)) };
 			}
-
-			let loc = ctx.lookup(name);
-			const isGlobal = !loc;
-			if (!loc)
-				loc = globals.get(name);
-			if (!loc) {
-				// A lazily-initialized module-level value (see `lazyGlobalFor`). The old value must be read through the wrapper, never
-				// straight off the slot: until the initializer has run once the slot is still null. The write then goes to that same slot.
-				const lazy = lazyGlobalFor(name, ctx);
-				if (lazy) {
-					const wtype = lazy.wrapper.result;
-					return {
-						wtype,
-						old:	captureOld(wtype, () => ctx.emit(I.call(lazy.wrapper.funcIndex))),
-						write:	makeWrite(wtype, val => {
-							ctx.emit(I.local.get(val));
-							coerceTop(wtype, ctx, lazy.slot.wtype);
-							ctx.emit(I.global.set(lazy.slot.index));
-						}),
-					};
-				}
-				throw `unresolved identifier '${name}'`;
+			const local = ctx.lookup(name);
+			if (local?.holderInner)
+				return viaHolder(local.wtype, local.holderInner, () => ctx.emit(I.local.get(local.index)));
+			if (local)
+				return { wtype: local.wtype, operands: [], push() {}, load: () => ctx.emit(I.local.get(local.index)), store: () => ctx.emit(I.local.set(local.index)), tee: () => ctx.emit(I.local.tee(local.index)) };
+			const g = globals.get(name);
+			if (g)
+				return { wtype: g.wtype, operands: [], push() {}, load: () => ctx.emit(I.global.get(g.index)), store: () => ctx.emit(I.global.set(g.index)) };
+			// A lazily-initialized module-level value (`lazyGlobalFor`) is read through its wrapper -- the slot is null until that runs once.
+			const lazy = lazyGlobalFor(name, ctx);
+			if (lazy) {
+				const wtype = lazy.wrapper.result;
+				return { wtype, operands: [], push() {},
+					load:	() => ctx.emit(I.call(lazy.wrapper.funcIndex)),
+					store:	() => { coerceTop(wtype, ctx, lazy.slot.wtype); ctx.emit(I.global.set(lazy.slot.index)); } };
 			}
-			const { wtype, index } = loc;
-			// Same for this function's own holder-backed local (`needsHolder`): the wasm local holds the holder, and every read and
-			// write of the NAME goes through it, or a closure capturing it sees a stale value.
-			if (loc.holderInner) {
-				const holderType = (wtype as { typeIndex: number }).typeIndex;
-				return {
-					wtype: loc.holderInner,
-					old: captureOld(loc.holderInner, () => { ctx.emit(I.local.get(index)); ctx.emitHolderRead(holderType, loc.holderInner!); }),
-					write: makeWrite(loc.holderInner, val => ctx.emit(I.local.get(index), I.local.get(val), I.struct.set(holderType, 0))),
-				};
-			}
-			return {
-				wtype,
-				old: captureOld(wtype, () => ctx.emit(isGlobal ? I.global.get(index) : I.local.get(index))),
-				write(tee) {
-					// Wasm has no `global.tee` (`global.set` is void) -- re-`global.get` right after when the caller needs the newly-written
-					// value left on the stack too.
-					if (isGlobal) {
-						ctx.emit(I.global.set(index));
-						if (tee)
-							ctx.emit(I.global.get(index));
-					} else {
-						ctx.emit(tee ? I.local.tee(index) : I.local.set(index));
-					}
-					return index;
-				},
-			};
+			throw `unresolved identifier '${name}'`;
+		}
 
-		} else if (target.type === 'member') {
-			const base = ownerOf(target.object, ctx);
+		if (target.type === 'member') {
+			const prop	= target.property;
+			const cls	= ownerOf(target.object, ctx);
+			// `emitAs`: the receiver may be a boxed `anyref` (a ref-kind array element), and a struct access needs the real narrowed ref.
+			const receiver = (wtype: W.Type) => ({ operands: [wtype], push: () => void emitAs(target.object, ctx, wtype) });
 
-			// A `set` accessor -- checked before the ordinary struct-field write, mirroring the read side's getter-probe in `case 'member'`.
-			if (base?.setterNames?.has(target.property)) {
-				const cls = base;
-				const setSig = methodSig(cls, accessorKey('set', target.property), ctx);
+			if (cls?.setterNames?.has(prop)) {
+				const setSig = methodSig(cls, accessorKey('set', prop), ctx);
 				if (!setSig)
-					throw `internal: setter '${target.property}' has no signature`;
+					throw `internal: setter '${prop}' has no signature`;
 				const wtype = setSig.params[0];
-
-				// `emitAs`, not a raw `emitExpr` -- `target.object` may itself be a ref-kind array element read, boxed `anyref` regardless of its declared class (same reasoning as the plain struct-field write below).
-				const objWtype = cls.thisWtype!;
-				const obj = ctx.temp(`$obj$${ctx.tempCounter++}`, objWtype);
-				emitAs(target.object, ctx, objWtype);
-				ctx.emit(I.local.set(obj));
-				return {
-					wtype,
-					old: captureOld(wtype, () => {
-						if (!cls.getterNames?.has(target.property))
-							throw `'${target.property}' has no getter -- its old value can't be read for a compound assignment/'++'/'--'`;
-						ctx.emit(I.local.get(obj));
-						emitMethodCall(cls, accessorKey('get', target.property), [], ctx);
-					}),
-					write: makeWrite(wtype, (val, name) => {
-						ctx.emit(I.local.get(obj));
-						emitMethodCall(cls, accessorKey('set', target.property), [Identifier(name)], ctx);
-					}),
-				};
+				return { wtype, ...receiver(cls.thisWtype!),
+					load: () => {
+						if (!cls.getterNames?.has(prop))
+							throw `'${prop}' has no getter -- its old value can't be read for a compound assignment/'++'/'--'`;
+						emitMethodCall(cls, accessorKey('get', prop), [], ctx);
+					},
+					store: storeByCall(wtype, name => emitMethodCall(cls, accessorKey('set', prop), [Identifier(name)], ctx)) };
 			}
 
-			// An EXPANDO field is an ordinary field of the shape itself (`addExpandoFields`), so a concrete receiver needs nothing
-			// special here. A UNION or `any` one has no single struct to write to, and gets the same `ref.test` cascade the READ side
-			// already uses (`ensureAnyFieldWrite`) -- which is how `(s as any).scope ??= scope` on a `Stmt` parameter lands.
-			const cls		= base;
-			const fieldIdx	= cls?.fieldIndex.get(target.property);
+			const fieldIdx = cls?.fieldIndex.get(prop);
 			if (!cls || fieldIdx === undefined) {
-				const prop = target.property;
-				if ([...classes.values()].some(c => c.fieldIndex.has(prop) && c.typeIndex !== -1)) {
-					const dispatch = ensureAnyFieldWrite(prop);
-					return {
-						wtype: W.REF_ANY_NULLABLE,
-						old: captureOld(W.REF_ANY_NULLABLE, () => { emitAs(target.object, ctx, W.REF_ANY); ctx.emit(I.call(ensureAnyField(prop).funcIndex)); }),
-						write: makeWrite(W.REF_ANY_NULLABLE, val => {
-							emitAs(target.object, ctx, W.REF_ANY);
-							ctx.emit(I.local.get(val), I.call(dispatch.funcIndex));
-						}),
-					};
-				}
-				throw `unknown field '${target.property}'`;
+				// A UNION or `any` receiver has no single struct: the `ref.test` cascade picks the field (an expando one included).
+				if ([...classes.values()].some(c => c.fieldIndex.has(prop) && c.typeIndex !== -1))
+					return { wtype: W.REF_ANY_NULLABLE, ...receiver(W.REF_ANY),
+						load:	() => ctx.emit(I.call(ensureAnyField(prop).funcIndex)),
+						store:	() => ctx.emit(I.call(ensureAnyFieldWrite(prop).funcIndex)) };
+				throw `unknown field '${prop}'`;
 			}
-
 			const wtype = cls.fields[fieldIdx].wtype;
+			return { wtype, ...receiver(cls.thisWtype!), load: () => emitFieldRead(cls, fieldIdx, ctx), store: () => emitFieldWrite(cls, fieldIdx, wtype, ctx) };
+		}
 
-			// `emitAs`, not a raw `emitExpr` -- `target.object` may be a ref-kind array element read, boxed `anyref`; `struct.set` needs the real narrowed `(ref cls)` first, same as the read-side fix in `case 'member'`.
-			const objWtype = cls.thisWtype!;
-			const obj = ctx.temp(`$obj$${ctx.tempCounter++}`, objWtype);
-			emitAs(target.object, ctx, objWtype);
-			ctx.emit(I.local.set(obj));
-			return {
-				wtype,
-				old:	captureOld(wtype, () => { ctx.emit(I.local.get(obj)); emitFieldRead(cls, fieldIdx, ctx); }),
-				write:	makeWrite(wtype, val => emitFieldWrite(cls, fieldIdx, obj, val, wtype, ctx)),
-			};
-			
-		} else if (target.type == 'index') {
-			// A class's own index accessors (`indexAccessor`) -- real index syntax dispatched generically, not by name.
+		if (target.type === 'index') {
 			const cls		= classOfForIndexing(target.object, ctx);
 			const getter	= cls && indexAccessor(cls, target.object, 'get', ctx);
 			const setter	= cls && indexAccessor(cls, target.object, 'set', ctx);
 			const getSig 	= cls && getter && methodSig(cls, getter, ctx);
 			if (cls && getter && setter && getSig) {
-				// `emitAs`, not a raw `emitExpr` -- same reasoning as the plain struct-field write path above.
-				const objWtype = cls.thisWtype!;
-				const obj = ctx.temp(`$obj$${ctx.tempCounter++}`, objWtype);
-				emitAs(target.object, ctx, objWtype);
-				ctx.emit(I.local.set(obj));
-				emitAs(target.index, ctx, getSig.params[0]);
+				// The index is held by name, typed for overload resolution: an overloaded accessor is chosen by its arguments' types.
 				const indexName = `$index$${ctx.tempCounter++}`;
-				ctx.emit(I.local.set(ctx.temp(indexName, getSig.params[0])));
-				// Synthesized, so typed here: an overloaded accessor is chosen by its arguments' types, as any call is.
 				ctx.scope.addValue(indexName, ctx.narrowedTypeOf(target.index));
-				const idxExpr: Expr = Identifier(indexName);
-				// What a write STORES is the setter's value parameter, for the overload the element's type picks (a typed array's `__set`
-				// takes a `number` or a `bigint`) -- not the getter's result, a machine slot a `number` would saturate into.
+				const idxExpr: Expr	= Identifier(indexName);
+				// What a write STORES is the setter's value parameter for the overload the element's type picks (a typed array's
+				// `__set` takes a `number` or a `bigint`), not the getter's result.
 				const elementT	= ctx.narrowedTypeOf(target);
 				const probe		= `$set$${ctx.tempCounter++}`;
 				ctx.scope.addValue(probe, elementT);
 				const setSig	= cls.inlineMethods?.has(setter) ? methodSig(cls, setter, ctx) : ensureMethod(cls, setter, [idxExpr, Identifier(probe)], ctx);
 				const wtype		= setSig ? setSig.params[setSig.params.length - 1] : getSig.result;
-
-				return {
-					wtype,
-					old: captureOld(wtype, () => {
-						ctx.emit(I.local.get(obj));
-						coerceValue(target, emitMethodCall(cls, getter, [idxExpr], ctx), ctx, wtype);
-					}),
-					write: makeWrite(wtype, (val, name) => {
-						ctx.emit(I.local.get(obj));
+				return { wtype, operands: [cls.thisWtype!],
+					push: () => {
+						emitAs(target.object, ctx, cls.thisWtype!);
+						emitAs(target.index, ctx, getSig.params[0]);
+						ctx.emit(I.local.set(ctx.temp(indexName, getSig.params[0])));
+					},
+					load:	() => coerceValue(target, emitMethodCall(cls, getter, [idxExpr], ctx), ctx, wtype),
+					store:	storeByCall(wtype, name => {
 						ctx.scope.addValue(name, elementT);
-						// `storeCore`'s own contract (see `makeWrite`) is to leave nothing on the stack -- true for free for a `void`-returning
-						// `set(i,v)`, but `Map.set()` returns `this` for chaining, so its result needs an explicit drop or the whole
-						// expression-statement's stack balance is wrong.
-						if (emitMethodCall(cls, setter, [idxExpr, Identifier(name)], ctx) !== 'void')
-							ctx.emit(I.drop);
-					}),
-				};
+						return emitMethodCall(cls, setter, [idxExpr, Identifier(name)], ctx);
+					}) };
 			}
 
-			// A computed STRING key on a struct, the write side of `case 'index'`'s own by-name read (walker.ts's `mapObject`'s
-			// `r[k] = ret`): the assignment goes to whichever field the key names, and a key naming none writes nothing, since a
-			// struct has no slot to grow.
-			const byNameOwner = classOfForIndexing(target.object, ctx);
-			if (byNameOwner && byNameOwner.typeIndex !== -1 && byNameOwner.fields.length && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.scope)) {
+			// A computed STRING key on a struct: the field the key names, compared at run time; a key naming none reads `undefined`
+			// and writes nothing, since a struct has no slot to grow.
+			if (cls && cls.typeIndex !== -1 && cls.fields.length && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.scope)) {
 				const n			= ctx.tempCounter++;
 				const objId		= Identifier(`#keyobj$${n}`);
 				const keyId		= Identifier(`#key$${n}`);
-				const valId		= Identifier(`#keyval$${n}`);
 				const keyWtype	= typeOf(T.STRING)!;
-				emitAs(target.object, ctx, byNameOwner.thisWtype!);
-				ctx.emit(I.local.set(ctx.declareValue(`#keyobj$${n}`, byNameOwner.thisWtype!, byNameOwner.thisTsType!).index));
-				emitAs(target.index, ctx, keyWtype);
-				ctx.emit(I.local.set(ctx.declareValue(`#key$${n}`, keyWtype, T.STRING).index));
-				const valLocal	= ctx.declareValue(`#keyval$${n}`, W.REF_ANY_NULLABLE, T.ANY);
-				const readChain	= byNameOwner.fields.reduce<Expr>((alternate, f) => Conditional<Expr>(
-					Binary<Expr, '==='>('===', keyId, Literal(f.name)),
-					JS.Member(objId, f.name),
-					alternate,
-				), Identifier('undefined'));
-				return {
-					wtype:	W.REF_ANY_NULLABLE,
-					old:	captureOld(W.REF_ANY_NULLABLE, () => emitAs(readChain, ctx, W.REF_ANY_NULLABLE)),
-					write:	makeWrite(W.REF_ANY_NULLABLE, val => {
-						ctx.emit(I.local.get(val), I.local.set(valLocal.index));
-						byNameOwner.fields.forEach(f => emitStmt({ type: 'if',
-							test:		Binary<Expr, '==='>('===', keyId, Literal(f.name)),
-							consequent:	JS.ExprStmt(Assign<Expr, never>(JS.Member(objId, f.name), valId)),
-						} as Stmt, ctx));
-					}),
-				};
+				const isKey		= (f: { name: string }) => Binary<Expr, '==='>('===', keyId, Literal(f.name));
+				return { wtype: W.REF_ANY_NULLABLE, operands: [],
+					push: () => {
+						emitAs(target.object, ctx, cls.thisWtype!);
+						ctx.emit(I.local.set(ctx.declareValue(objId.name, cls.thisWtype!, cls.thisTsType!).index));
+						emitAs(target.index, ctx, keyWtype);
+						ctx.emit(I.local.set(ctx.declareValue(keyId.name, keyWtype, T.STRING).index));
+					},
+					load: () => emitAs(cls.fields.reduce<Expr>((alternate, f) => Conditional<Expr>(isKey(f), JS.Member(objId, f.name), alternate), Identifier('undefined')), ctx, W.REF_ANY_NULLABLE),
+					store: () => {
+						const valId = Identifier(`#keyval$${n}`);
+						ctx.emit(I.local.set(ctx.declareValue(valId.name, W.REF_ANY_NULLABLE, T.ANY).index));
+						cls.fields.forEach(f => emitStmt({ type: 'if', test: isKey(f), consequent: JS.ExprStmt(Assign<Expr, never>(JS.Member(objId, f.name), valId)) } as Stmt, ctx));
+					} };
 			}
 
-			// The WRITE half of `ensureAnyKey`, reached the same way its read half is.
+			// A string key on an erased receiver: `ensureAnyKey` picks each class's arm at run time.
 			if ((T.isAny(ctx.narrowedTypeOf(target.object)) || physicallyAny(target.object, ctx)) && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.scope)) {
-				const n			= ctx.tempCounter++;
-				const keyWtype	= typeOf(T.STRING)!;
-				const objLocal	= ctx.declareValue(`#anykeyobj$${n}`, W.REF_ANY, T.ANY);
-				const keyLocal	= ctx.declareValue(`#anykey$${n}`, keyWtype, T.STRING);
-				emitAs(target.object, ctx, W.REF_ANY);
-				ctx.emit(I.local.set(objLocal.index));
-				emitAs(target.index, ctx, keyWtype);
-				ctx.emit(I.local.set(keyLocal.index));
-				return {
-					wtype:	W.REF_ANY_NULLABLE,
-					old:	captureOld(W.REF_ANY_NULLABLE, () => ctx.emit(I.local.get(objLocal.index), I.local.get(keyLocal.index), I.call(ensureAnyKey('get').funcIndex))),
-					write:	makeWrite(W.REF_ANY_NULLABLE, val => ctx.emit(I.local.get(objLocal.index), I.local.get(keyLocal.index), I.local.get(val), I.call(ensureAnyKey('set').funcIndex))),
-				};
+				const keyWtype = typeOf(T.STRING)!;
+				return { wtype: W.REF_ANY_NULLABLE, operands: [W.REF_ANY, keyWtype],
+					push: () => { emitAs(target.object, ctx, W.REF_ANY); emitAs(target.index, ctx, keyWtype); },
+					load:	() => ctx.emit(I.call(ensureAnyKey('get').funcIndex)),
+					store:	() => ctx.emit(I.call(ensureAnyKey('set').funcIndex)) };
 			}
 
+			// `i16`/`i8` (`string`/packed-byte storage) have no element write.
 			const kind = objectArrayKind(target.object, ctx);
-			// `i16`/`i8` (`string`/packed-byte storage) rejected same as `case 'index'`'s own read side.
 			if (!kind || kind === 'i16' || kind === 'i8')
 				throw "this operation is not supported";
-
 			const typeIndex = types.array(kind);
-			// Mirrors `case 'index'`'s own read-side result exactly -- a ref-kind array's write target is a boxed `any`, not a raw i32.
-			const wtype		= kind === 'ref' ? W.REF_ANY_NULLABLE : kind;
-			const objWtype	= emitExpr(target.object, ctx);
-			const obj		= ctx.temp(`$obj$${ctx.tempCounter++}`, objWtype);
-			ctx.emit(I.local.set(obj));
-			emitAs(target.index, ctx, 'i32');
-			// Always `i32` (an array index), so unlike `$obj`/`$new`/`$old` it genuinely cannot collide across two index writes in the same function.
-			const idx		= ctx.temp('$index', 'i32');
-			ctx.emit(I.local.set(idx));
+			return { wtype: kind === 'ref' ? W.REF_ANY_NULLABLE : kind, operands: [W.ARRAY[kind], 'i32'],
+				push: () => { emitAs(target.object, ctx, W.ARRAY[kind]); emitAs(target.index, ctx, 'i32'); },
+				load:	() => ctx.emit(I.array.get(typeIndex)),
+				store:	() => ctx.emit(I.array.set(typeIndex)) };
+		}
+		throw `cannot assign to ${target.type}`;
+	}
 
-			return {
-				wtype,
-				old: captureOld(wtype, () => ctx.emit(I.local.get(obj), I.local.get(idx), I.array.get(typeIndex))),
-				// `wtype` -- the value on the stack was already coerced to it by the caller, so no extra conversion belongs here.
-				write: makeWrite(wtype, val => ctx.emit(I.local.get(obj), I.local.get(idx), I.local.get(val), I.array.set(typeIndex))),
-			};
-		} else if (target.type === 'assign' && isPurePath(target.target)) {
+	// Two questions: whether the current value needs reading at all (`'none'`, only a plain `=` skips it), and whether it needs
+	// preserving for `.old` (`'keep'`, postfix `++`/`--`) or just combining once (`'discard'`). `held`: the place's operands go
+	// into locals even for `'none'` -- a conditional target's arms cannot leave them on the stack.
+	function emitAssignTarget(target: Expr, ctx: FunctionContext, old: 'none' | 'discard' | 'keep', held = old !== 'none'): AssignTarget {
+		if (target.type === 'assign' && isPurePath(target.target)) {
 			// `(a.b ??= []).push(x)`: the assignment runs first, and its own target is where the write-back goes (a wasm array's
 			// `push` builds a new one). Only for a target without side effects, which is read again rather than held.
 			emitStmt(JS.ExprStmt(target), ctx);
-			const inner = emitAssignTarget(target.target, ctx, old);
+			const inner = emitAssignTarget(target.target, ctx, old, held);
 			// The kept value is the assignment's result, non-null when that is (`??=`), though its slot may be nullable.
 			const result = wtypeOf(target, ctx);
 			if (old === 'keep' && typeof inner.wtype !== 'string' && inner.wtype.nullable && result && typeof result !== 'string' && !result.nullable)
 				ctx.emit(I.ref.as_non_null);
 			return inner;
-		} else {
-			// `(c ? a : b).push(x)` (type-utils.ts `iterationTypes`): a `this`-reassigning method's write-back goes to whichever
-			// branch the receiver came from, so the test is held and both the read and the write branch on it.
-			if (target.type === 'conditional') {
-				const test = ctx.temp(`$ctarget$${ctx.tempCounter++}`, 'i32');
-				emitTruthy(target.test, ctx);
-				ctx.emit(I.local.set(test));
-				const _outer	= ctx.swapOut();
-				const a			= emitAssignTarget(target.consequent, ctx, old);
-				const _readA	= ctx.swapOut();
-				const b			= emitAssignTarget(target.alternate, ctx, old);
-				const _readB	= ctx.swapOut(_outer);
-				if (!W.typeEq(a.wtype, b.wtype))
-					throw `cannot assign to a conditional whose branches differ ('${W.typeKey(a.wtype)}' and '${W.typeKey(b.wtype)}')`;
-				ctx.emit(I.local.get(test), I.if(old === 'none' ? undefined : toValType(a.wtype), _readA, _readB));
-				const savedOld = old === 'keep' ? ctx.temp(`$old$${ctx.tempCounter++}`, a.wtype) : undefined;
-				if (savedOld !== undefined)
-					ctx.emit(I.local.tee(savedOld));
-				return { wtype: a.wtype, old: savedOld, write: tee => {
-					const val = ctx.temp(`$new$${ctx.tempCounter++}`, a.wtype);
-					ctx.emit(I.local.set(val));
-					const _o = ctx.swapOut();
-					ctx.emit(I.local.get(val));
-					a.write(false);
-					const _writeA = ctx.swapOut();
-					ctx.emit(I.local.get(val));
-					b.write(false);
-					ctx.emit(I.local.get(test), I.if(undefined, _writeA, ctx.swapOut(_o)));
-					if (tee)
-						ctx.emit(I.local.get(val));
-					return val;
-				} };
-			}
-			throw `cannot assign to ${target.type}`;
 		}
+		if (target.type === 'conditional') {
+			// `(c ? a : b).push(x)`: a `this`-reassigning method's write-back goes to whichever branch the receiver came from,
+			// so the test is held and both the read and the write branch on it.
+			const test = ctx.temp(`$ctarget$${ctx.tempCounter++}`, 'i32');
+			emitTruthy(target.test, ctx);
+			ctx.emit(I.local.set(test));
+			const _outer	= ctx.swapOut();
+			const a			= emitAssignTarget(target.consequent, ctx, old, true);
+			const _readA	= ctx.swapOut();
+			const b			= emitAssignTarget(target.alternate, ctx, old, true);
+			const _readB	= ctx.swapOut(_outer);
+			if (!W.typeEq(a.wtype, b.wtype))
+				throw `cannot assign to a conditional whose branches differ ('${W.typeKey(a.wtype)}' and '${W.typeKey(b.wtype)}')`;
+			ctx.emit(I.local.get(test), I.if(old === 'none' ? undefined : toValType(a.wtype), _readA, _readB));
+			const savedOld = old === 'keep' ? ctx.temp(`$old$${ctx.tempCounter++}`, a.wtype) : undefined;
+			if (savedOld !== undefined)
+				ctx.emit(I.local.tee(savedOld));
+			return { wtype: a.wtype, old: savedOld, write: tee => {
+				const val = ctx.temp(`$new$${ctx.tempCounter++}`, a.wtype);
+				ctx.emit(I.local.set(val));
+				const _o = ctx.swapOut();
+				ctx.emit(I.local.get(val));
+				a.write(false);
+				const _writeA = ctx.swapOut();
+				ctx.emit(I.local.get(val));
+				b.write(false);
+				ctx.emit(I.local.get(test), I.if(undefined, _writeA, ctx.swapOut(_o)));
+				if (tee)
+					ctx.emit(I.local.get(val));
+			} };
+		}
+
+		const place = resolvePlace(target, ctx);
+		const { wtype, operands } = place;
+		place.push();
+		// Operands left on the stack sit under the value the caller emits next, where `store` expects them.
+		if (!held) {
+			return { wtype, write: tee => {
+				if (tee && place.tee)
+					return place.tee();
+				const val = tee ? ctx.temp(`$new$${ctx.tempCounter++}`, wtype) : undefined;
+				if (val !== undefined)
+					ctx.emit(I.local.tee(val));
+				place.store();
+				if (val !== undefined)
+					ctx.emit(I.local.get(val));
+			} };
+		}
+		const locals = operands.map(w => ctx.temp(`$place$${ctx.tempCounter++}`, w));
+		[...locals].reverse().forEach(l => ctx.emit(I.local.set(l)));
+		const reload = () => locals.forEach(l => ctx.emit(I.local.get(l)));
+		let savedOld: number | undefined;
+		if (old !== 'none') {
+			reload();
+			place.load();
+			if (old === 'keep') {
+				savedOld = ctx.temp(`$old$${ctx.tempCounter++}`, wtype);
+				ctx.emit(I.local.tee(savedOld));
+			}
+		}
+		return { wtype, old: savedOld, write: tee => {
+			const val = ctx.temp(`$new$${ctx.tempCounter++}`, wtype);
+			ctx.emit(I.local.set(val));
+			reload();
+			ctx.emit(I.local.get(val));
+			place.store();
+			if (tee)
+				ctx.emit(I.local.get(val));
+		} };
 	}
 
 
@@ -8846,18 +8756,24 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	function getterWtype(): W.Type { return types.nullable(typeOf(getterSig())!); }
 	function setterWtype(): W.Type { return types.nullable(typeOf(setterSig())!); }
 
-	// A field write; `obj`/`val` are locals holding the receiver and the value (typed `valWtype`). A key some `defineProperty`
-	// gave a setter (`accessorKeys`) has a `#set:k` companion: while that holds a setter the write CALLS it; otherwise the field.
-	function emitFieldWrite(cls: ClassInfo, idx: number, obj: number, val: number, valWtype: W.Type, ctx: FunctionContext): void {
+	// A field write, the receiver and the value (typed `valWtype`) on the stack. A key some `defineProperty` gave a setter
+	// (`accessorKeys`) has a `#set:k` companion: while that holds a setter the write CALLS it; otherwise the field.
+	function emitFieldWrite(cls: ClassInfo, idx: number, valWtype: W.Type, ctx: FunctionContext): void {
 		const field	= cls.fields[idx];
 		const acc	= cls.fieldIndex.get(`#set:${field.name}`);
-		const plain	= () => {
-			ctx.emit(I.local.get(obj), I.local.get(val));
+		const set	= () => {
 			coerceTop(valWtype, ctx, field.wtype);
 			ctx.emit(I.struct.set(cls.typeIndex, idx));
 		};
 		if (acc === undefined)
-			return plain();
+			return set();
+		const val		= ctx.declareLocal(`$acc$val$${ctx.tempCounter++}`, valWtype).index;
+		const obj		= ctx.declareLocal(`$acc$obj$${ctx.tempCounter++}`, cls.thisWtype!).index;
+		ctx.emit(I.local.set(val), I.local.set(obj));
+		const plain		= () => {
+			ctx.emit(I.local.get(obj), I.local.get(val));
+			set();
+		};
 		const setterW	= cls.fields[acc].wtype;
 		if (!W.isClosure(setterW))
 			throw `internal: '${cls.name}'s '#set:${field.name}' is not a setter slot (${W.typeKey(setterW)})`;
@@ -9968,9 +9884,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				throw `no reachable class declares a field '${name}' -- a dynamic write on 'any' needs at least one real candidate`;
 			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => {
 				// Through the owner's own receiver type, so a key with a setter (`emitFieldWrite`) calls it here too.
-				const obj = dctx.temp(`$wobj$${heap}`, cls.thisWtype!);
-				dctx.emit(I.local.set(obj));
-				emitFieldWrite(cls, cls.fieldIndex.get(name)!, obj, value, W.REF_ANY_NULLABLE, dctx);
+				dctx.emit(I.local.get(value));
+				emitFieldWrite(cls, cls.fieldIndex.get(name)!, W.REF_ANY_NULLABLE, dctx);
 			} })), trap(dctx));
 		});
 	}
