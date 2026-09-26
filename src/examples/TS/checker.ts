@@ -243,7 +243,7 @@ export function candidateFits(c: TS.CallSig, args: Expr[], scope: Scope, typeArg
 		const ctx	= argContext(a, paramAt(i), c, scope);
 		let t = typedIn[i].get(ctx);
 		if (!t)
-			typedIn[i].set(ctx, t = typeOf(a, scope, false, ctx, yieldCollector, undefined));
+			typedIn[i].set(ctx, t = trial(() => typeOf(a, scope, false, ctx, yieldCollector, undefined)));
 		return t;
 	});
 	return T.argsFit(instantiate(c, ts, typeArgs, scope, pos), args.map((a, i) => isContextSensitive(a) ? ANY_FUNCTION : ts[i]), scope, args.some(a => a.type === 'spread'));
@@ -474,7 +474,7 @@ function classShapes(c: TS.Class, scope: Scope): { instance: Type; value: Type; 
 							// optional property; a default makes it always-assigned, so not optional then.
 							members.push(TS.TypeProperty(p.key, p.typeAnnotation ?? T.literalTypeOf(p.default) ?? T.ANY, p.default ? p.modifiers.filter(x => x !== 'optional') : p.modifiers));
 				} else {
-					const member = TS.TypeMethod(m.key, T.withScope(T.FixSig(m, T.ANY), scope), m.modifiers);
+					const member = TS.TypeMethod(m.key, T.withScope({ ...T.FixSig(m, T.ANY), origin: m }, scope), m.modifiers);
 					list.push(member);
 					if (!m.returnType && m.body)
 						pendingReturns.push({ sig: member, decl: m });
@@ -535,7 +535,7 @@ function classShapes(c: TS.Class, scope: Scope): { instance: Type; value: Type; 
 	// for same-named methods and `hoist` builds for free-function overloads -- `case 'new'`'s existing
 	// arity+type-fit resolution (via `T.collectMembers`'s `'construct'`-member filter) already handles it.
 	const ctor: Type = ctorMembers.length > 1
-		? TS.ObjectType(ctorMembers.map(m => TS.TypeConstruct(makeCtorSig(T.FixParams(m)))))
+		? TS.ObjectType(ctorMembers.map(m => TS.TypeConstruct({ ...makeCtorSig(T.FixParams(m)), origin: m })))
 		: { type: 'constructor', ...makeCtorSig(ctorMembers.length ? T.FixParams(ctorMembers[0]) : {params: [], rest: c.superClass ? JS.Rest('args', TS.ArrayType(T.ANY)) : undefined}) };
 	const value		= staticMembers.length ? TS.IntersectionType([ctor, TS.ObjectType(staticMembers)]) : ctor;
 	T.stampScope(instance, scope);
@@ -600,6 +600,16 @@ function classShapes(c: TS.Class, scope: Scope): { instance: Type; value: Type; 
 // `narrow`'s own disjunctive case passes the UNnarrowed scope to `recurse(test.right, ...)`, and `??=`'s
 // first win would freeze that wrong answer permanently.
 let narrowing = 0;
+// An overload TRIAL is speculative the same way: a nested call typed against a candidate that loses must not stamp its resolution.
+let trying = 0;
+function trial<R>(f: () => R): R {
+	++trying;
+	try {
+		return f();
+	} finally {
+		--trying;
+	}
+}
 
 // A ternary's or `&&`/`||`'s own branch scope, stamped on the BRANCH node -- the sub-statement narrowing
 // `(stmt as any).scope` cannot reach, since no statement boundary exists inside an expression. Untyped,
@@ -2385,7 +2395,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						// The last candidate that can fit needs no second pass: resolution settles on it either way.
 						if (!e.arguments.some(isContextSensitive) || !overloads!.slice(k + 1).some(fits))
 							return true;
-						const typed = settle(c, true);
+						const typed = trial(() => settle(c, true));
 						return T.argsFit(typed, typed.argTs, scope, hasSpread);
 					});
 				}
@@ -2395,8 +2405,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				if (sig) {
 					const { declScope, argTs, params, rest, returnType, restArgs, restKnown, typeArgs: inferred } = settle(sig, false);
 					// Not gated on `stamp`: a resolution changes no scope, the real check reaches a source call first (`??=`), and a
-					// codegen query is what resolves a call codegen synthesized.
-					if (!narrowing)
+					// codegen query is what resolves a call codegen synthesized. A loop head's quiet walk sees types still widening.
+					if (!narrowing && !trying && !scope.isQuiet())
 						(e as { checkedCall?: CheckedCall }).checkedCall ??= { sig, typeArgs: inferred };
 					const firstSpread = e.arguments.findIndex(a => a.type === 'spread');
 

@@ -1930,7 +1930,7 @@ function substituteTypeParams(map: ReadonlyMap<string, Type>): Walker {
 // A fresh node even where nothing was substituted: the walk hands an untouched node back as itself, and an instance re-check
 // stamps its types ON the node, so two instances sharing one would each read the other's.
 function unstamped<N extends object>(built: N): N {
-	const { scope, checkedType, ...rest } = built as N & { scope?: unknown; checkedType?: unknown };
+	const { scope, checkedType, checkedCall, ...rest } = built as N & { scope?: unknown; checkedType?: unknown; checkedCall?: unknown };
 	// A declarator is no node of its own: its binding's hull (`flowType`) is the template's too.
 	const decl = rest as { type?: unknown; declarations?: JS.Var<Type>[] };
 	if (decl.type === 'var_decl')

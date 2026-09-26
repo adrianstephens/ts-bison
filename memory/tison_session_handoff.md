@@ -10,7 +10,7 @@ metadata:
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest: HEAD `a5043ab` (2026-09-26)
+## Latest: HEAD `a5043ab`+ (2026-09-26)
 
 The direction since 2026-09-21 (the user's): backend.ts had grown by giving each failing case its own path, because
 it RE-DERIVED types the checker already knew. Now **the checker stamps each expression's type**
@@ -79,15 +79,29 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    reads generically. Audit leftovers judged NOT worth it (measured 2026-09-26): the function-body prelude (its 5 scope-root
    orders are deliberate -- a function's `declScope` is its most specific scope, a class's is unreliable, a lazy global's
    must win; ~30 lines of boilerplate left), generator/async (already factored to what differs; ~15 lines).
-   **NOW: call resolution through a checker stamp -- the user's direction: stamps and classifiers are ONE consolidation.**
-   Step 1 DONE: `checkedCallOf(e)` = `{ sig, typeArgs }`, the chosen overload as declared + its inferred type args, stamped at
-   the checker's `settle(sig, false)`, NOT gated on `stamp` (a resolution mutates no scope; `??=` so the real check wins; a
-   codegen `checkerTypeOf` query fills a SYNTHESIZED call). Coverage over the towasm suite: 99% (the rest are calls through
-   `any`, which have no signature and go through the any-dispatch). Step 2: thread the stamp through `emitCall`/
-   `emitMethodCall`/`ensureMethod`/`ensureCtor`/`ensureGenericFunc` via one `callOf(e, ctx)` (stamp, else query), and DELETE
-   `inferCallTypeArgs` and the backend `resolveOverload` uses -- keeping only codegen POLICY on top (the storage-refinement
-   adjustment in `inferCallTypeArgs`; `overloadForArgs`' widest-candidate choice for a statically-`any` argument). Step 3: a
-   `resolveCallee` classifier for `case 'call'` (230 lines + ~400 in helpers), as `resolvePlace` did for places.
+   **NOW: call resolution through a checker stamp -- the user's direction: stamps and classifiers are ONE consolidation.
+   Step 2 is BLOCKED on a user decision (below).** Step 1 (`8f5d640`): `checkedCallOf(e)` = `{ sig, typeArgs }`, stamped at
+   the checker's `settle(sig, false)`, `??=`, not gated on `stamp` so a codegen `checkerTypeOf` query fills a synthesized call.
+   Step 2a DONE (2026-09-26): the stamp was unsafe to consume -- an overload TRIAL (`candidateFits`, `settle(c, true)`) and a
+   loop head's QUIET walk stamped nested calls first (`trying` counter, like `narrowing`), and `unstamped` did not strip
+   `checkedCall`, so a generic INSTANCE read its template's `T`; a class member's signature now carries `origin` (the
+   `MethodMember` it came from), forwarded by `lookupMember`. WAT byte-identical. Measured over the towasm suite by a temporary
+   hook at the re-derivation sites (`assistant/callstamp-probe.ts` prints one snippet's stamps): type args then agree with
+   `inferCallTypeArgs` 201/219; the rest are the checker keeping a literal (`isL(x, "string")`), expanding an alias (`Pair` ->
+   its object type), `readonly` tuples, or `Array.reduce`, whose chosen lib.d.ts overload is not generic while lib/array.ts's is.
+   **The blocker: codegen compiles `lib/*.ts`, the checker resolves against `lib.d.ts`.** A multi-body choice (tison's several
+   constructor/method IMPLEMENTATIONS) can be read off `sig.origin` only where the resolved declaration IS the compiled one
+   (user classes; lib `Map`/`Set`/`Array` constructors -- a generic class's copy needs a template map, since
+   `substituteClassTypeParam` copies members). It cannot for `declare var Number/BigInt/String/Uint8Array...:
+   XConstructor` (a call `Number(x)` resolves lib.d.ts's CALL signature; codegen compiles a constructor), for
+   `TypedArray.set` (lib.d.ts interface), nor for synthesized calls (`a[i] = v`'s `__set`, `Map` from an object literal), which
+   have no node: ~216 of ~390 multi-body choices in the suite. Options for the user: (1) declare those builtins' public
+   signatures ON the implementation classes, so the checker resolves what codegen compiles (a lib.d.ts/lib split change);
+   (2) codegen resolves the call AS IT LOWERS IT through a checker query on a synthesized node (`new <impl class>(args)`,
+   `recv.__set(i, v)` with `recv` typed as the impl) -- the checker still decides, but it is a second resolution wherever
+   (1) is not done. Not started: threading `callOf(e, ctx)` through `emitCall`/`emitMethodCall`/`ensureMethod`/`ensureCtor`/
+   `ensureGenericFunc` (they take `args`, and ~20 synthesized-arg sites have no node), and deleting `inferCallTypeArgs` and
+   the three `resolveOverload` uses. Step 3 (after): a `resolveCallee` classifier for `case 'call'`.
    **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`
    (`541f9c3`, 133 decls); `noteTypes` opened an ARRAY type on differing element SKETCH, now on differing element STORAGE
    (`rawElemKind`) -- `Rules<any>` was opened against `any[]`, both `anyref` arrays (ts-parser.ts, 23 decls).

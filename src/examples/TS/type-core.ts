@@ -1773,7 +1773,7 @@ export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, sk
 					// Real overloads (every member here must be a same-named `method`) group into one multi-signature callable,
 					// the same shape `hoist` builds for free-function overloads, so `typeOf`'s call/new handling resolves both identically.
 					return ms.every(m => m.type === 'method')
-						? TS.ObjectType(ms.map((m): TS.TypeMember => TS.TypeCall(withScope(TS.CallSig({params: m.params, rest: m.rest}, m.returnType ?? ANY, m.typeParams), m.declScope as Scope))))
+						? TS.ObjectType(ms.map((m): TS.TypeMember => TS.TypeCall(withScope(TS.CallSig({ params: m.params, rest: m.rest, returnType: m.returnType ?? ANY, typeParams: m.typeParams, origin: m.origin }), m.declScope as Scope))))
 						: ANY;
 				}
 				const m = ms[0];
@@ -1782,7 +1782,7 @@ export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, sk
 				if (m?.type === 'method')
 					// `declScope` carried through: this class's own method, consulted from a different module, still resolves
 					// its declared param/return types via that scope.
-					return withScope(TS.FunctionType(JS.Params(m.params, m.rest), m.returnType ?? ANY, m.typeParams), m.declScope as Scope);
+					return withScope(TS.FunctionType({ params: m.params, rest: m.rest, returnType: m.returnType ?? ANY, typeParams: m.typeParams, origin: m.origin }), m.declScope as Scope);
 				// Both are fallbacks, tried only once no member is named `prop` -- skipped on a per-part intersection lookup so a
 				// `Record<string,X> & {realMethod(){}}` intersection's index signature can't shadow the other part's real member.
 				if (skipObjectFallback)
