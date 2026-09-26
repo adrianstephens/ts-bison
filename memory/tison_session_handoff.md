@@ -51,15 +51,24 @@ behaviour change** -- stronger than difftest agreeing.
   code), `official-one.ts` (one corpus file as the harness checks it), `flowtype-dump.ts`, `flow-probe.ts`,
   `counter-bounds.ts`.
 
+## Machine types (user's design, 2026-09-25)
+
+`e155b70`: lib.d.ts declares `Int<Bits, Signed>`/`Float<Bits>` (built in: identified by being declared in the ROOT = lib
+scope, since tsc rejects `intrinsic` outside its own libs and checks this lib) and `i8..u64/f32/f64` as applications.
+`T.machineOf(t, scope)` follows the alias chain from the DECLARATION (never a name); `T.machineRange`. WASM_PSEUDO_TYPES,
+PSEUDO_RANGES and the builtinTypes rows are gone. User decisions: an annotation SILENTLY WRAPS into its slot (trusted,
+not checked); a machine type's JS semantics are `number`'s for Bits <= 53 and `bigint`'s above (i64/u64).
+
 ## Queued
 
-1. **Pseudo-types as real declared types** -- the user wants `u32` etc. user-facing ("fits in a wasm u32"). Proposed:
-   `declare type u32 = intrinsic;` bound to a range by DECLARATION, not name (retires WASM_PSEUDO_TYPES name checks).
-   Open question put to the user: is `const x: u32 = n` (n: number) an error or trusted/wrapping?
-2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
-3. Found, not fixed: `var` in a `for` initializer is not hoisted to function scope (reads as `any` after the loop);
-   numeric `let` messages print the precise value where tsc says `number`; a string literal read after `foo = "bbb"`
-   widens to `string` (message only); i32 vs u32 compares are SIGNED (`i32.lt_s`) -- wrong past 2^31.
+1. **Step 2: `Int<64>` is bigint-valued** -- lib.d.ts `Int = Bits extends 64 ? bigint : number`; fixes BigInt64Array
+   precision and WASI `i64` params; rewrite number.ts `ieeeSplit`/`ieeeFrom` and bigint.ts `__towasm_mulWide` without
+   `as unknown as RawArray<u32>` casts (needs native `i64.and`/`shr_u` on machine-int bigints).
+2. **Stores into i32/u32 SATURATE, the rule says WRAP** (`i32.trunc_sat_f64_u(-1)` is 0). Wrap = `i64.trunc_sat_f64_s;
+   i32.wrap_i64` (exact below 2^63); only needed where the value is not proven in range -- coerceValue has the stamp.
+3. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
+4. Found, not fixed: `var` in a `for` initializer is not hoisted to function scope; numeric `let` messages print the
+   precise value where tsc says `number`; mixed i32/u32 compares are SIGNED (`i32.lt_s`) -- wrong past 2^31.
 
 ## Waiting on the user
 
@@ -127,7 +136,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-HEAD `bc05d03`; `src/examples/scad_parser.ts` is the USER's uncommitted edit.
+HEAD `e155b70`; `src/examples/scad_parser.ts` is the USER's uncommitted edit.
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
