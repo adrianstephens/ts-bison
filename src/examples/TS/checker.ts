@@ -1306,8 +1306,12 @@ function checkExcessProps(lit: Expr, target: Type, pos: Location, targetScope: S
 
 // ---- declaration hoisting / namespace resolution ------------------------------------------
 
-function hoist(stmts: Stmt[], scope: Scope) {
+function hoist(block: Stmt[], scope: Scope) {
 	const fnGroups = new Map<string, JS.FunctionDecl<any>[]>();
+	// `declare global { ... }` where this block already IS the global space (the lib's root, a script): its body declares here, ambient
+	// by grammar. Not yet in a module, which must merge into the global space instead (still ignored there, as before).
+	const inGlobal	= !scope.parent || scope.globalSpace;
+	const stmts		= block.flatMap(s => inGlobal && s.type === 'module_decl' && s.name === 'global' ? (s.body as Stmt[]).map(d => d.type === 'var_decl' ? { ...d, ambient: true } : d) : [s]);
 
 	// `interface`/`type` declarations get their own pass first: a `declare var X: Y` resolves `Y` eagerly below, so every
 	// cross-file augmentation of `Y` (lib.d.ts splits interfaces across multiple files) must already be merged by then.
@@ -1408,7 +1412,7 @@ function hoist(stmts: Stmt[], scope: Scope) {
 		if (chosen.length > 1) {
 			// `declScope`/`stampSig`: each overload's own param/return types resolve in *this* module's scope, not whichever module calls it.
 			// Merged, not overwritten: a same-named namespace hoisted earlier in this body is part of the value (`function f` + `namespace f`).
-			scope.mergeValue(name, TS.ObjectType(chosen.map(d => TS.TypeCall(T.stampSig(T.withScope(T.FixSig(d, T.ANY), scope), scope)))));
+			scope.mergeValue(name, TS.ObjectType(chosen.map(d => TS.TypeCall(T.stampSig(T.withScope({ ...T.FixSig(d, T.ANY), origin: d }, scope), scope)))));
 			// The real, compilable implementation (the one non-bodyless declaration a real overload group
 			// always has) -- there's no single decl a bodyless *signature* alone could resolve to.
 			const impl = decls.find(d => d.body);
@@ -1423,7 +1427,7 @@ function hoist(stmts: Stmt[], scope: Scope) {
 			}
 		} else {
 			const d = chosen[0];
-			const t = TS.FunctionType(T.stampSig(T.withScope(T.FixSig(d, T.ANY), scope), scope));
+			const t = TS.FunctionType(T.stampSig(T.withScope({ ...T.FixSig(d, T.ANY), origin: d }, scope), scope));
 			if (!d.returnType && d.body)
 				// `d`, not `t`: a destructuring parameter's pattern is `_` in the fixed signature (see `classShapes`'s own note).
 				lazyReturnType(t, d, scope, () => {

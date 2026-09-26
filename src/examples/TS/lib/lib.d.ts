@@ -376,7 +376,7 @@ interface Array<T> {
 
 // As TS's `ArrayConstructor`: `Array` is callable WITHOUT `new` as well (`Array(n).fill(x)`, the standard
 // fixed-size idiom), which a `declare class` alone cannot say -- its value has only a construct signature.
-// Same shape `TypedArrayConstructor` above already uses; the statics stay on the class in `lib/array.ts`.
+// The statics stay on the class in `lib/array.ts`.
 interface ArrayConstructor {
 	new <T>(n?: number): T[];
 	<T>(n?: number): T[];
@@ -520,23 +520,6 @@ declare var Buffer: {
 	from(array: number[]): Buffer;
 };
 
-// The values `new Uint8Array(...)` resolves against, as TS's `Uint8ArrayConstructor`: the constructors `lib/typedarray.ts` implements.
-interface TypedArrayConstructor<T extends number | bigint> {
-	new (length: number): TypedArray<T>;
-	new (elements: T[]): TypedArray<T>;
-	new (buffer: ArrayBuffer, byteOffset?: number, length?: number): TypedArray<T>;
-}
-declare var Int8Array: TypedArrayConstructor<i8>;
-declare var Uint8Array: TypedArrayConstructor<u8>;
-declare var Uint8ClampedArray: TypedArrayConstructor<u8>;
-declare var Int16Array: TypedArrayConstructor<i16>;
-declare var Uint16Array: TypedArrayConstructor<u16>;
-declare var Int32Array: TypedArrayConstructor<i32>;
-declare var Uint32Array: TypedArrayConstructor<u32>;
-declare var Float32Array: TypedArrayConstructor<f32>;
-declare var Float64Array: TypedArrayConstructor<f64>;
-declare var BigInt64Array: TypedArrayConstructor<i64>;
-declare var BigUint64Array: TypedArrayConstructor<u64>;
 
 //declare var TypedArray: {
 //	new (length: number): TypedArray<any>;

@@ -826,6 +826,17 @@ export function constraintMap(typeParams: readonly TS.TypeParam[], unconstrained
 	return map;
 }
 
+// TS's instantiation expression (`typeof C<A>`): every call/construct signature taking as many type parameters as `typeArgs` supplies,
+// instantiated with them; the rest of the value (its statics) unchanged.
+function instantiateExpression(v: Type, typeArgs: Type[], scope: Scope): Type {
+	const inst = <S extends TS.CallSig>(sig: S): S => sig.typeParams?.length === typeArgs.length ? instantiateSig(sig, new Map(sig.typeParams.map((p, i) => [p.name, typeArgs[i]]))) : sig;
+	const r = resolveOwn(v, scope);
+	return r.type === 'intersection' ? TS.IntersectionType(r.types.map(p => instantiateExpression(p, typeArgs, scope)))
+		: r.type === 'function' || r.type === 'constructor' ? inst(r)
+		: r.type === 'object' ? TS.ObjectType(r.members.map(m => m.type === 'call' || m.type === 'construct' ? inst(m) : m))
+		: r;
+}
+
 // `sig` with its own type parameters replaced per `map`, no longer generic.
 export function instantiateSig<S extends TS.CallSig>(sig: S, map: Map<string, Type>): S {
 	return { ...mapSigTypes(sig, t => substituteType(t, map)), typeParams: undefined };
@@ -1412,7 +1423,7 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 				let v		= qScope.value(parts[0]);
 				for (let i = 1; v && i < parts.length; i++)
 					v = lookupMember(v, parts[i], qScope);
-				return v ? resolve(qScope, v, depth - 1, stopAtRef) : ANY;
+				return v ? resolve(qScope, t.typeArgs ? instantiateExpression(v, t.typeArgs, qScope) : v, depth - 1, stopAtRef) : ANY;
 			}
 			case 'intersection': {
 				const reduced = reduceIntersection(t, scope, depth);
@@ -1850,7 +1861,7 @@ export function lookupMember(t: Type, prop: string, scope: Scope, depth = 10, sk
 					}
 				}
 				if (allSigs)
-					return TS.ObjectType(sigs.map((s): TS.TypeMember => ({ type: 'call', params: s.params, rest: s.rest, returnType: s.returnType, typeParams: s.typeParams })));
+					return TS.ObjectType(sigs.map((s): TS.TypeMember => ({ type: 'call', params: s.params, rest: s.rest, returnType: s.returnType, typeParams: s.typeParams, origin: s.origin })));
 				// A plain property narrowed by more than one part at once (`SomeUnion & {kind:'x'}`'s own `kind`) needs every part's
 				// constraint applied together -- unlike class-inheritance override, `&`'s parts have no such order. A part made of unit
 				// types (`kind: Kind` under an extending `kind: Kind.A`) reduces the whole to its units every part admits, as TS does.

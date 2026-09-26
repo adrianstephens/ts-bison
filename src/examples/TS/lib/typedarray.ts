@@ -670,3 +670,19 @@ class DataView {
 			__asm<[i32, i64], void>('i64.store')(offset, bswap64(asi64(value)));
 	}
 }
+
+// The values `new Uint8Array(...)` resolves against are `TypedArray`'s own constructors at each element type, so a call
+// resolves to the body that is compiled.
+declare global {
+	var Int8Array:			typeof TypedArray<i8>;
+	var Uint8Array:			typeof TypedArray<u8>;
+	var Uint8ClampedArray:	typeof TypedArray<u8>;
+	var Int16Array:			typeof TypedArray<i16>;
+	var Uint16Array:		typeof TypedArray<u16>;
+	var Int32Array:			typeof TypedArray<i32>;
+	var Uint32Array:		typeof TypedArray<u32>;
+	var Float32Array:		typeof TypedArray<f32>;
+	var Float64Array:		typeof TypedArray<f64>;
+	var BigInt64Array:		typeof TypedArray<i64>;
+	var BigUint64Array:		typeof TypedArray<u64>;
+}
