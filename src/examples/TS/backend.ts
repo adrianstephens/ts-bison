@@ -2529,6 +2529,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// and a `bigint` only qualifies on a real `i64` slot; everything rejected here belongs to `ensureLazyGlobal`.
 	// Returns the FOLDED initializer the global must actually be registered with (`-99` is a `unary` node and
 	// the emitter accepts only a literal), so the test and the value used can't drift apart.
+	// A lib module-level value a wasm global can be INITIALIZED from (the entry module's own top-level test), registered on first
+	// use. Anything else -- an array, object, string, `new` -- is `lazyGlobalFor`'s.
+	function libGlobalFor(name: string) {
+		const decl	= LIB_DECL_MAP.get(name);
+		const eager	= decl?.type === 'var_decl' && decl.init ? eagerGlobalInit(decl.init, decl.typeAnnotation) : undefined;
+		return decl?.type === 'var_decl' && eager ? ensureGlobal(name, typeOf(decl.typeAnnotation!)!, eager, decl.kind !== 'const') : undefined;
+	}
+
 	function eagerGlobalInit(init: Expr, typeAnnotation?: Type): Expr | undefined {
 		const folded = foldConstants(init);
 		if (folded?.type !== 'literal')
@@ -4943,11 +4951,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return wtype;
 	}
 
-	// Where a value is read or written: `push` evaluates its operands (a receiver, an index) onto the stack, typed `operands`;
-	// `load` turns them into the value, `store` consumes them with the value above. `tee` stores and keeps it, where cheaper.
-	interface Place { wtype: W.Type; operands: W.Type[]; push(): void; load(): void; store(): void; tee?(): void }
+	// Where a value is read or written. Each operand (a receiver, an index) is evaluated onto the stack at a representation
+	// its `emit` is given; `load` turns them into the value, `store` consumes them with the value above (absent: read-only).
+	// `tee` stores and keeps the value, where cheaper; `bounded`, for an element read that may run past the end (`readsPastEnd`), reads it absent there.
+	interface Operand { wtype: W.Type; emit(w: W.Type): void }
+	interface Place { wtype: W.Type; operands: Operand[]; load(): void; store?(): void; tee?(): void; bounded?(resultWtype: W.Type): void }
 
-	function resolvePlace(target: Expr, ctx: FunctionContext): Place {
+	// The one classification of a place, for a read and (`write`) for a write: the kinds and their order are shared, so the two
+	// sides cannot drift apart; a kind whose value type differs by direction (an accessor's getter vs setter) picks by `write`.
+	// `undefined`: a name bound to nothing a place can hold.
+	function resolvePlace(target: Expr, ctx: FunctionContext, write = false): Place | undefined {
 		// The value into a named local, for a store that calls a method with it; a chainable result (`Map.set`'s `this`) is dropped.
 		const storeByCall = (wtype: W.Type, call: (name: string) => W.Type) => () => {
 			const name = `$new$${ctx.tempCounter++}`;
@@ -4955,87 +4968,159 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (call(name) !== 'void')
 				ctx.emit(I.drop);
 		};
+		const fixed	= (wtype: W.Type, emit: () => void): Operand => ({ wtype, emit });
+		const expr	= (e: Expr, wtype: W.Type): Operand => ({ wtype, emit: w => void emitAs(e, ctx, w) });
 
 		// `this = expr` (only inside a `reassignsThis` method) parses as its own `this` node.
 		if (target.type === 'identifier' || target.type === 'this') {
 			const name = target.type === 'this' ? 'this' : target.name;
 			// A holder holds the binding, not a copy, so every read and write of the name goes through it (`declareHolder`).
-			const viaHolder = (holder: W.Type, inner: W.Type, push: () => void): Place => {
-				const holderType = (holder as { typeIndex: number }).typeIndex;
-				return { wtype: inner, operands: [holder], push, load: () => ctx.emitHolderRead(holderType, inner), store: () => ctx.emit(I.struct.set(holderType, 0)) };
+			const viaHolder = (holder: Operand, inner: W.Type): Place => {
+				const holderType = (holder.wtype as { typeIndex: number }).typeIndex;
+				return { wtype: inner, operands: [holder], load: () => ctx.emitHolderRead(holderType, inner), store: () => ctx.emit(I.struct.set(holderType, 0)) };
 			};
 			const captured = ctx.closureEnv?.fields.get(name);
 			if (captured) {
 				const { envLocal, envTypeIndex } = ctx.closureEnv!;
 				const pushEnv = () => ctx.emit(I.local.get(envLocal.index));
 				if (captured.holderInner)
-					return viaHolder(captured.wtype, captured.holderInner, () => { pushEnv(); ctx.emit(I.struct.get(envTypeIndex, captured.index)); });
-				return { wtype: captured.wtype, operands: [envLocal.wtype], push: pushEnv,
+					return viaHolder(fixed(captured.wtype, () => { pushEnv(); ctx.emit(I.struct.get(envTypeIndex, captured.index)); }), captured.holderInner);
+				return { wtype: captured.wtype, operands: [fixed(envLocal.wtype, pushEnv)],
 					load:	() => ctx.emit(I.struct.get(envTypeIndex, captured.index)),
 					store:	() => ctx.emit(I.struct.set(envTypeIndex, captured.index)) };
 			}
 			const local = ctx.lookup(name);
 			if (local?.holderInner)
-				return viaHolder(local.wtype, local.holderInner, () => ctx.emit(I.local.get(local.index)));
+				return viaHolder(fixed(local.wtype, () => ctx.emit(I.local.get(local.index))), local.holderInner);
 			if (local)
-				return { wtype: local.wtype, operands: [], push() {}, load: () => ctx.emit(I.local.get(local.index)), store: () => ctx.emit(I.local.set(local.index)), tee: () => ctx.emit(I.local.tee(local.index)) };
-			const g = globals.get(name);
+				return { wtype: local.wtype, operands: [], load: () => ctx.emit(I.local.get(local.index)), store: () => ctx.emit(I.local.set(local.index)), tee: () => ctx.emit(I.local.tee(local.index)) };
+			const g = globals.get(name) ?? libGlobalFor(name);
 			if (g)
-				return { wtype: g.wtype, operands: [], push() {}, load: () => ctx.emit(I.global.get(g.index)), store: () => ctx.emit(I.global.set(g.index)) };
+				return { wtype: g.wtype, operands: [], load: () => ctx.emit(I.global.get(g.index)), store: () => ctx.emit(I.global.set(g.index)) };
 			// A lazily-initialized module-level value (`lazyGlobalFor`) is read through its wrapper -- the slot is null until that runs once.
 			const lazy = lazyGlobalFor(name, ctx);
 			if (lazy) {
 				const wtype = lazy.wrapper.result;
-				return { wtype, operands: [], push() {},
+				return { wtype, operands: [],
 					load:	() => ctx.emit(I.call(lazy.wrapper.funcIndex)),
 					store:	() => { coerceTop(wtype, ctx, lazy.slot.wtype); ctx.emit(I.global.set(lazy.slot.index)); } };
 			}
-			throw `unresolved identifier '${name}'`;
+			return undefined;
 		}
 
 		if (target.type === 'member') {
-			const prop	= target.property;
-			const cls	= ownerOf(target.object, ctx);
+			const prop		= target.property;
+			const cls		= write ? ownerOf(target.object, ctx) : classOfForIndexing(target.object, ctx);
 			// `emitAs`: the receiver may be a boxed `anyref` (a ref-kind array element), and a struct access needs the real narrowed ref.
-			const receiver = (wtype: W.Type) => ({ operands: [wtype], push: () => void emitAs(target.object, ctx, wtype) });
+			const receiver	= (wtype: W.Type) => expr(target.object, wtype);
 
-			if (cls?.setterNames?.has(prop)) {
-				const setSig = methodSig(cls, accessorKey('set', prop), ctx);
-				if (!setSig)
-					throw `internal: setter '${prop}' has no signature`;
-				const wtype = setSig.params[0];
-				return { wtype, ...receiver(cls.thisWtype!),
-					load: () => {
-						if (!cls.getterNames?.has(prop))
-							throw `'${prop}' has no getter -- its old value can't be read for a compound assignment/'++'/'--'`;
-						emitMethodCall(cls, accessorKey('get', prop), [], ctx);
-					},
-					store: storeByCall(wtype, name => emitMethodCall(cls, accessorKey('set', prop), [Identifier(name)], ctx)) };
+			// A dynamic object (`{[k: string]: V}`, routed to `Map` -- `indexSignatureValueType`): `o.a` is `o['a']`, the key's
+			// entry, never the map's own members (`env.size` reads the `'size'` key).
+			if (cls && !isOptionalChainLink(target) && indexSignatureValueType(T.resolve(ctx.scope, ctx.narrowedTypeOf(target.object))) && methodSig(cls, 'get', ctx)) {
+				const key: Expr = Literal(prop);
+				if (!write)
+					return { wtype: methodSig(cls, 'get', ctx)!.result, operands: [receiver(cls.thisWtype!)], load: () => void emitMethodCall(cls, 'get', [key], ctx) };
+				const wtype = methodSig(cls, 'set', ctx)?.params[1];
+				if (!wtype)
+					throw `internal: '${cls.name}' has a 'get' but no 'set(key, value)'`;
+				return { wtype, operands: [receiver(cls.thisWtype!)], load: () => coerceValue(target, emitMethodCall(cls, 'get', [key], ctx), ctx, wtype),
+					store: storeByCall(wtype, name => emitMethodCall(cls, 'set', [key, Identifier(name)], ctx)) };
+			}
+
+			// An accessor, before the field: a real getter (`Array<T>.length`) wins over any field of the name.
+			if (write ? cls?.setterNames?.has(prop) : cls?.getterNames?.has(prop)) {
+				const get = accessorKey('get', prop), set = accessorKey('set', prop);
+				const getLoad = () => {
+					if (!cls!.getterNames?.has(prop))
+						throw `'${prop}' has no getter -- its old value can't be read for a compound assignment/'++'/'--'`;
+					emitMethodCall(cls!, get, [], ctx);
+				};
+				const sig = methodSig(cls!, write ? set : get, ctx);
+				if (!sig)
+					throw `internal: accessor '${prop}' has no signature`;
+				const wtype = write ? sig.params[0] : sig.result;
+				return { wtype, operands: [receiver(cls!.thisWtype!)], load: getLoad,
+					store: write ? storeByCall(wtype, name => emitMethodCall(cls!, set, [Identifier(name)], ctx)) : undefined };
 			}
 
 			const fieldIdx = cls?.fieldIndex.get(prop);
-			if (!cls || fieldIdx === undefined) {
-				// A UNION or `any` receiver has no single struct: the `ref.test` cascade picks the field (an expando one included).
-				if ([...classes.values()].some(c => c.fieldIndex.has(prop) && c.typeIndex !== -1))
-					return { wtype: W.REF_ANY_NULLABLE, ...receiver(W.REF_ANY),
-						load:	() => ctx.emit(I.call(ensureAnyField(prop).funcIndex)),
-						store:	() => ctx.emit(I.call(ensureAnyFieldWrite(prop).funcIndex)) };
-				throw `unknown field '${prop}'`;
+			if (cls && fieldIdx === undefined && cls.methodDecls.has(prop) && !write)
+				return { wtype: typeOf(T.resolve(ctx.scope, ctx.narrowedTypeOf(target)))!, operands: [], load: () => void emitMethodValue(target, cls, ctx) };
+			if (cls && fieldIdx !== undefined) {
+				const wtype = cls.fields[fieldIdx].wtype;
+				return { wtype, operands: [receiver(cls.thisWtype!)], load: () => void emitFieldRead(cls, fieldIdx, ctx), store: () => emitFieldWrite(cls, fieldIdx, wtype, ctx) };
 			}
-			const wtype = cls.fields[fieldIdx].wtype;
-			return { wtype, ...receiver(cls.thisWtype!), load: () => emitFieldRead(cls, fieldIdx, ctx), store: () => emitFieldWrite(cls, fieldIdx, wtype, ctx) };
+
+			// No single owner. A union of object shapes (`unionClassMembers`): the member's dispatch picks the struct at run time.
+			const anyWrite = () => ctx.emit(I.call(ensureAnyFieldWrite(prop).funcIndex));
+			const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(target.object));
+			if (t.type === 'union') {
+				const owners = T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).flatMap(m => flattenOwners(m, ctx.scope) ?? [undefined]);
+				if (owners.length > 1 && owners.every(o => o && o.typeIndex !== -1)) {
+					const info = ensureUnionFieldDispatch(owners as ClassInfo[], prop, T.lookupMember(T.nonNullable(t, ctx.scope), prop, ctx.scope));
+					return { wtype: write ? W.REF_ANY_NULLABLE : info.result, operands: [receiver(W.REF_ANY)], load: () => ctx.emit(I.call(info.funcIndex)), store: anyWrite };
+				}
+			}
+			if (!write) {
+				// A physically-extended local (`Object.defineProperty`, `ensureClassExtension`): its wasm local already holds the extended
+				// form, which the checker type never reflects.
+				const identExpr = unwrapAs(target.object);
+				const local		= identExpr.type === 'identifier' ? ctx.lookup(identExpr.name) : undefined;
+				const physCls	= local && W.isRef(local.wtype) ? ensureClass(local.wtype.ref) : undefined;
+				const physIdx	= physCls?.fieldIndex.get(prop);
+				if (physCls && physIdx !== undefined)
+					return { wtype: physCls.fields[physIdx].wtype, operands: [], load: () => { ctx.emit(I.local.get(local!.index)); emitFieldRead(physCls, physIdx, ctx); } };
+				const extIdx = physCls?.fieldIndex.get('#ext');
+				const mapCls = extIdx !== undefined && ensureClass('Map', [TS.RefType('string'), T.ANY]);
+				if (physCls && extIdx !== undefined && mapCls) {
+					// The catch-all map may never have been allocated (null): the key is then absent, `undefined`, as `Map.get` gives on an allocated one.
+					return { wtype: W.REF_ANY, operands: [], load: () => {
+						ctx.emit(I.local.get(local!.index), I.struct.get(physCls.typeIndex, extIdx), I.ref.is_null);
+						ctx.emitIf(toValType(W.REF_ANY), () => emitAs(Identifier('undefined'), ctx, W.REF_ANY), () => {
+							ctx.emit(I.local.get(local!.index), I.struct.get(physCls.typeIndex, extIdx), I.ref.as_non_null);
+							emitMethodCall(mapCls, 'get', [Literal(prop)], ctx);
+						});
+					} };
+				}
+				// Every non-nullish member a closure: the closure struct stores `CLOSURE_FIELDS` itself.
+				const closureField = CLOSURE_FIELDS.get(prop);
+				if (closureField !== undefined && T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).every(m => W.isClosure(typeOf(m)))) {
+					const base = types.closureBase();
+					return { wtype: 'u32', operands: [receiver(W.REF_ANY_NULLABLE)], load: () => ctx.emit(I.ref.cast(base), I.struct.get(base, closureField)) };
+				}
+			}
+			// An erased receiver -- typed `any`, stored as `any` (an open shape), or narrowed to a shape its declared type lacks (`'type' in c`):
+			// the field is found at run time (`ensureAnyField`). A write also reaches one through any receiver some class has the field for.
+			const refined	= !write && ctx.stampedTypeOf(unwrapAs(target.object));
+			const dynamic	= T.isAny(T.resolveOwn(ctx.narrowedTypeOf(target.object), ctx.scope)) || physicallyAny(target.object, ctx)
+				|| (!!refined && !!T.lookupMember(refined, prop, ctx.scope) && !T.lookupMember(checkerTypeOf(unwrapAs(target.object), ctx.scope), prop, ctx.scope))
+				|| (write && [...classes.values()].some(c => c.fieldIndex.has(prop) && c.typeIndex !== -1));
+			if (dynamic)
+				return { wtype: W.REF_ANY_NULLABLE, operands: [receiver(W.REF_ANY)], load: () => ctx.emit(I.call(ensureAnyField(prop).funcIndex)), store: anyWrite };
+			throw `unknown field '${prop}'`;
 		}
 
 		if (target.type === 'index') {
 			const cls		= classOfForIndexing(target.object, ctx);
 			const getter	= cls && indexAccessor(cls, target.object, 'get', ctx);
-			const setter	= cls && indexAccessor(cls, target.object, 'set', ctx);
 			const getSig 	= cls && getter && methodSig(cls, getter, ctx);
-			if (cls && getter && setter && getSig) {
+			if (cls && getter && getSig) {
 				// The index is held by name, typed for overload resolution: an overloaded accessor is chosen by its arguments' types.
-				const indexName = `$index$${ctx.tempCounter++}`;
+				const indexName	= `$index$${ctx.tempCounter++}`;
 				ctx.scope.addValue(indexName, ctx.narrowedTypeOf(target.index));
 				const idxExpr: Expr	= Identifier(indexName);
+				const setIndex	= () => ctx.emit(I.local.set(ctx.temp(indexName, getSig.params[0])));
+				const operands	= [expr(target.object, cls.thisWtype!), expr(target.index, getSig.params[0])];
+				const bounded	= readsPastEnd(target, ctx) && isPositional(cls, ctx) ? (resultWtype: W.Type) => void emitBoundedRead(target, cls.thisWtype!, resultWtype, ctx, (obj, idx) => {
+					ctx.emit(I.local.get(obj.index));
+					coerceValue(target, emitMethodCall(cls, getter, [Identifier(idx.name)], ctx), ctx, resultWtype);
+				}) : undefined;
+				// A read evaluates the index as the call's own argument; only a write, which may read first, holds it.
+				if (!write)
+					return { wtype: getSig.result, operands: [operands[0]], bounded, load: () => void emitMethodCall(cls, getter, [target.index], ctx) };
+				const setter = indexAccessor(cls, target.object, 'set', ctx);
+				if (!setter)
+					throw `'${cls.name}' has an index getter but no setter`;
 				// What a write STORES is the setter's value parameter for the overload the element's type picks (a typed array's
 				// `__set` takes a `number` or a `bigint`), not the getter's result.
 				const elementT	= ctx.narrowedTypeOf(target);
@@ -5043,62 +5128,107 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				ctx.scope.addValue(probe, elementT);
 				const setSig	= cls.inlineMethods?.has(setter) ? methodSig(cls, setter, ctx) : ensureMethod(cls, setter, [idxExpr, Identifier(probe)], ctx);
 				const wtype		= setSig ? setSig.params[setSig.params.length - 1] : getSig.result;
-				return { wtype, operands: [cls.thisWtype!],
-					push: () => {
-						emitAs(target.object, ctx, cls.thisWtype!);
-						emitAs(target.index, ctx, getSig.params[0]);
-						ctx.emit(I.local.set(ctx.temp(indexName, getSig.params[0])));
-					},
-					load:	() => coerceValue(target, emitMethodCall(cls, getter, [idxExpr], ctx), ctx, wtype),
+				return { wtype, operands,
+					load:	() => { setIndex(); coerceValue(target, emitMethodCall(cls, getter, [idxExpr], ctx), ctx, wtype); },
 					store:	storeByCall(wtype, name => {
+						setIndex();
 						ctx.scope.addValue(name, elementT);
 						return emitMethodCall(cls, setter, [idxExpr, Identifier(name)], ctx);
 					}) };
 			}
 
+			// A union of indexable classes (`Uint8Array | number[]`): the element's dispatch picks the class's `__get` at run time.
+			const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(target.object));
+			if (!write && t.type === 'union') {
+				const owners = T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).map(m => ownerFor(m));
+				if (owners.length > 1 && owners.every(o => o && o.typeIndex !== -1 && methodSig(o, '__get', ctx))) {
+					const info = ensureUnionIndexDispatch(owners as ClassInfo[]);
+					return { wtype: info.result, operands: [expr(target.object, W.REF_ANY), expr(target.index, 'i32')], load: () => ctx.emit(I.call(info.funcIndex)) };
+				}
+			}
+
+			const stringKey = T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.scope);
+			const keyWtype	= typeOf(T.STRING)!;
 			// A computed STRING key on a struct: the field the key names, compared at run time; a key naming none reads `undefined`
 			// and writes nothing, since a struct has no slot to grow.
-			if (cls && cls.typeIndex !== -1 && cls.fields.length && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.scope)) {
-				const n			= ctx.tempCounter++;
-				const objId		= Identifier(`#keyobj$${n}`);
-				const keyId		= Identifier(`#key$${n}`);
-				const keyWtype	= typeOf(T.STRING)!;
-				const isKey		= (f: { name: string }) => Binary<Expr, '==='>('===', keyId, Literal(f.name));
-				return { wtype: W.REF_ANY_NULLABLE, operands: [],
-					push: () => {
-						emitAs(target.object, ctx, cls.thisWtype!);
-						ctx.emit(I.local.set(ctx.declareValue(objId.name, cls.thisWtype!, cls.thisTsType!).index));
-						emitAs(target.index, ctx, keyWtype);
-						ctx.emit(I.local.set(ctx.declareValue(keyId.name, keyWtype, T.STRING).index));
+			if (cls && cls.typeIndex !== -1 && cls.fields.length && stringKey) {
+				const n		= ctx.tempCounter++;
+				const ids	= { obj: Identifier(`#keyobj$${n}`), key: Identifier(`#key$${n}`), val: Identifier(`#keyval$${n}`) };
+				const isKey	= (f: { name: string }) => Binary<Expr, '==='>('===', ids.key, Literal(f.name));
+				// The operands into the named locals the synthesized comparisons read, declared on first use.
+				const hold	= (id: Identifier, wtype: W.Type, t: Type) => ctx.emit(I.local.set((ctx.lookup(id.name) ?? ctx.declareValue(id.name, wtype, t)).index));
+				const holdOperands = () => { hold(ids.key, keyWtype, T.STRING); hold(ids.obj, cls.thisWtype!, cls.thisTsType!); };
+				return { wtype: W.REF_ANY_NULLABLE, operands: [expr(target.object, cls.thisWtype!), expr(target.index, keyWtype)],
+					load: () => {
+						holdOperands();
+						emitAs(cls.fields.reduce<Expr>((alternate, f) => Conditional<Expr>(isKey(f), JS.Member(ids.obj, f.name), alternate), Identifier('undefined')), ctx, W.REF_ANY_NULLABLE);
 					},
-					load: () => emitAs(cls.fields.reduce<Expr>((alternate, f) => Conditional<Expr>(isKey(f), JS.Member(objId, f.name), alternate), Identifier('undefined')), ctx, W.REF_ANY_NULLABLE),
 					store: () => {
-						const valId = Identifier(`#keyval$${n}`);
-						ctx.emit(I.local.set(ctx.declareValue(valId.name, W.REF_ANY_NULLABLE, T.ANY).index));
-						cls.fields.forEach(f => emitStmt({ type: 'if', test: isKey(f), consequent: JS.ExprStmt(Assign<Expr, never>(JS.Member(objId, f.name), valId)) } as Stmt, ctx));
+						hold(ids.val, W.REF_ANY_NULLABLE, T.ANY);
+						holdOperands();
+						cls.fields.forEach(f => emitStmt({ type: 'if', test: isKey(f), consequent: JS.ExprStmt(Assign<Expr, never>(JS.Member(ids.obj, f.name), ids.val)) } as Stmt, ctx));
 					} };
 			}
 
-			// A string key on an erased receiver: `ensureAnyKey` picks each class's arm at run time.
-			if ((T.isAny(ctx.narrowedTypeOf(target.object)) || physicallyAny(target.object, ctx)) && T.isAssignable(ctx.narrowedTypeOf(target.index), T.STRING, ctx.scope)) {
-				const keyWtype = typeOf(T.STRING)!;
-				return { wtype: W.REF_ANY_NULLABLE, operands: [W.REF_ANY, keyWtype],
-					push: () => { emitAs(target.object, ctx, W.REF_ANY); emitAs(target.index, ctx, keyWtype); },
-					load:	() => ctx.emit(I.call(ensureAnyKey('get').funcIndex)),
-					store:	() => ctx.emit(I.call(ensureAnyKey('set').funcIndex)) };
+			// A key on an erased receiver -- typed `any`, or a union of differing structs boxed as one: each class's arm is picked
+			// by `ref.test` at run time, as JS reads `x[k]`.
+			if (T.isAny(ctx.narrowedTypeOf(target.object)) || physicallyAny(target.object, ctx)) {
+				if (stringKey)
+					return { wtype: W.REF_ANY_NULLABLE, operands: [expr(target.object, W.REF_ANY), expr(target.index, keyWtype)],
+						load:	() => ctx.emit(I.call(ensureAnyKey('get').funcIndex)),
+						store:	() => ctx.emit(I.call(ensureAnyKey('set').funcIndex)) };
+				if (!write && T.isNumberLike(ctx.narrowedTypeOf(target.index), ctx.scope))
+					return { wtype: W.REF_ANY_NULLABLE, operands: [expr(target.object, W.REF_ANY), expr(target.index, 'f64')], load: () => ctx.emit(I.call(ensureAnyIndex().funcIndex)) };
 			}
 
-			// `i16`/`i8` (`string`/packed-byte storage) have no element write.
+			// `i16`/`i8` (`string`/packed-byte storage) are read and written through their classes' accessors, not as raw elements.
 			const kind = objectArrayKind(target.object, ctx);
-			if (!kind || kind === 'i16' || kind === 'i8')
-				throw "this operation is not supported";
-			const typeIndex = types.array(kind);
-			return { wtype: kind === 'ref' ? W.REF_ANY_NULLABLE : kind, operands: [W.ARRAY[kind], 'i32'],
-				push: () => { emitAs(target.object, ctx, W.ARRAY[kind]); emitAs(target.index, ctx, 'i32'); },
-				load:	() => ctx.emit(I.array.get(typeIndex)),
-				store:	() => ctx.emit(I.array.set(typeIndex)) };
+			if (!kind || kind === 'i16' || kind === 'i8') {
+				if (write)
+					throw "this operation is not supported";
+				throw `'${T.exprKey(target.object)}' is indexed but is not an array, a typed array, or a class with index accessors (its type: '${T.typeKey(ctx.narrowedTypeOf(target.object))}')`;
+			}
+			const typeIndex	= types.array(kind);
+			// A ref-kind array's storage is nullable `anyref`, shared by every non-scalar element, whatever the element's declared type.
+			const wtype		= kind === 'ref' ? W.REF_ANY_NULLABLE : kind;
+			return { wtype, operands: [expr(target.object, W.ARRAY[kind]), expr(target.index, 'i32')],
+				load:		() => ctx.emit(I.array.get(typeIndex)),
+				store:		() => ctx.emit(I.array.set(typeIndex)),
+				bounded:	readsPastEnd(target, ctx) ? resultWtype => void emitBoundedRead(target, W.ARRAY[kind], resultWtype, ctx, (obj, idx) => {
+					ctx.emit(I.local.get(obj.index), I.local.get(idx.index), I.array.get(typeIndex));
+					coerceTop(wtype, ctx, resultWtype);
+				}) : undefined };
 		}
-		throw `cannot assign to ${target.type}`;
+		return undefined;
+	}
+
+	// A place's value: its operands, then `load`. A `?.` link tests its receiver first and reads nothing when that is nullish; a
+	// `bounded` place is checked against its length.
+	function emitPlaceRead(e: Expr, place: Place, ctx: FunctionContext): W.Type {
+		const [recv, ...rest] = place.operands;
+		// The absent-able value as its own type is held (a number's box is `f64`, whatever the place's compact form).
+		const absent = () => mayBeAbsent(e, place.wtype, ctx);
+		if (recv && isOptionalChainLink(e)) {
+			if (place.wtype === 'void')
+				throw "'a?.[i]' is not supported -- 'get' returns 'void', which can't become 'void | undefined'";
+			const objWtype		= types.nullable(recv.wtype);
+			const resultWtype	= absent();
+			recv.emit(objWtype);
+			return ctx.emitOptionalAccess(objWtype, resultWtype, toValType, objLocal => {
+				ctx.emit(I.local.get(objLocal), I.ref.as_non_null);
+				rest.forEach(o => o.emit(o.wtype));
+				place.load();
+				coerceValue(e, place.wtype, ctx, resultWtype);
+			});
+		}
+		if (place.bounded) {
+			const resultWtype = absent();
+			place.bounded(resultWtype);
+			return resultWtype;
+		}
+		place.operands.forEach(o => o.emit(o.wtype));
+		place.load();
+		return place.wtype;
 	}
 
 	// Two questions: whether the current value needs reading at all (`'none'`, only a plain `=` skips it), and whether it needs
@@ -5148,9 +5278,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			} };
 		}
 
-		const place = resolvePlace(target, ctx);
+		const place = resolvePlace(target, ctx, true);
+		if (!place)
+			throw target.type === 'identifier' ? `unresolved identifier '${target.name}'` : `cannot assign to ${target.type}`;
 		const { wtype, operands } = place;
-		place.push();
+		const store = place.store;
+		if (!store)
+			throw `cannot assign to '${T.exprKey(target)}'`;
+		operands.forEach(o => o.emit(o.wtype));
 		// Operands left on the stack sit under the value the caller emits next, where `store` expects them.
 		if (!held) {
 			return { wtype, write: tee => {
@@ -5159,12 +5294,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const val = tee ? ctx.temp(`$new$${ctx.tempCounter++}`, wtype) : undefined;
 				if (val !== undefined)
 					ctx.emit(I.local.tee(val));
-				place.store();
+				store();
 				if (val !== undefined)
 					ctx.emit(I.local.get(val));
 			} };
 		}
-		const locals = operands.map(w => ctx.temp(`$place$${ctx.tempCounter++}`, w));
+		const locals = operands.map(o => ctx.temp(`$place$${ctx.tempCounter++}`, o.wtype));
 		[...locals].reverse().forEach(l => ctx.emit(I.local.set(l)));
 		const reload = () => locals.forEach(l => ctx.emit(I.local.get(l)));
 		let savedOld: number | undefined;
@@ -5181,7 +5316,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			ctx.emit(I.local.set(val));
 			reload();
 			ctx.emit(I.local.get(val));
-			place.store();
+			store();
 			if (tee)
 				ctx.emit(I.local.get(val));
 		} };
@@ -5877,67 +6012,18 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			//fall through
 			case 'this': {
 				const name = e.type === 'this' ? 'this' : e.name;
-				// `this` isn't a real value at all yet during `ensureCtor`'s collect-then-`struct.new` path (`ctx.ctorFields` stays set for
-				// exactly as long as that's true, cleared once the last field is collected); an *already-collected* field read straight
-				// off `this` has its own shortcut in `case 'member'` below. Anything reaching this point -- an unassigned field, a method
-				// call, bare `this` -- has no value to produce, and is caught here for a specific message rather than the generic throw.
+				// During `ensureCtor`'s collect-then-`struct.new` path `this` does not exist yet (`ctx.ctorFields` is set until the
+				// last field is collected); a collected field read off `this` has its own shortcut in `case 'member'`.
 				if (e.type === 'this' && ctx.ctorFields)
 					throw `'this' can't be used yet in '${ctx.owner?.name}'s constructor -- it has at least one object-typed field, which needs every field's real value collected up front (for 'struct.new') before 'this' exists at all; assign every field via a plain 'this.field = value' statement before using 'this' any other way`;
-				// A captured free variable has no real local of its own -- read via `struct.get` off the
-				// cast env local instead. Checked before `ctx.lookup`, since it's never also in `ctx.locals`.
-				const captured = ctx.closureEnv?.fields.get(name);
-				if (captured) {
-					ctx.emit(I.local.get(ctx.closureEnv!.envLocal.index), I.struct.get(ctx.closureEnv!.envTypeIndex, captured.index));
-					// A forward-holder's captured field holds the holder itself (`rawSlot`'s own comment): unbox it back to the real,
-					// logical value here -- the one ordinary read of this name that wants it, unlike `emitClosureLiteral`'s own raw capture.
-					if (captured.holderInner) {
-						ctx.emitHolderRead((captured.wtype as { typeIndex: number }).typeIndex, captured.holderInner);
-						return captured.holderInner;
-					}
-					return captured.wtype;
-				}
-				const local = ctx.lookup(name);
-				if (local) {
-					ctx.emit(I.local.get(local.index));
-					if (local.holderInner) {
-						ctx.emitHolderRead((local.wtype as { typeIndex: number }).typeIndex, local.holderInner);
-						return local.holderInner;
-					}
-					return local.wtype;
-				}
-
-				let g = globals.get(name);
-				if (!g) {
-					const global = LIB_DECL_MAP.get(name);
-					// Only an initializer a wasm global can really be INITIALIZED from -- the same test the entry module's own top-level
-					// scan applies. Registering an array/object/string/`new` one here would throw "needs a compile-time-constant initializer"
-					// at emit time and -- because `g` was set -- shadow the `lazyGlobalFor` fallback that exists for exactly this case.
-					const eager = global?.type === 'var_decl' && global.init ? eagerGlobalInit(global.init, global.typeAnnotation) : undefined;
-					if (global && global.type === 'var_decl' && eager)
-						g = ensureGlobal(name, typeOf(global.typeAnnotation!)!, eager, global.kind !== 'const');
-				}
-				if (g) {
-					ctx.emit(I.global.get(g.index));
-					return g.wtype;
-				}
-
-				// A module-level `const`/`let` whose value ISN'T a wasm compile-time constant -- an array, object literal, string, `new`,
-				// a call: exactly what `ensureLazyGlobal` builds for the same declaration when it's *called* (`case 'call'`'s factory-const path).
-				{
-					const lazy = lazyGlobalFor(name, ctx);
-					if (lazy) {
-						ctx.emit(I.call(lazy.wrapper.funcIndex));
-						return lazy.wrapper.result;
-					}
-				}
-
-				// A plain named function read as a value (passed, assigned, returned) rather than called by name -- see
-				// `ensureFunctionValueWrapper`'s comment. `name` may also be an `import { foo }` binding local to `ctx.homeModule`, the same redirect `emitCall` does.
+				const place = resolvePlace(e, ctx);
+				if (place)
+					return emitPlaceRead(e, place, ctx);
+				// A plain named function read as a value (`ensureFunctionValueWrapper`), or an `import { foo }` binding of one.
 				const fnValue = functionValueDecl(e, ctx);
 				if (fnValue)
 					return emitFunctionValue(fnValue, want, ctx);
-				// CommonJS's own per-module wrapper names -- module-scoped rather than global, see `checker.bindModuleNames`.
-				// A compile-time constant, the substitution a bundler makes: the compiled module has no file of its own to ask at runtime.
+				// CommonJS's per-module names (`checker.bindModuleNames`): compile-time constants, as a bundler substitutes them.
 				if (name === '__dirname' || name === '__filename') {
 					const file = moduleFilename(ctx.homeModule);
 					if (file)
@@ -5947,14 +6033,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 
 			case 'member': {
-				// An `enum` MEMBER folds to its constant: an enum has no runtime object here (see
-				// `enumMembers`), so this is the only way a read of one resolves at all.
+				// An `enum` MEMBER folds to its constant: an enum has no runtime object (`enumMembers`).
 				if (e.object.type === 'identifier') {
 					const v = enumMembers.get(homeKey(ctx.homeModule, `${e.object.name}.${e.property}`));
 					if (v !== undefined)
 						return emitExpr(Literal(v), ctx, want);
-				}
-				if (e.object.type === 'identifier') {
 					const owner = namespaceOwner(e.object.name, ctx);
 					if (owner) {
 						const f = owner.decl.body.find(m => m.type === 'field' && m.key === e.property && m.modifiers?.includes('static'));
@@ -5962,8 +6045,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							throw `unknown static field '${owner.name}.${e.property}'`;
 						return emitExpr(f.value, ctx);
 					}
-					// `NS.someConst` -- another module's module-level const through `import * as NS`: the same lazy wrapper a bare
-					// identifier read of one already uses, just resolved in the namespace's own scope, and only when nothing local shadows the name.
+					// `NS.x` through `import * as NS`, unless a local shadows `NS`: another module's lazy const, or a function read as a
+					// value -- resolved in the target module as a namespace-qualified call is.
 					const ns = ctx.lookup(e.object.name) ? undefined : ctx.scope.namespace(e.object.name);
 					if (ns) {
 						const lazy = lazyGlobalFor(e.property, ctx, ns);
@@ -5971,292 +6054,22 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							ctx.emit(I.call(lazy.wrapper.funcIndex));
 							return lazy.wrapper.result;
 						}
-						// `NS.someFunction` read as a VALUE (`makeRule(Common.stampPos)`): the same function-value wrapper a bare reference gets,
-						// resolved in the target module exactly as a namespace-qualified CALL resolves it -- without it the read treats the
-						// namespace itself as an object and tries to represent every function it exports.
 						const fnValue = functionValueDecl(e, ctx);
 						if (fnValue)
 							return emitFunctionValue(fnValue, want, ctx);
 					}
 				}
-
-				const cls = classOfForIndexing(e.object, ctx);
-
-				// A dynamic object (`{[k: string]: V}`, routed to `Map<string, V>` -- see `indexSignatureValueType`): `o.a` and `o['a']`
-				// are the same access in TS, so a dot read must route to `get` too. Before the getter and field checks below, since the
-				// receiver's TS type exposes no `Map` member at all -- `env.size` must read the `'size'` KEY, not the map's own count.
-				// A real `Map`-typed value is unaffected: its type is a `ref`, for which `indexSignatureValueType` is undefined.
-				if (cls && !isOptionalChainLink(e) && indexSignatureValueType(T.resolve(ctx.scope, ctx.narrowedTypeOf(e.object))) && methodSig(cls, 'get', ctx)) {
-					emitAs(e.object, ctx, cls.thisWtype!);
-					return emitMethodCall(cls, 'get', [Literal(e.property)], ctx);
-				}
-
-				// A `get` accessor -- checked before both the `.length` special case and the ordinary
-				// struct-field read, so a real getter (e.g. `Array<T>.length`) takes priority over either.
-				if (cls?.getterNames?.has(e.property)) {
-					// `isOptionalChainLink`, not a bare `e.optional`: `a?.b.getter` continues `a?.b`'s own chain though *this* access writes
-					// no `?.` of its own (see the checker's own `isOptionalChainLink` comment, shared verbatim). `methodSig` gives the
-					// getter's result type without emitting, which `emitOptionalAccess` needs to type its own result before the call is built.
-					const getter = accessorKey('get', e.property);
-					const sig = isOptionalChainLink(e) ? methodSig(cls, getter, ctx) : undefined;
-					if (sig) {
-						const objWtype = types.nullable(cls.thisWtype!);
-						emitAs(e.object, ctx, objWtype);
-						const resultWtype = types.nullable(sig.result);
-						return ctx.emitOptionalAccess(objWtype, resultWtype, toValType, objLocal => {
-							ctx.emit(I.local.get(objLocal), I.ref.as_non_null);
-							emitMethodCall(cls, getter, [], ctx);
-							coerceTop(sig.result, ctx, resultWtype);
-						});
-					}
-					emitAs(e.object, ctx, cls.thisWtype!);
-					return emitMethodCall(cls, getter, [], ctx);
-				}
-
-				const fieldIdx	= cls?.fieldIndex.get(e.property);
-				if (cls && fieldIdx === undefined && cls.methodDecls.has(e.property))
-					return emitMethodValue(e, cls, ctx);
-				if (!cls || fieldIdx === undefined) {
-					// `classOf` couldn't resolve a single owner -- one real reason, besides a genuinely unknown field, is a receiver
-					// whose static type is a union of different object shapes (`unionClassMembers`), boxed as `any` by `typeOf`.
-
-					const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(e.object));
-					if (t.type === 'union') {
-						const owners = T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).flatMap(m => flattenOwners(m, ctx.scope) ?? [undefined]);
-						if (owners.length > 1 && owners.every(o => o && o.typeIndex !== -1)) {
-							const info = ensureUnionFieldDispatch(owners as ClassInfo[], e.property, T.lookupMember(T.nonNullable(t, ctx.scope), e.property, ctx.scope));
-							if (isOptionalChainLink(e)) {
-								emitAs(e.object, ctx, W.REF_ANY_NULLABLE);
-								const resultWtype = types.nullable(info.result);
-								return ctx.emitOptionalAccess(W.REF_ANY_NULLABLE, resultWtype, toValType, objLocal => {
-									ctx.emit(I.local.get(objLocal), I.ref.as_non_null, I.call(info.funcIndex));
-									coerceTop(info.result, ctx, resultWtype);
-								});
-							}
-							emitAs(e.object, ctx, W.REF_ANY);
-							ctx.emit(I.call(info.funcIndex));
-							return info.result;
-						}
-					}
-					// A physically-extended value (`Object.defineProperty`'s own write side -- see `ensureClassExtension`'s own comment)
-					// whose checker-level type never reflects the extension, since no real TS syntax expresses it: `cls` above, resolved
-					// through the checker type, only sees the plain base class. A plain local (possibly through an `as`) may instead hold
-					// a wasm local whose own physical wtype is already the extended form.
-					const identExpr = unwrapAs(e.object);
-					if (identExpr.type === 'identifier') {
-						const local		= ctx.lookup(identExpr.name);
-						const physCls	= local && W.isRef(local.wtype) ? ensureClass(local.wtype.ref) : undefined;
-						const physIdx	= physCls?.fieldIndex.get(e.property);
-						if (physCls && physIdx !== undefined) {
-							ctx.emit(I.local.get(local!.index));
-							return emitFieldRead(physCls, physIdx, ctx);
-						}
-						const extIdx = physCls?.fieldIndex.get('#ext');
-						if (physCls && extIdx !== undefined) {
-							const mapCls = ensureClass('Map', [TS.RefType('string'), T.ANY]);
-							if (mapCls) {
-								// The catch-all field itself may still be un-allocated (`null`, never `defineProperty`'d), reading as `undefined` either
-								// way -- matching real JS's never-set-property semantics: `Map.get` already gives that for a missing key on an
-								// allocated map, so only the map itself never allocated needs this branch.
-								ctx.emit(I.local.get(local!.index), I.struct.get(physCls.typeIndex, extIdx), I.ref.is_null);
-								ctx.emitIf(toValType(W.REF_ANY), () => emitAs(Identifier('undefined'), ctx, W.REF_ANY), () => {
-									ctx.emit(I.local.get(local!.index), I.struct.get(physCls.typeIndex, extIdx), I.ref.as_non_null);
-									emitMethodCall(mapCls, 'get', [Literal(e.property)], ctx);
-								});
-								return W.REF_ANY;
-							}
-						}
-					}
-					// Every non-nullish member a closure: the value is a closure struct, which stores `CLOSURE_FIELDS` itself.
-					const closureField = CLOSURE_FIELDS.get(e.property);
-					const recvMembers = closureField !== undefined ? T.unionMembers(T.resolve(ctx.scope, ctx.narrowedTypeOf(e.object)), ctx.scope).filter(m => !T.isNullish(m, ctx.scope)) : [];
-					if (recvMembers.length && recvMembers.every(m => W.isClosure(typeOf(m)))) {
-						const base = types.closureBase();
-						if (isOptionalChainLink(e)) {
-							const resultWtype = types.nullable('f64');
-							emitAs(e.object, ctx, W.REF_ANY_NULLABLE);
-							return ctx.emitOptionalAccess(W.REF_ANY_NULLABLE, resultWtype, toValType, objLocal => {
-								ctx.emit(I.local.get(objLocal), I.ref.cast(base), I.struct.get(base, closureField!));
-								coerceTop('u32', ctx, 'f64');
-								coerceTop('f64', ctx, resultWtype);
-							});
-						}
-						const w = emitExpr(e.object, ctx);
-						if (W.isClosure(w)) {
-							if (w.nullable)
-								ctx.emit(I.ref.as_non_null);
-						} else {
-							coerceTop(w, ctx, W.REF_ANY_NULLABLE);
-							ctx.emit(I.ref.cast(base));
-						}
-						ctx.emit(I.struct.get(base, closureField!));
-						return 'u32';
-					}
-					// A genuinely dynamic receiver still has a real answer -- see `ensureAnyField`. One stored as `any` (an open shape) is the same
-					// question at run time, though its checker type names a shape.
-					if (T.isAny(T.resolveOwn(ctx.narrowedTypeOf(e.object), ctx.scope)) || physicallyAny(e.object, ctx)) {
-						emitAs(e.object, ctx, W.REF_ANY);
-						ctx.emit(I.call(ensureAnyField(e.property).funcIndex));
-						return W.REF_ANY_NULLABLE;
-					}
-					// A field the receiver's own shape does not declare but its NARROWED type does (`'type' in c` narrows `c` to a `Class`
-					// that has one): the runtime struct decides, as `in` itself answered. A field missing from the declared type too is an error.
-					const refined = ctx.stampedTypeOf(unwrapAs(e.object));
-					if (refined && T.lookupMember(refined, e.property, ctx.scope)
-						&& !T.lookupMember(checkerTypeOf(unwrapAs(e.object), ctx.scope), e.property, ctx.scope)) {
-						emitAs(e.object, ctx, W.REF_ANY);
-						ctx.emit(I.call(ensureAnyField(e.property).funcIndex));
-						return W.REF_ANY_NULLABLE;
-					}
-					throw `unknown field '${e.property}'`;
-				}
-				const fieldWtype = cls.fields[fieldIdx].wtype;
-
-				// Mid-construction, before a real `this` exists (see `ensureCtor`'s struct-collecting path) --
-				// an already-initialized field reads straight from its own scratch local instead.
+				// Mid-construction, before a real `this` exists (`ensureCtor`), a collected field reads from its own scratch local.
 				if (e.object.type === 'this' && ctx.ctorFields?.has(e.property)) {
 					const local = ctx.ctorFields.get(e.property)!;
 					ctx.emit(I.local.get(local.index));
 					return local.wtype;
 				}
-
-				// `isOptionalChainLink`, not a bare `e.optional` -- covers both a direct `a?.b` step and a non-optional continuation of an
-				// earlier one (`a?.b.c`'s `.c`). `wtypeOf(e.object, ctx)` already reflects the real, possibly chain-induced nullability
-				// (the checker's own `isOptionalChainLink`-aware inference), so `emitAs(e.object, ctx, objWtype)` recursing into `e.object`
-				// (itself possibly *another* chain link) composes naturally: each link gets its own null check on whatever came before,
-				// which is observably identical to one combined chain-wide short-circuit -- every link's object is evaluated exactly
-				// once, into its own scratch local, so no side effect ever runs twice. Just nested `if`s instead of one flat guard,
-				// simpler to get right than flattening the whole chain into a single guard; this file leans "correct first" over "most compact".
-				if (isOptionalChainLink(e)) {
-					// The class's own nullable ref, not the receiver's: an `any | undefined` local holds a boxed `anyref`.
-					const objWtype = types.nullable(cls.thisWtype!);
-					emitAs(e.object, ctx, objWtype);
-					const resultWtype = types.nullable(fieldWtype);
-					return ctx.emitOptionalAccess(objWtype, resultWtype, toValType, objLocal => {
-						ctx.emit(I.local.get(objLocal));
-						emitFieldRead(cls, fieldIdx, ctx);
-						coerceTop(fieldWtype, ctx, resultWtype);
-					});
-				}
-
-				// `emitAs`, not `emitExpr` -- `e.object` may itself be a ref-kind array element read, whose physical value is always boxed `anyref`; `struct.get`
-				// needs the real narrowed `(ref cls)` first or wasm validation rejects it. A no-op when already concrete (`coerceTop`'s short-circuit).
-				emitAs(e.object, ctx, { ref: cls.name });
-				emitFieldRead(cls, fieldIdx, ctx);
-				return fieldWtype;
+				return emitPlaceRead(e, resolvePlace(e, ctx)!, ctx);
 			}
 
-			case 'index': {
-				// A class's own index accessor (`indexAccessor`), dispatched generically for real index syntax rather than by name.
-				const cls		= classOfForIndexing(e.object, ctx);
-				const getter	= cls && indexAccessor(cls, e.object, 'get', ctx);
-				const sig		= cls && getter && methodSig(cls, getter, ctx);
-				if (cls && getter && sig) {
-					// `isOptionalChainLink`, not a bare `e.optional` -- see `case 'member'`'s own comment.
-					if (isOptionalChainLink(e)) {
-						if (sig.result === 'void')
-							throw "'a?.[i]' is not supported -- 'get' returns 'void', which can't become 'void | undefined'";
-						const objWtype = types.nullable(cls.thisWtype!);
-						emitAs(e.object, ctx, objWtype);
-						const resultWtype = mayBeAbsent(e, sig.result, ctx);
-						return ctx.emitOptionalAccess(objWtype, resultWtype, toValType, objLocal => {
-							// Receiver pushed directly, skipping `emitMethodCall`'s own receiver-push, so the explicit `ref.as_non_null` is needed -- always sound, since
-							// `readCore` only runs in the proven-non-null arm.
-							ctx.emit(I.local.get(objLocal), I.ref.as_non_null);
-							coerceValue(e, emitMethodCall(cls, getter, [e.index], ctx), ctx, resultWtype);
-						});
-					}
-					const thisW = cls.thisWtype!;
-					if (readsPastEnd(e, ctx) && isPositional(cls, ctx)) {
-						const resultWtype = mayBeAbsent(e, sig.result, ctx);
-						return emitBoundedRead(e, thisW, resultWtype, ctx, (obj, idx) => {
-							ctx.emit(I.local.get(obj.index));
-							coerceValue(e, emitMethodCall(cls, getter, [Identifier(idx.name)], ctx), ctx, resultWtype);
-						});
-					}
-					// `emitAs`, not `emitExpr` -- `e.object` may itself be boxed `anyref` (`a[i][j]`), same reasoning as the field-read cast.
-					emitAs(e.object, ctx, thisW);
-					return emitMethodCall(cls, getter, [e.index], ctx);
-				}
-				const kind = objectArrayKind(e.object, ctx);
-				if (!kind || kind === 'i16' || kind === 'i8') {
-					// Not a single class with its own `get(i)`, nor a single raw array kind: a real union of indexable classes (`Uint8Array | number[]`, `updateBuffer`'s `b[i]` in
-					// `dwg/src/crc16.ts`). Every member resolves to a `get(i)`-owning `ClassInfo` via `ownerFor` -- a plain `number[]`/`boolean[]` included, via its own 'array' case,
-					// same as a genuine typed-array view -- exactly `case 'member'`'s `ensureUnionFieldDispatch` shape through `get(i)` instead of a field/getter (see `ensureUnionIndexDispatch`).
-					const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(e.object));
-					if (t.type === 'union') {
-						const owners = T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).map(m => ownerFor(m));
-						if (owners.length > 1 && owners.every(o => o && o.typeIndex !== -1 && methodSig(o, '__get', ctx))) {
-							emitAs(e.object, ctx, W.REF_ANY);
-							emitAs(e.index, ctx, 'i32');
-							const info = ensureUnionIndexDispatch(owners as ClassInfo[]);
-							ctx.emit(I.call(info.funcIndex));
-							return info.result;
-						}
-					}
-					// A computed STRING key on a struct (`walker.ts`'s `mapObject`, `node[k]` with `k: keyof N`): JS looks the property up by name at run time, which is that comparison
-					// over the class's own field names -- synthesized, so the ordinary member reads and conditional lowering compile it. A key naming no field reads `undefined`, as JS does.
-					const byName = classOfForIndexing(e.object, ctx);
-					if (byName && byName.typeIndex !== -1 && byName.fields.length && T.isAssignable(ctx.narrowedTypeOf(e.index), T.STRING, ctx.scope)) {
-						const n			= ctx.tempCounter++;
-						const objId		= Identifier(`#keyobj$${n}`);
-						const keyId		= Identifier(`#key$${n}`);
-						const keyWtype	= typeOf(T.STRING)!;
-						emitAs(e.object, ctx, byName.thisWtype!);
-						ctx.emit(I.local.set(ctx.declareValue(`#keyobj$${n}`, byName.thisWtype!, byName.thisTsType!).index));
-						emitAs(e.index, ctx, keyWtype);
-						ctx.emit(I.local.set(ctx.declareValue(`#key$${n}`, keyWtype, T.STRING).index));
-						return emitExpr(byName.fields.reduce<Expr>((alternate, f) => Conditional<Expr>(
-							Binary<Expr, '==='>('===', keyId, Literal(f.name)),
-							JS.Member(objId, f.name),
-							alternate,
-						), Identifier('undefined')), ctx, want ?? W.REF_ANY_NULLABLE);
-					}
-					// A computed key on an ERASED receiver -- typed `any`, or a union of differing structs boxed as one -- has no single struct to chain
-					// over, so every class's own arm is picked by `ref.test` at run time: `x[k]` as JS reads it (the checker's own `throughSources`).
-					if ((T.isAny(ctx.narrowedTypeOf(e.object)) || physicallyAny(e.object, ctx)) && T.isAssignable(ctx.narrowedTypeOf(e.index), T.STRING, ctx.scope)) {
-						emitAs(e.object, ctx, W.REF_ANY);
-						emitAs(e.index, ctx, typeOf(T.STRING)!);
-						ctx.emit(I.call(ensureAnyKey('get').funcIndex));
-						return W.REF_ANY_NULLABLE;
-					}
-					if ((T.isAny(ctx.narrowedTypeOf(e.object)) || physicallyAny(e.object, ctx)) && T.isNumberLike(ctx.narrowedTypeOf(e.index), ctx.scope)) {
-						emitAs(e.object, ctx, W.REF_ANY);
-						emitAs(e.index, ctx, 'f64');
-						ctx.emit(I.call(ensureAnyIndex().funcIndex));
-						return W.REF_ANY_NULLABLE;
-					}
-					throw `'${T.exprKey(e.object)}' is indexed but is not an array, a typed array, or a class with index accessors (its type: '${T.typeKey(ctx.narrowedTypeOf(e.object))}')`;
-				}
-				// `nullable: true` on the 'ref' case -- `types.array`'s `'ref'`-kind field is nullable (shared physical storage for every non-scalar kind),
-				// so `array.get` always really produces a nullable `anyref`, whatever the caller's declared TS element type claims.
-				const elemWtype: W.Type = kind === 'ref' ? { ref: 'any', nullable: true } : kind;
-				// `isOptionalChainLink`, not a bare `e.optional` -- see `case 'member'`'s own comment.
-				if (isOptionalChainLink(e)) {
-					const objWtype = wtypeOf(e.object, ctx);
-					if (!objWtype)
-						throw "'a?.[i]' has an unsupported object type";
-					emitAs(e.object, ctx, objWtype);
-					const resultWtype = types.nullable(elemWtype);
-					return ctx.emitOptionalAccess(objWtype, resultWtype, toValType, objLocal => {
-						ctx.emit(I.local.get(objLocal));
-						emitAs(e.index, ctx, 'i32');
-						ctx.emit(I.array.get(types.array(kind)));
-						coerceTop(elemWtype, ctx, resultWtype);
-					});
-				}
-				if (readsPastEnd(e, ctx)) {
-					const resultWtype = types.nullable(elemWtype);
-					return emitBoundedRead(e, W.ARRAY[kind], resultWtype, ctx, (obj, idx) => {
-						ctx.emit(I.local.get(obj.index), I.local.get(idx.index), I.array.get(types.array(kind)));
-						coerceTop(elemWtype, ctx, resultWtype);
-					});
-				}
-				emitAs(e.object, ctx, W.ARRAY[kind]);
-				emitAs(e.index, ctx, 'i32');
-				ctx.emit(I.array.get(types.array(kind)));
-				return elemWtype;
-			}
+			case 'index':
+				return emitPlaceRead(e, resolvePlace(e, ctx)!, ctx);
 
 			// The asserted type is compile-time-only: compile the inner expression and pass its actual `WasmType` straight through, ignoring the assertion.
 			case 'as':

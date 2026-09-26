@@ -1567,6 +1567,14 @@ async function main() {
 	}
 
 	{
+		// A dot access on an index-signature object is its key's entry, written as it is read -- `=` and a compound op both.
+		const { dotWrite } = await compile(`
+			export function dotWrite(): number { const o: { [k: string]: number } = {}; o.a = 5; o.b = 2; o.a += 10; return o.a * 10 + o['b']; }
+		`);
+		check("dotWrite() (o.k = v on an index-signature object)", dotWrite(), 152);
+	}
+
+	{
 		// A module-level `var`, at any block depth, is a global from the start; each declaration assigns it in source order.
 		const { readG, incr, arrays, count } = await compile(`
 			var g2 = 5;
