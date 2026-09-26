@@ -10,7 +10,7 @@ metadata:
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest: HEAD `7589a98` (2026-09-26)
+## Latest: HEAD `a5043ab` (2026-09-26)
 
 The direction since 2026-09-21 (the user's): backend.ts had grown by giving each failing case its own path, because
 it RE-DERIVED types the checker already knew. Now **the checker stamps each expression's type**
@@ -76,7 +76,13 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    literal is (`elementValueType`); out-of-range values WRAP (packed `array.set`), not saturate.
 2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
 3. Found, not fixed: `var` in a `for` initializer is not hoisted to function scope; numeric `let` messages print the
-   precise value where tsc says `number`; mixed i32/u32 compares are SIGNED (`i32.lt_s`) -- wrong past 2^31.
+   precise value where tsc says `number`.
+   DONE `a5043ab`: u32 compares `_u`, mixed i32/u32 compare as f64 (NOT i64 -- an `i64` operand unboxes `any` as a
+   bigint and trapped). `3a3f4ff`: limbs -> i64/u64 slot (low 64 bits, `bigWord`).
+   **Open, needs the user:** `numericOpInline` add/sub/mul on i32/u32 operands WRAP in 32 bits and read the result
+   signed: `u32 3e9 + 1` = -1294967295, `i32 2e9 + 2e9` = -294967296 (JS: 3000000001, 4e9). The checker's ranges could
+   pick the result width (as `rangeStep` does for `++`/`+=`); an annotation trusts only its SLOT, not an intermediate.
+   u64 values compare/add via limbs (`BigInt_add`), correct but not the cheap path.
 
 ## Waiting on the user
 
