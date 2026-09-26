@@ -1495,6 +1495,19 @@ async function main() {
 		check("u64Sum() (a u64 past 2^63 compares above -1n)", u64Sum(), 1);
 	}
 
+	{
+		// An unsigned 32-bit compare is unsigned, and a mixed i32/u32 one compares both exactly (in i64).
+		const { bothU32, mixedGt, mixedLt, mixedEq } = await compile(`
+			export function bothU32(): number { const x: u32 = 3000000000; const y: u32 = 5; return x > y ? 1 : 0; }
+			export function mixedGt(): number { const x: u32 = 3000000000; const y: i32 = 5; return x > y ? 1 : 0; }
+			export function mixedLt(): number { const x: u32 = 3000000000; const y: i32 = -5; return y < x ? 1 : 0; }
+			export function mixedEq(): number { const x: u32 = 4294967295; const y: i32 = -1; return x === y ? 1 : 0; }
+		`);
+		check("bothU32() (u32 > u32 past 2^31)", bothU32(), 1);
+		check("mixedGt() (u32 past 2^31 > i32)", mixedGt(), 1);
+		check("mixedLt() (negative i32 < u32)", mixedLt(), 1);
+		check("mixedEq() (u32 max !== i32 -1)", mixedEq(), 0);
+	}
 
 	{
 		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),

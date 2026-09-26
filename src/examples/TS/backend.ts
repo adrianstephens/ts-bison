@@ -2229,9 +2229,12 @@ function numericOpInline(method: string, a: W.Type | undefined, b: W.Type | unde
 		case 'eq': case 'ne':
 		case 'lt': case 'gt': case 'le': case 'ge':
 			if ((t === 'i32' || t === 'i64')) {
+				// Mixed signedness compares as the number both are: `f64` holds each exactly (an `i64` would be a bigint's unboxing).
+				if (t === 'i32' && at !== bt)
+					return { params: ['f64', 'f64'], result: 'i32', inline: [I.f64[method]] };
 				return method === 'ne' || method === 'eq'
 					? { params: [t, t], result: 'i32', inline: [I[t][method]] }
-					: { params: [t, t], result: 'i32', inline: [I[t][`${method}_s`]] };
+					: { params: [t, t], result: 'i32', inline: [I[t][`${method}_${at === 'u32' ? 'u' : 's'}`]] };
 			}
 			return { params: [t, t], result: 'i32', inline: [I[t][method]] };
 	}
