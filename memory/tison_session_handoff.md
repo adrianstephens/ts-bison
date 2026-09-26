@@ -82,7 +82,8 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    body's scope (stamped on its first statement); `case 'var_decl'` then ASSIGNS. The entry module's `var`s (any block depth)
    are default-initialized mutable globals registered just before `__toplevel` (earlier, `typeOf(number[])` ran before
    the Array classes and broke type finality), and `__toplevel` assigns them; an imported module's takes the `let` path.
-   **The checker never reports an unknown name** (no TS2304): an unbound read is silently `any` -- which hid this bug.
+   **The checker never reports an unknown name** (no TS2304) -- see [[tison-unknown-name-diagnostic]] for the causes
+   blocking it; `import(...)` typing and `globalThis` wait on the user.
    DONE `a5043ab`: u32 compares `_u`, mixed i32/u32 compare as f64 (NOT i64 -- an `i64` operand unboxes `any` as a
    bigint and trapped). `3a3f4ff`: limbs -> i64/u64 slot (low 64 bits, `bigWord`).
    DONE: 32-bit `+ - *` keeps 32 bits only where the checker's stamp (`typeAt(e, false)`) is i32/u32,
