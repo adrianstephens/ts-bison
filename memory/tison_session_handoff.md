@@ -79,8 +79,9 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    DONE: `var` is function-scoped. Checker: a `var` binds in `scope.varScope()` (a `checkBlock` body -- function, program,
    static block -- or a namespace body; nested blocks use `checkNestedBlock`); `hoistVar`'s `home` binds, its `scope`
    types and narrows. Backend: `hoistVars` declares each at a body's entry, typed from the checker's binding in the
-   body's scope (stamped on its first statement); `case 'var_decl'` then ASSIGNS. **Still open:** a MODULE-level `var`
-   (plain or in a block) is not a global at all -- the global registration skips `kind === 'var'` since `2dd13ce`.
+   body's scope (stamped on its first statement); `case 'var_decl'` then ASSIGNS. The entry module's `var`s (any block depth)
+   are default-initialized mutable globals registered just before `__toplevel` (earlier, `typeOf(number[])` ran before
+   the Array classes and broke type finality), and `__toplevel` assigns them; an imported module's takes the `let` path.
    **The checker never reports an unknown name** (no TS2304): an unbound read is silently `any` -- which hid this bug.
    DONE `a5043ab`: u32 compares `_u`, mixed i32/u32 compare as f64 (NOT i64 -- an `i64` operand unboxes `any` as a
    bigint and trapped). `3a3f4ff`: limbs -> i64/u64 slot (low 64 bits, `bigWord`).

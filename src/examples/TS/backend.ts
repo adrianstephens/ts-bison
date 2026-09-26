@@ -10266,7 +10266,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (entry)
 						classEntries.set(info, entry);
 				}
-			} else if (s.type === 'var_decl' && s.kind !== 'var') {
+			} else if (s.type === 'var_decl' && !(s.kind === 'var' && (s.ambient || moduleId === '.'))) {
 				for (const d of s.declarations) {
 					if (typeof d.name !== 'string' || !d.init)
 						continue;
@@ -10379,6 +10379,17 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		markIntersected.statements(body);
 	}
 
+	// The entry module's `var`s, at any block depth: globals from the start, as JS hoists them, each declaration assigning
+	// one in `__toplevel`. Held nullable where their type is a reference, since nothing has assigned them yet.
+	const moduleVars = [...collectHoistedLocals(ast.body, true)].filter(([, { stmt }]) => !(stmt.type === 'var_decl' && stmt.ambient));
+	for (const [name, { decl }] of moduleVars) {
+		const declared = decl.typeAnnotation ?? slotType(decl.flowType) ?? global.declared(name);
+		const wtype = declared && typeOf(openedAs(decl, declared));
+		if (!wtype || wtype === 'void')
+			throw `module-level 'var ${name}' has an unsupported type`;
+		ensureGlobal(name, typeof wtype === 'string' ? wtype : types.nullable(wtype), typeof wtype === 'string' ? Literal(wtype === 'i64' || wtype === 'u64' ? 0n : 0) : Identifier('undefined'), true);
+	}
+
 	//top level
 	const {funcIndex, typeIndex} = types.func([], []);
 	const info: FuncInfo = {params: [], result: 'void', funcIndex, typeIndex};
@@ -10387,6 +10398,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	worklist.push(W.withCatch(() => {
 		const ctx	= new FunctionContext('__toplevel', new Scope(libGlobal), plainReturn('void'), undefined);
 		ctx.ownBody = ast.body!;
+		moduleVars.forEach(([name]) => ctx.vars.add(name));
 		// Each statement gets its own buffer so a failure discards exactly its partial output: `ctx.emit`
 		// appends, so a half-emitted statement would otherwise corrupt the start function's stack balance.
 		const emitTopLevel = (st: Stmt) => {

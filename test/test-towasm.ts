@@ -1567,6 +1567,33 @@ async function main() {
 	}
 
 	{
+		// A module-level `var`, at any block depth, is a global from the start; each declaration assigns it in source order.
+		const { readG, incr, arrays, count } = await compile(`
+			var g2 = 5;
+			if (true) { var g = 5; }
+			for (var t = 0; t < 3; t++) {}
+			var arr = [1, 2];
+			var counter = 0;
+			function bump(): number { return ++counter; }
+			bump(); bump();
+			export function readG(): number { return g + t; }
+			export function incr(): number { g2++; return g2; }
+			export function arrays(): number { arr.push(3); return arr.length; }
+			export function count(): number { return counter; }
+		`);
+		check("readG() (module vars from a block and a loop head)", readG(), 8);
+		check("incr() (a module var is mutable)", incr(), 6);
+		check("arrays() (a reference-typed module var)", arrays(), 3);
+		check("count() (top-level statements run in order after the var)", count(), 2);
+		// An imported module's top-level `var` is initialized lazily, as its `let` is.
+		const { importedVar } = await compileMulti({
+			lib:	`export var shared = [3, 4];`,
+			main:	`import { shared } from './lib'; export function importedVar(): number { return shared[1]; }`,
+		}, 'main');
+		check("importedVar() (an imported module's var)", importedVar(), 4);
+	}
+
+	{
 		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),
 		// a BIGINT for the 64-bit kinds, stored modulo 2^64 as JS does.
 		const { bigElement, bigUnsigned, int8Wraps, uint32Full, float32Rounds, fromNumbers } = await compile(`
