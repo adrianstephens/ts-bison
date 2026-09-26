@@ -3118,9 +3118,8 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 			// `const`/`let` (not `stmt.ambient`, so `hoist`'s own pre-pass skips it -- see that function's
 			// comment) checked under a muted pass (`checkBlock`'s own `muted` param, e.g. backend.ts's
 			// bundled-lib check) never got registered at all: any later reference to it resolved to `any`
-			// as a plain "unknown identifier" fallback, not a real error -- found via `lib/number.ts`'s
-			// `export const ieeeFrom = __asm<...>(...)`, whose call result silently became `any` deep
-			// inside `Math.log`, well past where the missing registration actually happened.
+			// as a plain "unknown identifier" fallback, not a real error -- found via an exported `__asm` const
+			// whose call result silently became `any` deep inside `Math.log`, far from the missing registration.
 			// `stmt.ambient`: skip here -- `hoist`'s own pre-pass already registered it, in the same
 			// sequential order as every other top-level declaration (so a same-named real `class` later
 			// in the file correctly wins, last-declaration-wins). Re-running `hoistVar` here too would

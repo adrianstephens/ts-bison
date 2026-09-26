@@ -16,12 +16,24 @@
 // need their own care in the other direction: real JS (and this compiler) gives `&`/`|`/`^`/`<<`/`>>` a
 // *signed* 32-bit result even for an unsigned-meaning operand -- see `toU32`.
 
-// Exact 32x32->64 unsigned product (real wasm `i64.mul`, not `number` arithmetic -- see `bigMulMag`).
-// Declaring both params `i64` (not `i32`) is what makes this work with no scratch local: `emitCall`
-// coerces each argument to its declared param type *before* pushing it (see `emitAs`'s own `f64`->`i64`
-// case), so by the time this asm body runs, both operands are already independently widened to `i64` and
-// sitting on the stack -- `i64.mul` alone is then the exact 64-bit product, since `(2^32-1)^2 < 2^64`.
-export const __towasm_mulWide	= __asm<[i64, i64], i64>('i64.mul');
+// The exact 64-bit product of two limbs (`(2^32-1)^2 < 2^64`, past what a `number` holds exactly), as its low and high halves.
+const mulLo = __asm<[u32, u32], u32>(`
+	(local $b i32)
+	local.set $b
+	i64.extend_i32_u
+	(i64.extend_i32_u (local.get $b))
+	i64.mul
+	i32.wrap_i64
+`);
+const mulHi = __asm<[u32, u32], u32>(`
+	(local $b i32)
+	local.set $b
+	i64.extend_i32_u
+	(i64.extend_i32_u (local.get $b))
+	i64.mul
+	(i64.shr_u (i64.const 32))
+	i32.wrap_i64
+`);
 
 export function bigFromNumber(n: number): bigint {
 	// The limb loop below builds a MAGNITUDE (its `Math.floor(m / 0x100000000)` walk assumes `n >= 0`),
@@ -193,10 +205,8 @@ function bigApplySign(a: RawArray<u32>, neg: boolean): RawArray<u32> {
 	return a;
 }
 
-// Unsigned magnitude multiply (`mul`'s sign is handled by its caller). Schoolbook/operand-scanning, one
-// exact 32x32->64 product per limb pair via `__towasm_mulWide` (real `i64.mul`, not `number` arithmetic
-// -- a raw 32x32 product needs up to 64 bits, past what `number` can hold exactly at 2^53) -- read back
-// as a 2-limb `bigint` (see backend.ts's own comment on the intrinsic), low limb at index 0.
+// Unsigned magnitude multiply (`mul`'s sign is handled by its caller). Schoolbook/operand-scanning, one exact 32x32->64 product
+// per limb pair (`mulLo`/`mulHi`).
 function bigMulMag(a: RawArray<u32>, b: RawArray<u32>): RawArray<u32> {
 	const na = a.length;
 	const nb = b.length;
@@ -205,14 +215,13 @@ function bigMulMag(a: RawArray<u32>, b: RawArray<u32>): RawArray<u32> {
 		let carry = 0;
 		let j = 0;
 		while (j < nb) {
-			const prod: RawArray<u32> = __towasm_mulWide(a[i], b[j]) as unknown as RawArray<u32>;
 			// Each limb bound to its own `number` local FIRST -- the idiom this file's header describes,
 			// and the reason for it: two limb reads added directly are both `u32`-kinded, so the add is
 			// done in `i32` and WRAPS. `t` then went negative, `Math.floor(t / 2^32)` gave -1 instead of
 			// 0, and the row lost a carry -- `1000000n * 1000000n` came out exactly 2^32 short.
 			const acc: number	= r[i + j];
-			const lo: number	= prod[0];
-			const hi: number	= prod[1];
+			const lo: number	= mulLo(a[i], b[j]);
+			const hi: number	= mulHi(a[i], b[j]);
 			const t: number		= acc + lo + carry;
 			r[i + j] = t & 0xffffffff;
 			carry = hi + Math.floor(t / 4294967296);

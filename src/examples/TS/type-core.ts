@@ -249,11 +249,15 @@ export function machineOf(t: Type, scope: Scope, depth = 8): Machine | undefined
 		: undefined;
 }
 
-// What a value in a machine type's slot can hold: the slot wraps it there.
+// What a value in a machine type's slot can hold. Above 53 bits a value is a `bigint`: a `number` cannot hold it exactly.
 export function machineRange(m: Machine): NumRange {
 	if (m[0] === 'f')
 		return { base: 'number', integer: false };
 	const bits = Number(m.slice(1));
+	if (bits > 53) {
+		const b = BigInt(bits);
+		return m[0] === 'i' ? { base: 'bigint', integer: true, min: -(2n ** (b - 1n)), max: 2n ** (b - 1n) - 1n } : { base: 'bigint', integer: true, min: 0n, max: 2n ** b - 1n };
+	}
 	return m[0] === 'i'
 		? { base: 'number', integer: true, min: -(2 ** (bits - 1)), max: 2 ** (bits - 1) - 1 }
 		: { base: 'number', integer: true, min: 0, max: 2 ** bits - 1 };

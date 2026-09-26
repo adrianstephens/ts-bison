@@ -2443,8 +2443,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// checker-aware `emitAs`. Emits `if (slot === null) slot = <init>; return slot!;`.
 			ctx.emit(I.global.get(g.index), I.ref.is_null);
 			ctx.emitIf(undefined, () => {
-				// The declared type is the initializer's context, as for a local: `[{...}]` builds `Rules<Mod>`'s own shape.
-				ctx.withContext(checkedType, () => emitAs(d.init!, ctx, g.wtype));
+				// The declared type is the initializer's context, as for a local: `[{...}]` builds `Rules<Mod>`'s own shape. Built as the
+				// VALUE type, then boxed into the slot: a bigint literal only takes an `i64` form when that is what it is built as.
+				ctx.withContext(checkedType, () => emitAs(d.init!, ctx, wt));
+				coerceValue(d.init!, wt, ctx, g.wtype);
 				ctx.emit(I.global.set(g.index));
 			});
 			// `coerceTop`, not a bare `ref.as_non_null`: `types.nullable` BOXES a scalar slot, so for an
@@ -5671,8 +5673,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					case 'bigint': {
 						// A `bigint` VALUE is a two's-complement little-endian `u32[]` (see `typeOf`, and `lib/bigint.ts`'s own limb walks), so that
 						// is what a literal must build. An `i64` here disagrees with every other bigint: `10n - 4n` reinterprets it as limbs and
-						// gives -1, `Number(5n)` cannot convert, past 64 bits truncate. A real `i64` slot (`__towasm_mulWide`'s declared params,
-						// a global on an i64 slot) still gets the constant directly -- the one place the two agree.
+						// gives -1, `Number(5n)` cannot convert, past 64 bits truncate. A real `i64` slot (an `i64` param or global) still gets
+						// the constant directly -- the one place the two agree.
 						// A machine-int representation takes the constant directly; `coerceTop` widens it to the limb array at any boundary.
 						if (want === 'i64' || want === 'i32') {
 							ctx.emit(want === 'i64' ? I.i64.const(e.value) : I.i32.const(Number(e.value)));

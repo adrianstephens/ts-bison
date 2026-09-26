@@ -425,11 +425,11 @@ const f32FromBits = __asm<[i32], f64>(`
 	f32.reinterpret_i32
 	f64.promote_f32
 `);
-const f64BitsLo = __asm<[f64], i32>(`
+export const f64BitsLo = __asm<[f64], i32>(`
 	i64.reinterpret_f64
 	i32.wrap_i64
 `);
-const f64BitsHi = __asm<[f64], i32>(`
+export const f64BitsHi = __asm<[f64], i32>(`
 	i64.reinterpret_f64
 	i64.const 32
 	i64.shr_u
@@ -609,7 +609,7 @@ class DataView {
 	}
 	getInt64(byteOffset: i32, littleEndian?: boolean): i64 {
 		const v = __asm<[i32], i64>('i64.load')(this.byteOffset + byteOffset);
-		return littleEndian ? v : bswap32(v);
+		return littleEndian ? v : bswap64(v);
 	}
 	getFloat32(byteOffset: i32, littleEndian?: boolean): number	{
 		const offset = this.byteOffset + byteOffset;

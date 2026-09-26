@@ -1,5 +1,6 @@
 /* eslint-disable no-loss-of-precision */
 /// <reference path="./lib.d.ts" />
+import { f64BitsHi, f64BitsLo, f64FromBits } from './typedarray';
 
 // JS `%` is fmod, not the truncated-difference formula alone, and wasm has no float remainder
 // instruction. Two edges the bare `x - trunc(x/y)*y` gets wrong, both found by `assistant/difftest.sh`:
@@ -37,13 +38,6 @@ export const __towasm_mod = __asm<[number, number], number>(`
 	)
 `);
 
-export const ieeeSplit	= __asm<[f64], i64>('i64.reinterpret_f64');
-export const ieeeFrom	= __asm<[i64, i64], f64>(`
-	i64.const 32
-	i64.shl
-	i64.add
-	f64.reinterpret_i64
-`);
 
 function cos_core(r: number): number {
 	const z = r * r;
@@ -233,8 +227,6 @@ export class Number {
 	// @ts-expect-error - tison extension: multiple constructor implementations
 	constructor(value: boolean) { return (value ? 1 : 0) as unknown as Number; }
 	// @ts-expect-error - tison extension: multiple constructor implementations
-	constructor(value: i64) { const n = value; return n as unknown as Number; }
-	// @ts-expect-error - tison extension: multiple constructor implementations
 	constructor(value: bigint) { return bigToNumber(value) as unknown as Number; }
 	// One argument of several primitives, told apart at run time (`Number(v)` with `v: number | bigint`).
 	// @ts-expect-error - tison extension: multiple constructor implementations
@@ -414,7 +406,7 @@ export class Math {
 	}
 	
 	static log(x: number): number {
-		// `Number.isNaN`/`x === Infinity` are checked explicitly: falling through to the ieeeSplit/ieeeFrom
+		// `Number.isNaN`/`x === Infinity` are checked explicitly: falling through to the bit
 		// bit-twiddling below for either would silently reconstruct a finite mantissa from NaN's or
 		// Infinity's own all-1s exponent field, producing a large finite garbage value instead of NaN/Infinity.
 		if (Number.isNaN(x))
@@ -426,9 +418,9 @@ export class Math {
 		if (x === Infinity)
 			return Infinity;
 
-		const i = ieeeSplit(x) as unknown as RawArray<u32>;
-		const e = (i[1] >>> 20) - 1023;
-		const m = ieeeFrom(i[0], (i[1] & 0x000FFFFF) | 0x3FF00000);		// Normalize mantissa to [1,2)
+		const hi = f64BitsHi(x);
+		const e = (hi >>> 20) - 1023;
+		const m = f64FromBits(f64BitsLo(x), (hi & 0x000FFFFF) | 0x3FF00000);		// Normalize mantissa to [1,2)
 	
 		// ln(m) = 2*atanh(u), u = (m-1)/(m+1) in [0, 1/3) for m in [1,2) -- converges far faster than the
 		// bare f - f^2/2 + f^3/3 series (f = m-1 ranges up to ~1, not small; that series was off by up to

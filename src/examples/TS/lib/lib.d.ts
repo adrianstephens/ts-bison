@@ -56,9 +56,9 @@ declare function bigToNumber(a: bigint): number;
 declare function pure(target: any, propertyKey: string, descriptor: PropertyDescriptor): void;
 
 // Machine types: a value that fits, and forces, the wasm slot named -- `Int<Bits, Signed>` a machine integer, `Float<Bits>` a float.
-// Built in, found through these declarations (never by a type's own name); an annotation wraps silently into its slot. To tsc,
-// which checks this lib too, each is just the JS type its value has.
-declare type Int<Bits extends 8 | 16 | 32 | 64, Signed extends boolean> = number;
+// Built in, found through these declarations (never by a type's own name); a value is converted into its slot. To tsc, which
+// checks this lib too, each is just the JS type its value has: a `bigint` above 53 bits, which a `number` cannot hold exactly.
+declare type Int<Bits extends 8 | 16 | 32 | 64, Signed extends boolean> = Bits extends 64 ? bigint : number;
 declare type Float<Bits extends 32 | 64> = number;
 declare type i8 = Int<8, true>;
 declare type u8 = Int<8, false>;

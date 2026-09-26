@@ -1403,6 +1403,17 @@ async function main() {
 	}
 
 	{
+		// Above 53 bits a machine int's value is a `bigint` (a `number` cannot hold it exactly): `i64` arithmetic is bigint's.
+		const { i64Arith } = await compile(`
+			export function i64Arith(): number {
+				const x: i64 = 5n;
+				return Number(x * 3n);
+			}
+		`);
+		check("i64Arith() (an i64 is bigint-valued)", i64Arith(), 15);
+	}
+
+	{
 		// `String.split` was declared `string | RegExp` in lib.d.ts but only the RegExp half was ever
 		// implemented, so a string separator type-checked and then failed codegen trying to convert the
 		// string to a `RegExp`. The two degenerate cases are the ones worth pinning: an empty separator

@@ -16,11 +16,11 @@ const storeI32	= __asm<[i32, i32], void>('i32.store');
 // directory fd does not itself hold -- asking for all-ones fails against every real host. Ask for exactly
 // what each call uses: fd_read(1<<1) | fd_seek(1<<2) | fd_tell(1<<5) | fd_filestat_get(1<<21), and the
 // same with fd_write(1<<6) in place of fd_read.
-const RIGHTS_READ: i64	= 2097190;
-const RIGHTS_WRITE: i64	= 2097252;
+const RIGHTS_READ: i64	= 2097190n;
+const RIGHTS_WRITE: i64	= 2097252n;
 // fd_readdir(1<<14) | fd_filestat_get(1<<21), and `path_open` with oflags DIRECTORY needs
 // path_open(1<<13) on the directory itself -- again exactly what is used, never all-ones.
-const RIGHTS_DIR: i64	= 2113536;
+const RIGHTS_DIR: i64	= 2113536n;
 
 // A WASI errno as node names it. Only the codes these calls can actually produce -- an unmapped one keeps
 // its number rather than being dressed up as something it is not.
@@ -202,9 +202,9 @@ export function statSync(p: string): Stats {
 	// filestat layout: size is the u64 at byte 32, mtim the u64 (nanoseconds) at 48. Little-endian, so
 	// an i32.load at 32 reads the size's low 32 bits -- the same under-4GiB assumption `readFileSync` makes.
 	const size = loadI32(statBuf + 32);
-	// Nanoseconds are far past 32 bits, so this one must be read as i64; `number` narrows it to f64,
-	// which holds a millisecond timestamp exactly for any date this side of year 287396.
-	const mtimeNs: number = loadI64(statBuf + 48);
+	// Nanoseconds are far past 32 bits, so this one is read as i64; as a `number` it is exact to the millisecond for any date this
+	// side of year 287396.
+	const mtimeNs = Number(loadI64(statBuf + 48));
 	__allocRelease(mark);
 	return new Stats(mtimeNs / 1000000, size);
 }
@@ -270,7 +270,7 @@ export function readdirSync(p: string): string[] {
 	const usedPtr	= __alloc(4, 4);
 	const result: string[] = [];
 
-	let cookie: i64	= 0;
+	let cookie: i64	= 0n;
 	let more		= true;
 	while (more) {
 		wasiCheck(fd_readdir(dirFd, buf, bufLen, cookie, usedPtr), 'scandir', p, mark);
