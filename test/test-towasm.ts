@@ -1510,6 +1510,26 @@ async function main() {
 	}
 
 	{
+		// 32-bit `+ - *` stays in 32 bits only where the checker proved the result fits: else it is the exact `f64` JS computes.
+		const { addU32, subU32, addI32, addParams, mulParams, shiftSum } = await compile(`
+			function addP(a: i32, b: i32): number { return a + b; }
+			function mulP(a: u32, b: u32): number { return a * b; }
+			export function addU32(): number { const x: u32 = 3000000000; const y: u32 = 1; return x + y; }
+			export function subU32(): number { const x: u32 = 1; const y: u32 = 2; return x - y; }
+			export function addI32(): number { const x: i32 = 2000000000; const y: i32 = 2000000000; return x + y; }
+			export function addParams(): number { return addP(2000000000, 2000000000); }
+			export function mulParams(): number { return mulP(100000, 100000); }
+			export function shiftSum(): number { let lo: i32 = 2000000000; let hi: i32 = 2100000000; return (lo + hi) >> 1; }
+		`);
+		check("addU32() (u32 + u32 past 2^31)", addU32(), 3000000001);
+		check("subU32() (u32 - u32 goes negative)", subU32(), -1);
+		check("addI32() (i32 + i32 past 2^31)", addI32(), 4000000000);
+		check("addParams() (unbounded i32 params add exactly)", addParams(), 4000000000);
+		check("mulParams() (u32 * u32 past 2^32)", mulParams(), 10000000000);
+		check("shiftSum() (ToInt32 of an exact sum)", shiftSum(), -97483648);
+	}
+
+	{
 		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),
 		// a BIGINT for the 64-bit kinds, stored modulo 2^64 as JS does.
 		const { bigElement, bigUnsigned, int8Wraps, uint32Full, float32Rounds, fromNumbers } = await compile(`

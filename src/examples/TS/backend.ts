@@ -2203,8 +2203,9 @@ function readsPastEnd(e: Expr, ctx: FunctionContext): boolean {
 	return T.unionMembers(T.resolve(ctx.scope, ctx.narrowedTypeOf(e)), ctx.scope).some(m => T.isNullish(m, ctx.scope));
 }
 
-// A numeric/bitwise binary op's instructions as data (`Inline`), keyed by `BINARY_OP_NAMES`'s method name
-function numericOpInline(method: string, a: W.Type | undefined, b: W.Type | undefined, ctx: FunctionContext): Inline {
+// A numeric/bitwise binary op's instructions as data (`Inline`), keyed by `BINARY_OP_NAMES`'s method name. `proven` is the type the
+// result is known to fit: 32-bit `+ - *` stays in 32 bits only when it is `i32`/`u32`, else it is a number's exact `f64`.
+function numericOpInline(method: string, a: W.Type | undefined, b: W.Type | undefined, ctx: FunctionContext, proven?: W.Type): Inline {
 	const at = W.scalarKind(a), bt = W.scalarKind(b);
 	const t	=	at === 'i64' || bt === 'i64' ? 'i64'
 		:		(at === 'i32' || at === 'u32') && (bt === 'i32' || bt === 'u32') ? 'i32'
@@ -2213,7 +2214,11 @@ function numericOpInline(method: string, a: W.Type | undefined, b: W.Type | unde
 
 	switch (method) {
 		case 'add': case 'sub': case 'mul':
-			return { params: [t, t], result: t, inline: [I[t][method]] };
+			if (t !== 'i32')
+				return { params: [t, t], result: t, inline: [I[t][method]] };
+			return proven === 'i32' || proven === 'u32'
+				? { params: ['i32', 'i32'], result: proven, inline: [I.i32[method]] }
+				: { params: ['f64', 'f64'], result: 'f64', inline: [I.f64[method]] };
 		// Always float division, matching real JS `number` semantics -- never truncating, never traps on `0/0`, regardless of the operands' own transient wasm representation
 		case 'div':
 			return t === 'f32'
@@ -6804,7 +6809,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 								emitMethodCall(owner, method, [value], ctx);
 
 							} else {
-								const inline = numericOpInline(method, wtype, rightInfo.wtype, ctx);
+								const inline = numericOpInline(method, wtype, rightInfo.wtype, ctx, wtype);
 								coerceTop(wtype, ctx, inline.params[0]);
 								emitAs(value, ctx, inline.params[1]);
 								ctx.emit(...inline.inline);
@@ -7134,7 +7139,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							}
 						}
 
-						const inline	= numericOpInline(method, leftInfo.wtype, rightInfo.wtype, ctx);
+						const inline	= numericOpInline(method, leftInfo.wtype, rightInfo.wtype, ctx, typeOf(ctx.typeAt(e, false)));
 						// Only a FLOAT-kinded operand needs the real `ToInt32` sequence; one that is already `i32`/`u32` is exactly its own low 32 bits.
 						const asInt32	= (x: Expr, w: W.Type | undefined, want: W.Type) =>
 							BITWISE_METHODS.has(method) && want === 'i32' && (W.scalarKind(w) === 'f64' || W.scalarKind(w) === 'f32')

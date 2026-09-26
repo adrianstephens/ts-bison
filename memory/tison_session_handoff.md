@@ -79,9 +79,11 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    precise value where tsc says `number`.
    DONE `a5043ab`: u32 compares `_u`, mixed i32/u32 compare as f64 (NOT i64 -- an `i64` operand unboxes `any` as a
    bigint and trapped). `3a3f4ff`: limbs -> i64/u64 slot (low 64 bits, `bigWord`).
-   **Open, needs the user:** `numericOpInline` add/sub/mul on i32/u32 operands WRAP in 32 bits and read the result
-   signed: `u32 3e9 + 1` = -1294967295, `i32 2e9 + 2e9` = -294967296 (JS: 3000000001, 4e9). The checker's ranges could
-   pick the result width (as `rangeStep` does for `++`/`+=`); an annotation trusts only its SLOT, not an intermediate.
+   DONE: 32-bit `+ - *` keeps 32 bits only where the checker's stamp (`typeAt(e, false)`) is i32/u32,
+   else it is `f64` (exact JS); a compound op's proof is its SLOT. The checker stamps `x + a` in `x = x + a` with the
+   STEPPED range (`stampStep`), so the user's never-overflows rule keeps such loops in `i32.add`.
+   **Perf gap, pre-existing:** a numeric LITERAL operand's wtype is `number` -> f64 (`operandInfo` reads the widened
+   `narrowedTypeOf`), so `i * 2` computes in f64; `bigintNative` already reads a literal's precise range instead.
    u64 values compare/add via limbs (`BigInt_add`), correct but not the cheap path.
 
 ## Waiting on the user

@@ -1824,6 +1824,13 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 		return next && T.rangeToType(next);
 	}
 
+	// A step's value (`x + a` in `x = x + a`) is the stepped range: by the user's rule it never overflows, and codegen reads it.
+	function stampStep(value: Expr, r: T.NumRange | undefined): T.NumRange | undefined {
+		if (r && stamp && !narrowing)
+			(value as { checkedType?: Type }).checkedType = T.rangeToType(r);
+		return r;
+	}
+
 	function recurse(e: Expr, expected?: Type): Type {
 		let byExpected = recurseCache.get(e);
 		const cached = byExpected?.get(expected);
@@ -2576,7 +2583,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 								// slot's range, which the flow keeps precise (`x = x + 1` is a step: see `steppedRange`).
 								assignFlow(scope, key, getter && !T.isAssignable(rt, getter, scope) ? getter : T.isAny(lt) && isEmptyArrayLiteral(e.value) ? AUTO_ARRAY
 									: numericFlow(lt, () => e.value.type === 'binary' && (e.value.operator === '+' || e.value.operator === '-') && T.pathKey(e.value.left) === key
-										? steppedRange(before, e.value.operator, numericSlot(recurse(e.value.right), scope), scope) : numericSlot(rt, scope), scope) ?? T.widenLiterals(rt), stamp);
+										? stampStep(e.value, steppedRange(before, e.value.operator, numericSlot(recurse(e.value.right), scope), scope)) : numericSlot(rt, scope), scope) ?? T.widenLiterals(rt), stamp);
 						}
 					} else if (e.operator !== '??' && e.operator !== '||' && e.operator !== '&&') {
 						// A compound operator leaves the slot holding its result: a step's range for `+=`/`-=`, else the operator's.
