@@ -1181,6 +1181,9 @@ export interface FlowSlot { type: Type; element?: boolean }
 export const flowSlotOf = (e: Expr): FlowSlot | undefined => (e as { flowSlot?: FlowSlot }).flowSlot;
 // The type the check pass gave `e`, precise (unwidened) and narrowed where it stands; `??=`, so the first real check wins.
 export const checkedTypeOf = (e: Expr): Type | undefined => (e as { checkedType?: Type }).checkedType;
+// The signature a call or `new` resolved to -- the chosen overload as declared -- and the type arguments it was instantiated with.
+export interface CheckedCall { sig: TS.CallSig; typeArgs?: Map<string, Type> }
+export const checkedCallOf = (e: Expr): CheckedCall | undefined => (e as { checkedCall?: CheckedCall }).checkedCall;
 
 // `??=`: the first real (unmuted) check wins, the same reasoning as `fn.scope ??=`. The slot's own scope travels with it,
 // stamped onto the refs that carry none (`T.stampScope`), since the reader has only the VALUE's scope to resolve in.
@@ -1757,19 +1760,19 @@ export function inferTypeArgMap(sig: TS.CallSig, argTs: (Type | undefined)[], ty
 }
 
 // Instantiates `sig` against `argTs`, substituting type params through params/return type. Pure -- doesn't validate (see `argsFit`).
-function instantiate(sig: TS.CallSig, argTs: (Type | undefined)[], typeArgs: Type[] | undefined, scope: Scope, pos: Location, restArgs?: TS.TupleElement[], expected?: Type, err?: Err, inference?: T.Inference): TS.CallSig {
-	let returnType	= sig.returnType ?? T.ANY;
-	let params		= sig.params;
-	let rest		= sig.rest;
-
-	if (sig.typeParams?.length) {
-		const map	= inferTypeArgMap(sig, argTs, typeArgs, scope, restArgs, expected, inference, err, pos);
-		params		= params.map(p => p.typeAnnotation ? { ...p, typeAnnotation: T.substituteType(p.typeAnnotation, map) } : p);
-		rest		= rest?.typeAnnotation ? { ...rest, typeAnnotation: T.substituteType(rest.typeAnnotation, map) } : rest;
-		returnType	= T.substituteType(returnType, map);
-	}
+function instantiate(sig: TS.CallSig, argTs: (Type | undefined)[], typeArgs: Type[] | undefined, scope: Scope, pos: Location, restArgs?: TS.TupleElement[], expected?: Type, err?: Err, inference?: T.Inference): TS.CallSig & { typeArgs?: Map<string, Type> } {
 	// `declScope` travels with the result -- e.g. into `argsFit`, which only ever sees this instantiated object, never `sig` itself.
-	return { params, rest, returnType, declScope: sig.declScope };
+	const { params, rest, declScope } = sig, returnType = sig.returnType ?? T.ANY;
+	if (!sig.typeParams?.length)
+		return { params, rest, returnType, declScope };
+	const map = inferTypeArgMap(sig, argTs, typeArgs, scope, restArgs, expected, inference, err, pos);
+	return {
+		params:		params.map(p => p.typeAnnotation ? { ...p, typeAnnotation: T.substituteType(p.typeAnnotation, map) } : p),
+		rest:		rest?.typeAnnotation ? { ...rest, typeAnnotation: T.substituteType(rest.typeAnnotation, map) } : rest,
+		returnType:	T.substituteType(returnType, map),
+		declScope,
+		typeArgs:	map,
+	};
 }
 
 // ---- expressions ----------------------------------------------------------------------------
@@ -2390,7 +2393,11 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					err(SEVERITY.WARNING, pos)`No overload of '${show().expression(e.callee)}' matches this call; arguments left unchecked`;
 
 				if (sig) {
-					const { declScope, argTs, params, rest, returnType, restArgs, restKnown } = settle(sig, false);
+					const { declScope, argTs, params, rest, returnType, restArgs, restKnown, typeArgs: inferred } = settle(sig, false);
+					// Not gated on `stamp`: a resolution changes no scope, the real check reaches a source call first (`??=`), and a
+					// codegen query is what resolves a call codegen synthesized.
+					if (!narrowing)
+						(e as { checkedCall?: CheckedCall }).checkedCall ??= { sig, typeArgs: inferred };
 					const firstSpread = e.arguments.findIndex(a => a.type === 'spread');
 
 					// TBD: check if callee if pure

@@ -76,8 +76,18 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    literal is (`elementValueType`); out-of-range values WRAP (packed `array.set`), not saturate.
 2. DONE consolidation step 2 (`8e08db3`, `3076e31`): one `resolvePlace(target, ctx, write)` classifies every place for reads
    and writes; `Place` = operands (each emitted at a given wtype) + `load`/`store`; `emitPlaceRead` does `?.` and bounded
-   reads generically. Next per the audit: one function-body prelude (17 `new FunctionContext` sites, 5 scope-root rules),
-   then generator/async (82% similar), `matchObjectShape`/`findObjectShapeByType`.
+   reads generically. Audit leftovers judged NOT worth it (measured 2026-09-26): the function-body prelude (its 5 scope-root
+   orders are deliberate -- a function's `declScope` is its most specific scope, a class's is unreliable, a lazy global's
+   must win; ~30 lines of boilerplate left), generator/async (already factored to what differs; ~15 lines).
+   **NOW: call resolution through a checker stamp -- the user's direction: stamps and classifiers are ONE consolidation.**
+   Step 1 DONE: `checkedCallOf(e)` = `{ sig, typeArgs }`, the chosen overload as declared + its inferred type args, stamped at
+   the checker's `settle(sig, false)`, NOT gated on `stamp` (a resolution mutates no scope; `??=` so the real check wins; a
+   codegen `checkerTypeOf` query fills a SYNTHESIZED call). Coverage over the towasm suite: 99% (the rest are calls through
+   `any`, which have no signature and go through the any-dispatch). Step 2: thread the stamp through `emitCall`/
+   `emitMethodCall`/`ensureMethod`/`ensureCtor`/`ensureGenericFunc` via one `callOf(e, ctx)` (stamp, else query), and DELETE
+   `inferCallTypeArgs` and the backend `resolveOverload` uses -- keeping only codegen POLICY on top (the storage-refinement
+   adjustment in `inferCallTypeArgs`; `overloadForArgs`' widest-candidate choice for a statically-`any` argument). Step 3: a
+   `resolveCallee` classifier for `case 'call'` (230 lines + ~400 in helpers), as `resolvePlace` did for places.
    **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`
    (`541f9c3`, 133 decls); `noteTypes` opened an ARRAY type on differing element SKETCH, now on differing element STORAGE
    (`rawElemKind`) -- `Rules<any>` was opened against `any[]`, both `anyref` arrays (ts-parser.ts, 23 decls).
