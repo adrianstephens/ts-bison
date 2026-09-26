@@ -111,3 +111,13 @@ async x3); TS widens array/object literals for a `const` too. A `let` always tak
 **Found, pre-existing, now in backend.ts's gap list:** `const a: any = BigInt(5); Number(a)` traps -- `Number(any)`
 picks its conversion statically and casts to the number box, where `a.toString()` dispatches on the runtime type and
 works. Verified failing at HEAD before this work. Next intended representation: string as a `u32` data offset.
+
+## SETTLED (user, 2026-09-25): arrays of machine types -- Array is NOT a special case
+
+Do not re-open. `u8[]` IS `Array<u8>` (rawness is NAMED: [[tison-array-identity]]), and its storage is `RawArray<u8>`,
+packed `i8` -- a machine-type argument owns a generic class's layout exactly as it would for any class (`ownsLayout`).
+A value of another layout reaching such a slot follows the general rules, never an Array rule: a NON-escaping parameter
+specializes its callee for the argument's layout (`structuralParams`); an escaping slot OPENS (erasure "B"). A literal is
+built AS its slot's storage (`aabbfa8`). Open: an escaping packed-array slot -- opening it traps on the read back
+through `any`, whose array dispatch does not know packed instantiations yet. The user's question (`readonly` makes a
+copy sound?): only if the parameter also does not escape (a kept copy misses the caller's later writes; `===` differs).
