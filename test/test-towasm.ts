@@ -1575,6 +1575,14 @@ async function main() {
 	}
 
 	{
+		// A number key on an erased receiver writes as it reads: the element write a typed `x[i] = v` makes.
+		const { anyWrite } = await compile(`
+			export function anyWrite(): number { const a: number[] = [1, 2, 3]; const x: any = a; x[1] = 20; x[2] += 5; return a[0] + a[1] + a[2]; }
+		`);
+		check("anyWrite() (x[i] = v and x[i] += v on an any)", anyWrite(), 29);
+	}
+
+	{
 		// A module-level `var`, at any block depth, is a global from the start; each declaration assigns it in source order.
 		const { readG, incr, arrays, count } = await compile(`
 			var g2 = 5;

@@ -5177,8 +5177,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					return { wtype: W.REF_ANY_NULLABLE, operands: [expr(target.object, W.REF_ANY), expr(target.index, keyWtype)],
 						load:	() => ctx.emit(I.call(ensureAnyKey('get').funcIndex)),
 						store:	() => ctx.emit(I.call(ensureAnyKey('set').funcIndex)) };
-				if (!write && T.isNumberLike(ctx.narrowedTypeOf(target.index), ctx.scope))
-					return { wtype: W.REF_ANY_NULLABLE, operands: [expr(target.object, W.REF_ANY), expr(target.index, 'f64')], load: () => ctx.emit(I.call(ensureAnyIndex().funcIndex)) };
+				if (T.isNumberLike(ctx.narrowedTypeOf(target.index), ctx.scope))
+					return { wtype: W.REF_ANY_NULLABLE, operands: [expr(target.object, W.REF_ANY), expr(target.index, 'f64')],
+						load:	() => ctx.emit(I.call(ensureAnyIndex('get').funcIndex)),
+						store:	() => ctx.emit(I.call(ensureAnyIndex('set').funcIndex)) };
 			}
 
 			// `i16`/`i8` (`string`/packed-byte storage) are read and written through their classes' accessors, not as raw elements.
@@ -9622,24 +9624,35 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		});
 	}
 
-	// `x[i]` with a NUMBER key where `x` is erased: whatever holds elements (a string, a class with an index accessor) reads its own, and anything else
-	// looks `i` up as the string key it is in JS. Out of range, or not an integer, reads `undefined`.
-	function ensureAnyIndex(): FuncInfo {
-		return synthesize('<any index get>', () => ({ params: [anyParam('recv'), { key: 'idx', wtype: 'f64' as W.Type, tsType: T.NUMBER }], result: W.REF_ANY_NULLABLE }), (dctx, [recv], { result }) => {
-			const idxId: Expr = Identifier('$idx');
+	// `x[i]` with a NUMBER key where `x` is erased: whatever holds elements (a string, a class with an index accessor) reads its own,
+	// and anything else looks `i` up as the string key it is in JS. A read out of range, or not an integer, is `undefined`; a write
+	// at a non-negative integer is the element write a typed `x[i] = v` makes, and at any other key the key's.
+	function ensureAnyIndex(kind: 'get' | 'set'): FuncInfo {
+		return synthesize(`<any index ${kind}>`, () => ({
+			params: [anyParam('recv'), { key: 'idx', wtype: 'f64' as W.Type, tsType: T.NUMBER }, ...(kind === 'set' ? [anyParam('value', W.REF_ANY_NULLABLE)] : [])],
+			result: kind === 'get' ? W.REF_ANY_NULLABLE : 'void' as W.Type,
+		}), (dctx, [recv], { result }) => {
+			const idxId: Expr	= Identifier('$idx');
+			const all			= (tests: Expr[]) => tests.reduce((a, b) => Binary<Expr, '&&'>('&&', a, b));
+			const integral		= [Binary<Expr, '>='>('>=', idxId, Literal(0)), Binary<Expr, '==='>('===', Binary<Expr, '%'>('%', idxId, Literal(1)), Literal(0))];
+			const asKey: Expr	= JS.Index(Identifier('$recv'), JS.Call(Identifier('String'), [idxId]));
 			const elementOf = (heap: wasm.HeapType, wtype: W.Type, tsType: Type) => ({ heap, emit: () => {
 				const name = `$indexed$${heap}`;
 				dctx.emit(I.local.set(dctx.declareValue(name, wtype, tsType).index));
-				const bounds: Expr[] = [Binary<Expr, '>='>('>=', idxId, Literal(0)), Binary<Expr, '<'>('<', idxId, JS.Member(Identifier(name), 'length')),
-					Binary<Expr, '==='>('===', Binary<Expr, '%'>('%', idxId, Literal(1)), Literal(0))];
-				emitAs(Conditional<Expr>(bounds.reduce((a, b) => Binary<Expr, '&&'>('&&', a, b)), JS.Index(Identifier(name), idxId), Identifier('undefined')), dctx, result);
+				const element: Expr = JS.Index(Identifier(name), idxId);
+				if (kind === 'get')
+					emitAs(Conditional<Expr>(all([...integral, Binary<Expr, '<'>('<', idxId, JS.Member(Identifier(name), 'length'))]), element, Identifier('undefined')), dctx, result);
+				else
+					emitStmt({ type: 'if', test: all(integral), consequent: JS.ExprStmt(Assign<Expr, never>(element, Identifier('$value'))), alternate: JS.ExprStmt(Assign<Expr, never>(asKey, Identifier('$value'))) } as Stmt, dctx);
 			} });
-			// A string's storage is also the heap type of a class that owns its methods; the string arm reads it.
+			// A string's storage is also the heap type of a class that owns its methods; the string arm reads it, and a string has nothing to write.
 			const strings	= types.array('i16');
-			const indexable	= distinctHeaps(dynamicReceivers(false).filter(r => r.heap !== strings && (r.cls.methodDecls.has('__get') || !!r.cls.inlineMethods?.has('__get'))
+			const accessor	= kind === 'get' ? '__get' : '__set';
+			const indexable	= distinctHeaps(dynamicReceivers(false).filter(r => r.heap !== strings && (r.cls.methodDecls.has(accessor) || !!r.cls.inlineMethods?.has(accessor))
 				&& !!T.lookupMember(r.cls.thisTsType, 'length', libGlobal)));
-			emitTypeCascade(dctx, recv, [elementOf(strings, typeOf(T.STRING)!, T.STRING), ...indexable.map(r => elementOf(r.heap, r.cls.thisWtype!, r.cls.thisTsType))],
-				() => emitAs(JS.Index(Identifier('$recv'), JS.Call(Identifier('String'), [idxId])), dctx, result), result);
+			const arms		= indexable.map(r => elementOf(r.heap, r.cls.thisWtype!, r.cls.thisTsType));
+			emitTypeCascade(dctx, recv, kind === 'get' ? [elementOf(strings, typeOf(T.STRING)!, T.STRING), ...arms] : arms,
+				() => kind === 'get' ? emitAs(asKey, dctx, result) : emitStmt(JS.ExprStmt(Assign<Expr, never>(asKey, Identifier('$value'))), dctx), result);
 		});
 	}
 
