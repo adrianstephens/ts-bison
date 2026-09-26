@@ -74,7 +74,17 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    array element, a method parameter (methods aren't specialised per layout; overrides share a signature), a closure
    parameter, a function return. A packed rest bundle (`a.push(x)` on a `u8[]`, `...xs: u8[]`) is built as a packed
    literal is (`elementValueType`); out-of-range values WRAP (packed `array.set`), not saturate.
-2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
+2. DONE consolidation step 2 (`8e08db3`, `3076e31`): one `resolvePlace(target, ctx, write)` classifies every place for reads
+   and writes; `Place` = operands (each emitted at a given wtype) + `load`/`store`; `emitPlaceRead` does `?.` and bounded
+   reads generically. Next per the audit: one function-body prelude (17 `new FunctionContext` sites, 5 scope-root rules),
+   then generator/async (82% similar), `matchObjectShape`/`findObjectShapeByType`.
+   **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`
+   (`541f9c3`, 133 decls); `noteTypes` opened an ARRAY type on differing element SKETCH, now on differing element STORAGE
+   (`rawElemKind`) -- `Rules<any>` was opened against `any[]`, both `anyref` arrays (ts-parser.ts, 23 decls).
+   **Still open:** js-parser.ts (13 decls): `cannot convert ref:{rhs;action}` (the `Rule(...)` implementation's literal)
+   `to ref:Rule<any>` in `OneOf`'s `names.map(name => Rule([name]))` closure return. Not reproducible in a small program --
+   whole-program state; 7589a98 also STOPPED opening ~20 shapes the parent opened (ClassDecl, Module, TemplatePart...).
+   Probe: `assistant/probe-decl.ts assistant/selfhost-snapshot/tison/src/examples/TS/js-parser.ts ObjectPattern`.
 3. Found, not fixed: numeric `let` messages print the precise value where tsc says `number`.
    DONE: `var` is function-scoped. Checker: a `var` binds in `scope.varScope()` (a `checkBlock` body -- function, program,
    static block -- or a namespace body; nested blocks use `checkNestedBlock`); `hoistVar`'s `home` binds, its `scope`

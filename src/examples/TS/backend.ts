@@ -1271,8 +1271,9 @@ function collectOpenShapes(
 			return;
 		const se = T.arrayLikeElement(s), ve = T.arrayLikeElement(v);
 		if (se && ve) {
-			// A scalar element's storage (packed `u8`, `f64`) is the array's own layout.
-			if ((ownsLayout(se, scope) || ownsLayout(ve, scope)) && layoutSketch(se, scope) !== layoutSketch(ve, scope) && T.isAssignable(v, s, scope))
+			// Element STORAGE is the array's own layout (packed `u8`, `f64`, boxed `any`); an element's own shape is the element's business.
+			const storage = (t: Type) => rawElemKind(t, x => wasmTypeOf(x, scope));
+			if (storage(se) !== storage(ve) && T.isAssignable(v, s, scope))
 				open(id, physical(slot), scope);
 			return noteTypes(se, ve, scope, depth - 1);
 		}
