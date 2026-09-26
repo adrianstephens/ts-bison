@@ -1431,6 +1431,34 @@ async function main() {
 	}
 
 	{
+		// A typed array's element is its type argument `T`: a number up to 32 bits (sign- or zero-extended, a float's rounding),
+		// a BIGINT for the 64-bit kinds, stored modulo 2^64 as JS does.
+		const { bigElement, bigUnsigned, int8Wraps, uint32Full, float32Rounds, fromNumbers } = await compile(`
+			export function bigElement(): number {
+				const a = new BigInt64Array(2);
+				a[0] = 2n ** 60n + 1n;
+				a[1] = -5n;
+				return (a[0] === 2n ** 60n + 1n ? 1 : 0) + (a[1] === -5n ? 10 : 0);
+			}
+			export function bigUnsigned(): number {
+				const a = new BigUint64Array(1);
+				a[0] = -1n;
+				return a[0] === 18446744073709551615n ? 1 : 0;
+			}
+			export function int8Wraps(): number { return new Int8Array([200])[0]; }
+			export function uint32Full(): number { return new Uint32Array([-1])[0]; }
+			export function float32Rounds(): number { return new Float32Array([0.1])[0]; }
+			export function fromNumbers(): number { const xs: number[] = [7, 8]; return new Uint8Array(xs)[1]; }
+		`);
+		check("bigElement() (a BigInt64Array element is an exact bigint)", bigElement(), 11);
+		check("bigUnsigned() (a BigUint64Array stores modulo 2^64)", bigUnsigned(), 1);
+		check("int8Wraps() (an Int8Array element sign-extends)", int8Wraps(), -56);
+		check("uint32Full() (a Uint32Array element is unsigned)", uint32Full(), 4294967295);
+		check("float32Rounds() (a Float32Array element is f32-rounded)", float32Rounds(), Math.fround(0.1));
+		check("fromNumbers() (a number[] into the elements constructor)", fromNumbers(), 8);
+	}
+
+	{
 		// `String.split` was declared `string | RegExp` in lib.d.ts but only the RegExp half was ever
 		// implemented, so a string separator type-checked and then failed codegen trying to convert the
 		// string to a `RegExp`. The two degenerate cases are the ones worth pinning: an empty separator

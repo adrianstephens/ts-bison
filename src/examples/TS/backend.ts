@@ -161,11 +161,8 @@ function rawElemKind(a: Type | undefined, resolve: (t: Type) => W.Type | undefin
 	return m ? W.notUnsigned(m) : W.elementKind(a && resolve(a));
 }
 
-// A machine type as an asm operand: a narrow int is carried in the 32-bit type it widens to.
-const machineOperand = (m: T.Machine): W.Type => m === 'i8' || m === 'i16' ? 'i32' : m === 'u8' || m === 'u16' ? 'u32' : m;
-// ...and as a VALUE slot. The narrow ints are storage kinds (an element, an operand), and `u64` has no value type here: those are
-// held as their `number`.
-const MACHINE_VALUE: Partial<Record<T.Machine, W.Type>> = { i32: 'i32', u32: 'u32', i64: 'i64', f32: 'f32', f64: 'f64' };
+// A machine type's slot, as a value or an asm operand: a narrow int is held in the 32-bit type it widens to.
+const machineSlot = (m: T.Machine): W.Type => m === 'i8' || m === 'i16' ? 'i32' : m === 'u8' || m === 'u16' ? 'u32' : m;
 
 // A function value's own properties that its closure struct stores, by field index (after `code` and `env`).
 export const CLOSURE_FIELDS = new Map([['length', 2]]);
@@ -553,7 +550,7 @@ function asmDeclaredType(t: Type, resolve?: (t: Type) => W.Type | undefined): W.
 		}
 		const m = T.machineOf(t, LIB_TYPES);
 		if (m)
-			return machineOperand(m);
+			return machineSlot(m);
 	}
 	if (t.type === 'array') {
 		const m = T.machineOf(t.element, LIB_TYPES);
@@ -2122,7 +2119,7 @@ function touchesMemory(instrs: readonly wasm.LooseInstr[]): boolean {
 function wasmTypeOf(t: Type, global: Scope): W.Type | undefined {
 	const m = T.machineOf(t, global);
 	if (m)
-		return MACHINE_VALUE[m] ?? 'f64';
+		return machineSlot(m);
 	if (t.type === 'ref' && !t.typeArgs && builtinTypes.has(t.name))
 		return builtinTypes.get(t.name)!.wtype;
 	if (t.type === 'range' && t.base === 'number')
@@ -2766,7 +2763,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					const base = typeOf(nonNullish.length === 1 ? nonNullish[0] : TS.UnionType(nonNullish));
 					if (!base)
 						return undefined;
-					return types.nullable(base);
+					// A number's box is the `f64` one whatever its compact form: `u8 | undefined` is boxed as `number | undefined` is.
+					const number = (base === 'i32' || base === 'u32' || base === 'f32') && nonNullish.every(m => T.typeofName(m, global) === 'number');
+					return types.nullable(number ? 'f64' : base);
 				}
 				// A real union of >=2 members (not the nullable-collapse case above): `unionStructOwners`/`ensureUnionFieldDispatch` own the separate
 				// "which classes member-access can dispatch to" question, still scoped to struct-backed unions because `ref.test` needs a per-member target.
@@ -3264,9 +3263,22 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// Index syntax (`a[i]`, `a[i] = v`) calls a class's own INDEX accessor, `__get`/`__set`, never a real API of that name
 	// (`Uint8Array.set(array, offset)`). An index-signature object is routed to `Map`, and indexes through its real `get`/`set`.
 	function indexAccessor(cls: ClassInfo, receiver: Expr, kind: 'get' | 'set', ctx: FunctionContext): string | undefined {
-		if (methodSig(cls, `__${kind}`, ctx))
+		// Whether it EXISTS: an overloaded accessor (a typed array's `__set` for a number or a bigint) has no one signature until a call's arguments pick it.
+		if (hasMethod(cls, `__${kind}`))
 			return `__${kind}`;
 		return indexSignatureValueType(T.resolve(ctx.scope, ctx.narrowedTypeOf(receiver))) && methodSig(cls, kind, ctx) ? kind : undefined;
+	}
+
+	// A read that may find nothing: the representation of its type, `T | undefined` -- a number's box is the `f64` one whatever the
+	// getter's compact result (`u32`) -- else the getter's own result made nullable.
+	function mayBeAbsent(e: Expr, got: W.Type, ctx: FunctionContext): W.Type {
+		const w = typeOf(ctx.narrowedTypeOf(e));
+		return w && W.isNullable(w) ? w : types.nullable(got);
+	}
+
+	// Whether `cls` has a method `name`, its own or inherited (as `ensureMethod` finds one).
+	function hasMethod(cls: ClassInfo, name: string): boolean {
+		return !!cls.inlineMethods?.has(name) || cls.methodDecls.has(name) || (!!cls.superClass && hasMethod(cls.superClass, name));
 	}
 
 	// A class read by POSITION, as JS's array-likes are: an index getter keyed by a number, and a real `length` (a field or
@@ -3415,8 +3427,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// Same fast path `wasmTypeOf` needs, for the same reason -- a hoisted `builtinTypes` name would
 		// otherwise fully expand via its own `declScope` before reaching the `w.type === 'ref'` check below.
 		if (t.type === 'ref') {
-			if (T.machineOf(t, global))
-				return builtinTypeOwner('number');
+			const m = T.machineOf(t, global);
+			if (m)
+				return builtinTypeOwner(T.machineRange(m).base);
 			if (builtinTypes.has(t.name))
 				return builtinTypeOwner(t.name);
 /*
@@ -3745,8 +3758,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			coerceTop(got, ctx, 'f64');
 			got = 'f64';
 		}
-		if (got === 'i32' && W.isAny(want) && !boxesAsBoolean(e, ctx)) {
-			ctx.emit(I.f64.convert_i32_s);
+		// A number's box is the `f64` one, whatever its compact form (`i32`, `u32`, `f32`).
+		if ((got === 'i32' || got === 'u32' || got === 'f32') && W.isAny(want) && !boxesAsBoolean(e, ctx)) {
+			coerceTop(got, ctx, 'f64');
 			got = 'f64';
 		}
 		if (adoptErased && erasedTwin(got, want))
@@ -3795,11 +3809,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 		}
 
-		// `u32`/`i32` are the same physical wasm value -- `u32` only exists so `coerceTop` always knows which
-		// conversion direction (`_s` vs `_u`) a value needs, instead of every producer converting eagerly itself.
-		if ((got === 'u32' && want === 'i32') || (got === 'i32' && want === 'u32'))
-			return;
-
 		// A nullable primitive (`number | null`/`boolean | null`, boxed via `types.box`): into `any` it goes as-is (a box IS
 		// an `anyref`, and one holding null must arrive as that null); for a bare scalar it is unboxed, trusting the checker
 		// already required narrowing (the same `ref.as_non_null`-traps-on-null contract as for nullable objects). Reassigning
@@ -3816,6 +3825,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (W.typeEq(got, want))
 				return;
 		}
+		// `u32`/`i32` are the same physical wasm value -- `u32` only exists so `coerceTop` always knows which conversion direction
+		// (`_s` vs `_u`) a value needs; `u64`/`i64` likewise. Checked after unboxing: a boxed `i32` meets a `u32` too.
+		if ((got === 'u32' && want === 'i32') || (got === 'i32' && want === 'u32') || (got === 'u64' && want === 'i64') || (got === 'i64' && want === 'u64'))
+			return;
 		// The opposite direction: a bare scalar meeting a nullable-primitive consumer -- widen/convert
 		// to the box's own kind first (recursing into this same function), then box it.
 		const wantBox = W.unboxedPrimitive(want);
@@ -3926,6 +3939,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				case 'i32':	ctx.emit(I.f64.convert_i32_s); return;
 				case 'u32':	ctx.emit(I.f64.convert_i32_u); return;
 				case 'i64': ctx.emit(I.f64.convert_i64_s); return;
+				case 'u64': ctx.emit(I.f64.convert_i64_u); return;
 				case 'f32':	ctx.emit(I.f64.promote_f32); return;
 			}
 		}
@@ -3948,11 +3962,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (W.typeEq(W.isNullable(want) ? { ...want, nullable: false } : want, W.ARRAY.i32)) {
 			const array = I.array(types.array('i32'));
 
+			// Limbs are two's complement, so an UNSIGNED value whose top bit is set takes one more, zero, limb for its sign.
 			switch (got) {
-				case 'i32': case 'u32':
+				case 'i32':
 					ctx.emit(array.new(1));
 					return;
-				case 'i64': {
+				case 'u32':
+					ctx.emit(I.i32.const(0), array.new(2));
+					return;
+				case 'i64': case 'u64': {
 					const tmp64 = ctx.temp('$tmp64', 'i64');
 					ctx.emit(
 						I.local.tee(tmp64),
@@ -3963,7 +3981,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						I.i64.const(32n),
 						I.i64.shr_u,
 						I.i32.wrap_i64,
-						array.new(2)
+						...got === 'u64' ? [I.i32.const(0), array.new(3)] : [array.new(2)]
 					);
 					return;
 				}
@@ -4942,17 +4960,26 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				emitAs(target.index, ctx, getSig.params[0]);
 				const indexName = `$index$${ctx.tempCounter++}`;
 				ctx.emit(I.local.set(ctx.temp(indexName, getSig.params[0])));
+				// Synthesized, so typed here: an overloaded accessor is chosen by its arguments' types, as any call is.
+				ctx.scope.addValue(indexName, ctx.narrowedTypeOf(target.index));
 				const idxExpr: Expr = Identifier(indexName);
-				const wtype = getSig.result;
+				// What a write STORES is the setter's value parameter, for the overload the element's type picks (a typed array's `__set`
+				// takes a `number` or a `bigint`) -- not the getter's result, a machine slot a `number` would saturate into.
+				const elementT	= ctx.narrowedTypeOf(target);
+				const probe		= `$set$${ctx.tempCounter++}`;
+				ctx.scope.addValue(probe, elementT);
+				const setSig	= cls.inlineMethods?.has(setter) ? methodSig(cls, setter, ctx) : ensureMethod(cls, setter, [idxExpr, Identifier(probe)], ctx);
+				const wtype		= setSig ? setSig.params[setSig.params.length - 1] : getSig.result;
 
 				return {
 					wtype,
 					old: captureOld(wtype, () => {
 						ctx.emit(I.local.get(obj));
-						emitMethodCall(cls, getter, [idxExpr], ctx);
+						coerceValue(target, emitMethodCall(cls, getter, [idxExpr], ctx), ctx, wtype);
 					}),
 					write: makeWrite(wtype, (val, name) => {
 						ctx.emit(I.local.get(obj));
+						ctx.scope.addValue(name, elementT);
 						// `storeCore`'s own contract (see `makeWrite`) is to leave nothing on the stack -- true for free for a `void`-returning
 						// `set(i,v)`, but `Map.set()` returns `this` for chaining, so its result needs an explicit drop or the whole
 						// expression-statement's stack balance is wrong.
@@ -6051,20 +6078,20 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							throw "'a?.[i]' is not supported -- 'get' returns 'void', which can't become 'void | undefined'";
 						const objWtype = types.nullable(cls.thisWtype!);
 						emitAs(e.object, ctx, objWtype);
-						const resultWtype = types.nullable(sig.result);
+						const resultWtype = mayBeAbsent(e, sig.result, ctx);
 						return ctx.emitOptionalAccess(objWtype, resultWtype, toValType, objLocal => {
 							// Receiver pushed directly, skipping `emitMethodCall`'s own receiver-push, so the explicit `ref.as_non_null` is needed -- always sound, since
 							// `readCore` only runs in the proven-non-null arm.
 							ctx.emit(I.local.get(objLocal), I.ref.as_non_null);
-							coerceTop(emitMethodCall(cls, getter, [e.index], ctx), ctx, resultWtype);
+							coerceValue(e, emitMethodCall(cls, getter, [e.index], ctx), ctx, resultWtype);
 						});
 					}
 					const thisW = cls.thisWtype!;
 					if (readsPastEnd(e, ctx) && isPositional(cls, ctx)) {
-						const resultWtype = types.nullable(sig.result);
+						const resultWtype = mayBeAbsent(e, sig.result, ctx);
 						return emitBoundedRead(e, thisW, resultWtype, ctx, (obj, idx) => {
 							ctx.emit(I.local.get(obj.index));
-							coerceTop(emitMethodCall(cls, getter, [Identifier(idx.name)], ctx), ctx, resultWtype);
+							coerceValue(e, emitMethodCall(cls, getter, [Identifier(idx.name)], ctx), ctx, resultWtype);
 						});
 					}
 					// `emitAs`, not `emitExpr` -- `e.object` may itself be boxed `anyref` (`a[i][j]`), same reasoning as the field-read cast.
@@ -9335,13 +9362,19 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (!decls)
 			throw `class '${cls.name}' needs an explicit constructor`;
 
-		return ensureCtorDecl(cls, overloadForArgs(`${cls.name}'s constructor`, decls, args, callerCtx));
+		const chosen = overloadForArgs(`${cls.name}'s constructor`, decls, args, callerCtx);
+		// A parameter whose argument is a different struct specializes the constructor for it, as `ensureStructuralInstance` does a function.
+		const params = chosen.body && structuralParams(chosen.params, args, callerCtx);
+		return ensureCtorDecl(cls, chosen, params ? { ...chosen, params } : undefined);
 	}
 
-	// One constructor overload's compiled function, however it was chosen: by a call's arguments, or as `adoptingDecl`'s.
-	function ensureCtorDecl(cls: ClassInfo, ctor: MethodMember): FuncInfo {
+	// One constructor overload's compiled function, however it was chosen: by a call's arguments, or as `adoptingDecl`'s. `specialized`:
+	// the overload with parameters retyped to its arguments' structs (`structuralParams`), compiled apart.
+	function ensureCtorDecl(cls: ClassInfo, overload: MethodMember, specialized?: MethodMember): FuncInfo {
 		const decls			= cls.methodDecls.get('constructor')!;
-		const key			= decls.length > 1 ? `${cls.name}.constructor#${decls.indexOf(ctor)}` : `${cls.name}.constructor`;
+		const ctor			= specialized ?? overload;
+		const key			= (decls.length > 1 ? `${cls.name}.constructor#${decls.indexOf(overload)}` : `${cls.name}.constructor`)
+			+ (specialized ? structuralKey('', specialized.params) : '');
 		const existing		= funcs.get(key);
 		if (existing)
 			return existing;

@@ -37,20 +37,6 @@ const Scope		= T.Scope;
 const COMPARISON_OPS 	= new Set(['==', '!=', '===', '!==', '<', '>', '<=', '>=', 'in', 'instanceof']);
 const LOGICAL_OPS		= new Set(['&&', '||', '??']);
 
-const TYPED_ARRAY_RANGES = new Map<string, T.NumRange>([
-	['Int8Array',			{ base: 'number', min: -0x80, 					max: 0x7f, 					integer: true }],
-	['Uint8Array',			{ base: 'number', min: 0, 						max: 0xff, 					integer: true }],
-	['Uint8ClampedArray',	{ base: 'number', min: 0, 						max: 0xff, 					integer: true }],
-	['Int16Array',			{ base: 'number', min: -0x8000, 				max: 0x7fff, 				integer: true }],
-	['Uint16Array',			{ base: 'number', min: 0, 						max: 0xffff, 				integer: true }],
-	['Int32Array',			{ base: 'number', min: -0x80000000, 			max: 0xffffffff, 			integer: true }],
-	['Uint32Array',			{ base: 'number', min: 0, 						max: 0xffffffff, 			integer: true }],
-	['Float32Array',		{ base: 'number', min: 0, 						max: 0xff, 					integer: false }],
-	['Float64Array',		{ base: 'number', min: 0, 						max: 0xff, 					integer: false }],
-	['BigInt64Array',		{ base: 'bigint', min: -0x8000000000000000n, 	max: 0x7fffffffffffffffn, 	integer: true }],
-	['BigUint64Array',		{ base: 'bigint', min: 0n, 						max: 0xffffffffffffffffn, 	integer: true }],
-]);
-
 // ===================================================================
 //  statement utils
 // ===================================================================
@@ -2058,15 +2044,6 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					return refined;
 				}
 				const objT	= recurse(e.object);
-				// `Uint8Array`/`Int32Array`/`Uint32Array`/etc are aliases to `TypedArray<T>` (`lib.d.ts`) --
-				// checked here by name, on the *unresolved* `objT`, before `T.resolve` expands the alias into
-				// `TypedArray<T>`'s own merged (real class + ambient interface, `lib/typedarray.ts`'s own
-				// header comment) shape: `T.resolve` doesn't flatten an intersection, so a resolved check here
-				// would never match at all, same reason `i32`/`u8`/etc are checked by name before resolving.
-				if (T.isRefOf(objT, TYPED_ARRAY_RANGES) && !objT.typeArgs) {
-					if (e.property === 'buffer')
-						return TS.RefType('ArrayBuffer');
-				}
 				// `chained`, not a bare `e.optional` -- `a?.b.c`'s `.c` isn't itself an `?.` step, but it
 				// continues one (`a?.b` is), so real TS still short-circuits it when `a` is nullish. Using
 				// only `e.optional` here (the original bug) left `objT` as the *full* `Inner | undefined`
@@ -2108,12 +2085,6 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// A read the program tests for absence answers `T | undefined`, exactly as an optional chain does --
 				// see `markAbsenceTests`. Separate from `chained`, which is about the OBJECT being nullish.
 				const absent = chained || !!(e as { testedForAbsence?: boolean }).testedForAbsence;
-				// Checked by name on the *unresolved* type, same reason `case 'member'`'s own `TYPED_ARRAY_RANGES`
-				// check above is -- `T.resolve` below expands a typed-array alias into `TypedArray<T>`'s merged
-				// (real class + ambient interface) shape, an intersection it never flattens, so a resolved check
-				// would never match.
-				if (T.isRefOf(rawObjT, TYPED_ARRAY_RANGES) && !rawObjT.typeArgs)
-					return T.optional(T.rangeToType(TYPED_ARRAY_RANGES.get(rawObjT.name)!), absent);
 				// Same reasoning as `case 'member'`'s own `T.nonNullable` use just above: `?.` (direct or
 				// chained) only ever indexes the non-nullish part of `objT` -- left as the full (possibly
 				// nullish) union, none of the branches below (`'array'`/`'tuple'`/index-signature/named-key)
@@ -2177,12 +2148,6 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 
 			case 'call':
 			case 'new': {
-				// `a.indexOf(...)`/`a.slice(...)`/etc on a typed array -- likely redundant now that
-				// `TypedArray<T>` (`lib/typedarray.ts`) declares real methods for all of these, reached via
-				// the ordinary `case 'member'`/`lookupMember` path below regardless (`lookupMember` already
-				// searches every part of a merged intersection), but left as a harmless, explicit fallback.
-				// Checked by name on the *unresolved* type -- same reason `TYPED_ARRAY_RANGES`'s other checks
-				// above are: `T.resolve` would expand the alias into an intersection this never matches.
 				// Hoisted out of the `if` below (was `const objT`, block-scoped) so the `this`-typed-return
 				// substitution further down can reuse it instead of calling `recurse(e.callee.object)` a
 				// second time -- re-evaluating the same receiver expression twice caused a real, observed
@@ -2197,14 +2162,6 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					// `super.m()`'s receiver is the DERIVED one: a base method returning `this` yields the current `this`, not the base instance.
 					if (e.callee.object.type === 'super')
 						calleeObjT = scope.value('this') ?? calleeObjT;
-					if (T.isRefOf(calleeObjT, TYPED_ARRAY_RANGES) && !calleeObjT.typeArgs) {
-						switch (e.callee.property) {
-							case 'indexOf': case 'lastIndexOf':	return TS.RangeType('number', -1, 0x7fffffff, true);
-							case 'includes':					return T.BOOLEAN;
-							case 'reverse': case 'slice': case 'concat': case 'fill': case 'subarray':
-								return TS.RefType(calleeObjT.name);
-						}
-					}
 				}
 				// `obj?.method(...)` (or a chain continuing one further out, `obj?.a.method(...)` --
 				// `isOptionalChainLink`, same reasoning as `case 'member'`'s own use of it): `e.callee`
@@ -2596,15 +2553,9 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						accessor(objT, e.target.property);
 						lt = expando ? rt : T.optional(written || lt, T.memberOptional(objT, e.target.property, scope));
 					} else if (e.target.type === 'index') {
-						// A typed-array write accepts any real `number` (silently truncated/wrapped via the
-						// element's own real JS coercion, never a type error) -- unlike a read, so the narrow
-						// element range `typeOf`'s 'index' case gives typed-array reads doesn't apply here.
-						// Checked by name, unresolved, same reason `typeOf`'s own 'index' case checks it that way.
 						const objT = recurse(e.target.object);
 						const k = recurse(e.target.index);
-						if (T.isRefOf(objT, TYPED_ARRAY_RANGES) && !objT.typeArgs)
-							lt = T.NUMBER;
-						else if (k.type === 'literal' && (typeof k.value === 'string' || typeof k.value === 'number'))
+						if (k.type === 'literal' && (typeof k.value === 'string' || typeof k.value === 'number'))
 							accessor(objT, String(k.value));
 						lt = written ?? lt;
 					}

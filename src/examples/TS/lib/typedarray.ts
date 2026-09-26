@@ -1,4 +1,5 @@
 /// <reference path="./lib.d.ts" />
+import { bigWord } from './bigint';
 
 //-----------------------------------------------------------------------------
 //	ArrayBuffer / Uint8Array / Int32Array / Uint32Array
@@ -45,13 +46,13 @@ export class ArrayBuffer {
 	}
 }
 
-export class TypedArray<T> {
+export class TypedArray<T extends number | bigint> {
 	buffer:		ArrayBuffer	= new ArrayBuffer(0);
 	byteOffset:	i32	= 0;
 	byteLength:	i32	= 0;
 	length:		i32 = 0;
 
-	[i: i32]: number;
+	[i: i32]: T;
 
 	// Real byte width per element, resolved the same `$elem`-switch way `get`/`set` below already are --
 	// lets the constructors below convert between element count and byte count without needing to know
@@ -103,7 +104,7 @@ export class TypedArray<T> {
 	// element expression -- a real optimization, but a general one (any array-typed argument shape, not
 	// just this one constructor), so left for later rather than a special case here.
 	// @ts-expect-error - tison extension: multiple constructor implementations
-	constructor(elements: number[]) {
+	constructor(elements: T[]) {
 		const elemSize = TypedArray.elemSize();
 		this.buffer = new ArrayBuffer(elements.length * elemSize);
 		this.byteOffset = 0;
@@ -139,52 +140,46 @@ export class TypedArray<T> {
 		this.byteLength = length * elemSize;
 	}
 
-	// Composed byte-by-byte off `buffer` (a real GC byte array, see `ArrayBuffer` above -- no linear memory,
-	// so no separate finalizer is ever needed to free it: it's reclaimed exactly like any other GC value).
-	// Little-endian, built from `elemSize()`'s own per-instantiation constant -- one shared body for every
-	// `Uint8Array`/`Int32Array`/`Uint32Array`/etc alike, same as every other method here. Only covers a
-	// `number`-representable (<=4-byte) element -- `i64`/`u64`/`f32`/`f64` elements need a wider *declared*
-	// result than this shared `i32` signature can express, not yet supported (see `elemSize`'s own switch).
-	// Whether this instantiation's element type is SIGNED -- resolved the same `$T`-switch way
-	// `elemSize` is, and needed for exactly the same reason: one shared body serving every view.
-	private static signed(): i32 { return __asm<[], i32>(`
-		(switch $T
-			(($i8 $i16 $i32 $i64)	i32.const 1)
-			(($u8 $u16 $u32 $u64)	i32.const 0)
-			(($f32 $f64)			i32.const 0)
-		)`)(); }
-
-	// The bytes are composed UNSIGNED, so the result still has to be interpreted per element type --
-	// this is the whole point of a typed array, and it was missing entirely: `new Int8Array([200])[0]`
-	// read back 200 instead of -56, and `new Uint32Array([-1])[0]` read back -1 instead of 4294967295.
-	// Return type is `number`, not `i32`, because a full-width unsigned element does not fit in one.
-	__get(i: i32): number {
-		const elemSize: i32 = TypedArray.elemSize();
-		const base: i32 = this.byteOffset + i * elemSize;
-		if (TypedArray.isFloat() !== 0) {
-			let lo: i32 = 0;
-			for (let b: i32 = 0; b < 4; b++)
-				lo = lo | (this.buffer.__get(base + b) << (b * 8));
-			if (elemSize === 4)
-				return f32FromBits(lo);
-			let hi: i32 = 0;
-			for (let b: i32 = 0; b < 4; b++)
-				hi = hi | (this.buffer.__get(base + 4 + b) << (b * 8));
-			return f64FromBits(lo, hi);
-		}
-		let v: i32 = 0;
-		for (let b: i32 = 0; b < elemSize; b++)
-			v = v | (this.buffer.__get(base + b) << (b * 8));
-		const bits: i32 = elemSize * 8;
-		if (TypedArray.signed() !== 0)
-			return bits < 32 ? (v << (32 - bits)) >> (32 - bits) : v;
-		return bits < 32 ? v : (v >>> 0);
+	// Composed byte-by-byte off `buffer` (a real GC byte array, see `ArrayBuffer` above), little-endian, as two 32-bit words; the
+	// element is then made from them per instantiation -- sign- or zero-extended, a float's bits, or the 64-bit value (a `bigint`).
+	__get(i: i32): T {
+		const size: i32	= TypedArray.elemSize();
+		const base: i32	= this.byteOffset + i * size;
+		let lo: i32 = 0;
+		for (let b: i32 = 0; b < size && b < 4; b++)
+			lo = lo | (this.buffer.__get(base + b) << (b * 8));
+		let hi: i32 = 0;
+		for (let b: i32 = 4; b < size; b++)
+			hi = hi | (this.buffer.__get(base + b) << ((b - 4) * 8));
+		return this.assemble(lo, hi);
 	}
+	// One element from its words, per instantiation (a method whose whole body is the asm is what sees `$T`).
+	private assemble(lo: i32, hi: i32): T { return __asm<[i32, i32], T>(`
+			(switch $T
+				(($i8)					drop i32.extend8_s)
+				(($i16)					drop i32.extend16_s)
+				(($u8 $u16 $i32 $u32)	drop)
+				(($f32)					drop f32.reinterpret_i32)
+				(($f64)
+					(local $hi i32)
+					local.set $hi
+					i64.extend_i32_u
+					(i64.shl (i64.extend_i32_u (local.get $hi)) (i64.const 32))
+					i64.or
+					f64.reinterpret_i64)
+				(($i64 $u64)
+					(local $hi i32)
+					local.set $hi
+					i64.extend_i32_u
+					(i64.shl (i64.extend_i32_u (local.get $hi)) (i64.const 32))
+					i64.or)
+			)`)(lo, hi); }
 	// `v: number`, NOT `i32`: an `i32` parameter makes the call site coerce, and that conversion
 	// SATURATES -- `new Int32Array([2147483648])[0]` came back as `i32::MAX`. Taking the `number` and
 	// letting `>>>` do the narrowing gives real `ToInt32` (see `emitToInt32`), which is what JS
 	// specifies for a typed-array store. A narrower view was already correct, since its own `& 0xff`
 	// masking discarded the excess anyway.
+	// @ts-expect-error - tison extension: multiple method implementations
 	__set(i: i32, v: number): void {
 		const elemSize: i32 = TypedArray.elemSize();
 		const base: i32 = this.byteOffset + i * elemSize;
@@ -204,22 +199,33 @@ export class TypedArray<T> {
 		for (let b: i32 = 0; b < elemSize; b++)
 			this.buffer.__set(base + b, (v >>> (b * 8)) & 0xff);
 	}
+	// A 64-bit element: the low 64 bits of the bigint's two's complement, as JS stores one (modulo 2^64).
+	// @ts-expect-error - tison extension: multiple method implementations
+	__set(i: i32, v: bigint): void {
+		const base: i32	= this.byteOffset + i * 8;
+		const lo: u32	= bigWord(v, 0);
+		const hi: u32	= bigWord(v, 1);
+		for (let b: i32 = 0; b < 4; b++) {
+			this.buffer.__set(base + b, (lo >>> (b * 8)) & 0xff);
+			this.buffer.__set(base + 4 + b, (hi >>> (b * 8)) & 0xff);
+		}
+	}
 
-	indexOf(x: number): i32 {
+	indexOf(x: T): i32 {
 		for (let i = 0; i < this.length; i++) {
 			if (this[i] === x)
 				return i;
 		}
 		return -1;
 	}
-	lastIndexOf(x: number): i32 {
+	lastIndexOf(x: T): i32 {
 		for (let i = this.length - 1; i >= 0; --i) {
 			if (this[i] === x)
 				return i;
 		}
 		return -1;
 	}
-	includes(x: number): boolean {
+	includes(x: T): boolean {
 		return this.indexOf(x) !== -1;
 	}
 	reverse(): TypedArray<T> {
@@ -249,7 +255,7 @@ export class TypedArray<T> {
 			result[i] = this[from + i];
 		return result;
 	}
-	fill(x: number, start: i32 = 0, end: i32 = 0x7fffffff): TypedArray<T> {
+	fill(x: T, start: i32 = 0, end: i32 = 0x7fffffff): TypedArray<T> {
 		const len = this.length;
 		start	= start < 0 ? start + len : start;
 		end		= end < 0 ? end + len : end > len ? len : end;
@@ -259,11 +265,11 @@ export class TypedArray<T> {
 	}
 	// The callback family. All of these produce a `number` element, so a `TypedArray<T>` result is a
 	// fresh view of this same element type -- `map`/`filter` allocate, the rest do not.
-	forEach(callback: (value: number, index: number, array: this) => void, thisArg?: any): void {
+	forEach(callback: (value: T, index: number, array: this) => void, thisArg?: any): void {
 		for (let i = 0; i < this.length; i++)
 			callback(this[i], i, this);
 	}
-	map(callback: (value: number, index: number, array: this) => number, thisArg?: any): TypedArray<T> {
+	map(callback: (value: T, index: number, array: this) => T, thisArg?: any): TypedArray<T> {
 		const len = this.length;
 		const result = new TypedArray<T>(len);
 		for (let i = 0; i < len; i++)
@@ -272,7 +278,7 @@ export class TypedArray<T> {
 	}
 	// Two passes: the result's length is only known once the predicate has run, and a typed array has
 	// no `push` to grow with.
-	filter(callback: (value: number, index: number, array: this) => any, thisArg?: any): TypedArray<T> {
+	filter(callback: (value: T, index: number, array: this) => any, thisArg?: any): TypedArray<T> {
 		const len = this.length;
 		let n = 0;
 		for (let i = 0; i < len; i++) {
@@ -290,21 +296,21 @@ export class TypedArray<T> {
 		}
 		return result;
 	}
-	every(callback: (value: number, index: number, array: this) => unknown, thisArg?: any): boolean {
+	every(callback: (value: T, index: number, array: this) => unknown, thisArg?: any): boolean {
 		for (let i = 0; i < this.length; i++) {
 			if (!callback(this[i], i, this))
 				return false;
 		}
 		return true;
 	}
-	some(callback: (value: number, index: number, array: this) => unknown, thisArg?: any): boolean {
+	some(callback: (value: T, index: number, array: this) => unknown, thisArg?: any): boolean {
 		for (let i = 0; i < this.length; i++) {
 			if (callback(this[i], i, this))
 				return true;
 		}
 		return false;
 	}
-	find(callback: (value: number, index: number, obj: this) => boolean, thisArg?: any): number | undefined {
+	find(callback: (value: T, index: number, obj: this) => boolean, thisArg?: any): T | undefined {
 		for (let i = 0; i < this.length; i++) {
 			const v = this[i];
 			if (callback(v, i, this))
@@ -312,7 +318,7 @@ export class TypedArray<T> {
 		}
 		return undefined;
 	}
-	findIndex(callback: (value: number, index: number, obj: this) => boolean, thisArg?: any): number {
+	findIndex(callback: (value: T, index: number, obj: this) => boolean, thisArg?: any): number {
 		for (let i = 0; i < this.length; i++) {
 			if (callback(this[i], i, this))
 				return i;
@@ -347,7 +353,7 @@ export class TypedArray<T> {
 	// Insertion sort: `n` here is a view length, not a general collection, and this avoids needing a
 	// scratch array of the element type. The DEFAULT comparator is NUMERIC, unlike `Array.sort`'s
 	// string-conversion default -- that is what JS specifies for a typed array.
-	sort(compareFn: (a: number, b: number) => number = (a, b) => (a < b ? -1 : a > b ? 1 : 0)): TypedArray<T> {
+	sort(compareFn: (a: T, b: T) => number = (a, b) => (a < b ? -1 : a > b ? 1 : 0)): TypedArray<T> {
 		const len = this.length;
 		for (let i = 1; i < len; i++) {
 			const v = this[i];
@@ -401,15 +407,15 @@ export class TypedArray<T> {
 			this[offset + i] = src[i];
 	}
 	// @ts-expect-error - tison extension: multiple method implementations
-	set(array: number[], offset: i32 = 0): void {
+	set(array: T[], offset: i32 = 0): void {
 		if (offset < 0 || offset + array.length > this.length)
 			throw new RangeError('offset is out of bounds');
 		for (let i = 0; i < array.length; i++)
 			this[offset + i] = array[i];
 	}
 	// Iterable, as TS's own typed arrays are -- the indexed generator `Map` iterates by.
-	[Symbol.iterator](): Generator<number, void, unknown> {
-		return __towasm_indexed<number>(() => this.length, i => this[i]);
+	[Symbol.iterator](): Generator<T, void, unknown> {
+		return __towasm_indexed<T>(() => this.length, i => this[i]);
 	}
 }
 

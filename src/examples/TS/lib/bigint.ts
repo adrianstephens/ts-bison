@@ -107,6 +107,12 @@ export function bigToNumber(a: bigint): number {
 	return result;
 }
 
+// The `i`th 32-bit word of `a`'s two's complement, past its limbs its sign: what a 64-bit typed-array element stores, two of them.
+export function bigWord(a: bigint, i: i32): u32 {
+	const raw: RawArray<u32> = a as unknown as RawArray<u32>;
+	return i < raw.length ? raw[i] : bigSign(raw) ? 0xffffffff : 0;
+}
+
 function bigSign(a: RawArray<u32>): boolean {
 	return (a[a.length - 1] & 0x80000000) !== 0;
 }

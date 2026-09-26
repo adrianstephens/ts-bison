@@ -458,38 +458,38 @@ interface ArrayBuffer {
 //	byteLength: number;
 }
 
-interface TypedArray<T> {
+interface TypedArray<T extends number | bigint> {
 	readonly BYTES_PER_ELEMENT: number;
 	/*readonly*/ buffer: ArrayBuffer;
 	readonly byteOffset: u32;
 	readonly byteLength: u32;
 	readonly length: u32;
-//	[i: i32]: number;
+	[index: number]: T;
 
 	copyWithin(target: number, start: number, end?: number): this;
-	every(predicate: (value: number, index: number, array: this) => unknown, thisArg?: any): boolean;
-	fill(value: number, start?: number, end?: number): this;
-	filter(predicate: (value: number, index: number, array: this) => any, thisArg?: any): TypedArray<T>;
-	find(predicate: (value: number, index: number, obj: this) => boolean, thisArg?: any): number | undefined;
-	findIndex(predicate: (value: number, index: number, obj: this) => boolean, thisArg?: any): number;
-	forEach(callbackfn: (value: number, index: number, array: this) => void, thisArg?: any): void;
-	indexOf(searchElement: number, fromIndex?: number): number;
+	every(predicate: (value: T, index: number, array: this) => unknown, thisArg?: any): boolean;
+	fill(value: T, start?: number, end?: number): this;
+	filter(predicate: (value: T, index: number, array: this) => any, thisArg?: any): TypedArray<T>;
+	find(predicate: (value: T, index: number, obj: this) => boolean, thisArg?: any): T | undefined;
+	findIndex(predicate: (value: T, index: number, obj: this) => boolean, thisArg?: any): number;
+	forEach(callbackfn: (value: T, index: number, array: this) => void, thisArg?: any): void;
+	indexOf(searchElement: T, fromIndex?: number): number;
 	join(separator?: string): string;
-	lastIndexOf(searchElement: number, fromIndex?: number): number;
-	map(callbackfn: (value: number, index: number, array: this) => number, thisArg?: any): TypedArray<T>;
-	reduce(callbackfn: (previousValue: number, currentValue: number, currentIndex: number, array: this) => number): number;
-	reduce(callbackfn: (previousValue: number, currentValue: number, currentIndex: number, array: this) => number, initialValue: number): number;
-	reduce<U>(callbackfn: (previousValue: U, currentValue: number, currentIndex: number, array: this) => U, initialValue: U): U;
-	reduceRight(callbackfn: (previousValue: number, currentValue: number, currentIndex: number, array: this) => number): number;
-	reduceRight(callbackfn: (previousValue: number, currentValue: number, currentIndex: number, array: this) => number, initialValue: number): number;
-	reduceRight<U>(callbackfn: (previousValue: U, currentValue: number, currentIndex: number, array: this) => U, initialValue: U): U;
+	lastIndexOf(searchElement: T, fromIndex?: number): number;
+	map(callbackfn: (value: T, index: number, array: this) => T, thisArg?: any): TypedArray<T>;
+	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: this) => T): T;
+	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: this) => T, initialValue: T): T;
+	reduce<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: this) => U, initialValue: U): U;
+	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: this) => T): T;
+	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: this) => T, initialValue: T): T;
+	reduceRight<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: this) => U, initialValue: U): U;
 	reverse(): this;
 	// Iterable, as TS's own typed arrays are; `lib/typedarray.ts` implements it as an indexed generator.
-	[Symbol.iterator](): Generator<number, void, unknown>;
-	set(array: ArrayLike<number>, offset?: number): void;
+	[Symbol.iterator](): Generator<T, void, unknown>;
+	set(array: ArrayLike<T>, offset?: number): void;
 	slice(start?: number, end?: number): TypedArray<T>;
-	some(predicate: (value: number, index: number, array: this) => unknown, thisArg?: any): boolean;
-	sort(compareFn?: (a: number, b: number) => number): this;
+	some(predicate: (value: T, index: number, array: this) => unknown, thisArg?: any): boolean;
+	sort(compareFn?: (a: T, b: T) => number): this;
 	subarray(begin?: number, end?: number): TypedArray<T>;
 	toLocaleString(): string;
 	toString(): string;
@@ -521,22 +521,22 @@ declare var Buffer: {
 };
 
 // The values `new Uint8Array(...)` resolves against, as TS's `Uint8ArrayConstructor`: the constructors `lib/typedarray.ts` implements.
-interface TypedArrayConstructor<A> {
-	new (length: number): A;
-	new (elements: number[]): A;
-	new (buffer: ArrayBuffer, byteOffset?: number, length?: number): A;
+interface TypedArrayConstructor<T extends number | bigint> {
+	new (length: number): TypedArray<T>;
+	new (elements: T[]): TypedArray<T>;
+	new (buffer: ArrayBuffer, byteOffset?: number, length?: number): TypedArray<T>;
 }
-declare var Int8Array: TypedArrayConstructor<Int8Array>;
-declare var Uint8Array: TypedArrayConstructor<Uint8Array>;
-declare var Uint8ClampedArray: TypedArrayConstructor<Uint8ClampedArray>;
-declare var Int16Array: TypedArrayConstructor<Int16Array>;
-declare var Uint16Array: TypedArrayConstructor<Uint16Array>;
-declare var Int32Array: TypedArrayConstructor<Int32Array>;
-declare var Uint32Array: TypedArrayConstructor<Uint32Array>;
-declare var Float32Array: TypedArrayConstructor<Float32Array>;
-declare var Float64Array: TypedArrayConstructor<Float64Array>;
-declare var BigInt64Array: TypedArrayConstructor<BigInt64Array>;
-declare var BigUint64Array: TypedArrayConstructor<BigUint64Array>;
+declare var Int8Array: TypedArrayConstructor<i8>;
+declare var Uint8Array: TypedArrayConstructor<u8>;
+declare var Uint8ClampedArray: TypedArrayConstructor<u8>;
+declare var Int16Array: TypedArrayConstructor<i16>;
+declare var Uint16Array: TypedArrayConstructor<u16>;
+declare var Int32Array: TypedArrayConstructor<i32>;
+declare var Uint32Array: TypedArrayConstructor<u32>;
+declare var Float32Array: TypedArrayConstructor<f32>;
+declare var Float64Array: TypedArrayConstructor<f64>;
+declare var BigInt64Array: TypedArrayConstructor<i64>;
+declare var BigUint64Array: TypedArrayConstructor<u64>;
 
 //declare var TypedArray: {
 //	new (length: number): TypedArray<any>;
