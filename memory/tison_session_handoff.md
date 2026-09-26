@@ -10,7 +10,7 @@ metadata:
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest: HEAD `70edf4d` (2026-09-22), then the user's uncommitted work
+## Latest: HEAD `0ce7fc3` (2026-09-26)
 
 The direction since 2026-09-21 (the user's): backend.ts had grown by giving each failing case its own path, because
 it RE-DERIVED types the checker already knew. Now **the checker stamps each expression's type**
@@ -61,11 +61,14 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
 
 ## Queued
 
-1. DONE `6de123e`: `Int<64>` is bigint-valued. **NEXT candidate: typed-array ELEMENTS typed `T`** -- the class's
-   `[i: i32]: number` and the lib.d.ts interface's element positions say `number`; `__get`/`__set` only handle <= 4-byte
-   elements; the checker's name-keyed `TYPED_ARRAY_RANGES` (wrong Int32Array/float ranges) types reads and forces writes
-   to `number`, so `bigArr[0] = 5n` is rejected. Doing it right also means narrow ints as VALUES map to i32/u32 (step 1
-   preserved `MACHINE_VALUE`'s f64 for i8..u16/u64), and 8-byte get/set producing a machine-int bigint.
+1. DONE `6de123e` (`Int<64>` bigint-valued) and `0ce7fc3` (typed-array ELEMENTS are `T`: `assemble` asm switches
+   on `$T`, bigint `__set` overload via `bigWord`, `TYPED_ARRAY_RANGES` deleted). Rules it settled: `machineSlot` is
+   honest (i8/i16 -> i32, u8/u16 -> u32, u64 its own); a NUMBER's box is ALWAYS `f64` (into `any` and into a nullable
+   union) whatever its compact form; constructors specialise structurally like functions; an index write stores the
+   SETTER's parameter type; `hasMethod` checks accessors without overload resolution (inherited too).
+   **Open gap:** an ESCAPING `u8[]` (packed `RawArray<u8>`) slot cannot be opened -- the any-dispatch doesn't know
+   packed arrays, it trapped at run time; attempted and reverted. Rawness is NAMED (user: Array is never a special
+   case); a non-escaping param specialises; readonly alone doesn't make a copy sound.
 2. Consolidation audit step 2: reads vs writes (`emitAssignTarget` vs `case 'member'`/`'index'`).
 3. Found, not fixed: `var` in a `for` initializer is not hoisted to function scope; numeric `let` messages print the
    precise value where tsc says `number`; mixed i32/u32 compares are SIGNED (`i32.lt_s`) -- wrong past 2^31.
@@ -99,8 +102,7 @@ Run from the workspace root with the ABSOLUTE script path (a relative one failed
 
 ## Open, NOT fixed
 
-- **Found 2026-09-22:** `gen.next()` with `N = undefined` demands an argument (checker/lib); `BigInt64Array`'s
-  element type is declared `number`, so 64-bit values round-trip through `f64` and lose precision above 2^53;
+- **Found 2026-09-22:** `gen.next()` with `N = undefined` demands an argument (checker/lib);
   class-NAME triggers remain (`Map` in `ensureAnyEntries`, `Array` in `expandArrayMembers`); `var_decl`'s three
   statement-stamp queries decide representation and must wait for the layer (measured 7 → 15 unsupported).
 - **`c1662ba` has NO regression test** (needs the `Record` shape actually OPEN and the param escaping).
