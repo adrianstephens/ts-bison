@@ -543,10 +543,10 @@ export const property_assignment = Rules<ObjectProperty<any>>(
 	Rule([property_name_quoted, ':', fwd_assignment_expression], 							$ => Field($[0], $[2])),
 	Rule([GET, property_name_computed, '(', ')', '{', function_body, '}'], 					$ => Method('get', $[1], {params: []}, $[5])),
 	Rule([SET, property_name_computed, '(', IDENT, ')', '{', function_body, '}'], 			$ => Method('set', $[1], {params: [{key: $[3]}]}, $[6])),
-	Rule([IDENT], 																			$ => Field($[0], Identifier($[0]))),
+	Rule([IDENT], 																			$ => Field($[0], Common.stampPos(Identifier($[0]), $))),
 	// `{x = 1}` is never valid as a *real* object literal -- accepted anyway, permissively, purely so arrow
 	// parameters can be parsed as a plain object literal and reinterpreted as a pattern (`exprToBindingTarget` below).
-	Rule([IDENT, '=', fwd_assignment_expression], 											$ => Field($[0], Assign<Expr, assignableOps>(Identifier($[0]), $[2]))),
+	Rule([IDENT, '=', fwd_assignment_expression], 											$ => Field($[0], Assign<Expr, assignableOps>(Common.stampPos(Identifier($[0]), $), $[2]))),
 	Rule([property_name_computed, parameter_clause, '{', function_body, '}'], 				$ => Method('method', $[0], $[1], $[3])),
 	Rule(['*', property_name_computed, parameter_clause, '{', function_body, '}'], 			$ => Method('method', $[1], $[2], $[4], ['generator'])),
 	Rule([ASYNC, property_name_computed, parameter_clause, '{', function_body, '}'], 		$ => Method('method', $[1], $[2], $[4], ['async'])),
@@ -680,8 +680,8 @@ export const member_expression = Rules<Expr>(self => [
 	// Dynamic `import(...)`/`import.meta` -- `import` on its own is never a valid expression (only ever followed by `(` or `.meta`),
 	// so these are direct alternatives here rather than going through `primary_expression`.
 	// Reuses the ordinary `Call`/`Member` shapes (with a synthetic `import` identifier as callee/object) instead of a dedicated AST node, so no downstream consumer needs a new case to avoid crashing on it
-	Rule(['import', ()=>arguments_], 							$ => Call(Identifier('import'), $[1])),
-	Rule(['import', '.', 'meta'], 								_ => Member(Identifier('import'), 'meta')),
+	Rule(['import', ()=>arguments_], 							$ => Call(Common.stampPos(Identifier('import'), $), $[1])),
+	Rule(['import', '.', 'meta'], 								$ => Member(Common.stampPos(Identifier('import'), $), 'meta')),
 ]);
 const new_expression = Rules<Expr>(self => [
 	member_expression,
@@ -755,7 +755,7 @@ export const relational_expression	= binaryChain(shift_expression,				['<', '>',
 // `primary_expression`/`member_expression` at all, just gives `relational_expression` its own direct
 // alternative at the same precedence tier `binaryChain` already built the rest of the chain at.
 relational_expression.push(
-	WithPrec(Rule([PRIVATE_NAME, 'in', shift_expression], $ => Binary('in', Identifier($[0]), $[2])), 'relational'),
+	WithPrec(Rule([PRIVATE_NAME, 'in', shift_expression], $ => Binary('in', Common.stampPos(Identifier($[0]), $), $[2])), 'relational'),
 );
 const equality_expression			= binaryChain(relational_expression,		['==', '!=', '===', '!=='], 				'equality');
 const bitwise_and_expression		= binaryChain(equality_expression,			['&'], 										'bitwiseAnd');
@@ -1129,7 +1129,7 @@ export const module_item = Rules(
 	// A bare `import(...)` *statement* (no assignment/await/chaining) specifically at module top level -- a real LALR "missing transition" not a resolvable conflict.
 	// `import(...)` already works everywhere else -- this state alone, sharing its position with this array's own direct `'import' import_declaration` rule above, doesn't merge in those items.
 	// Narrow fix, narrow gap: no further chaining support for a *bare* top-level `import(...)` statement specifically (real code overwhelmingly assigns/awaits/chains it, all of which already work).
-	Rule(['import', ()=>arguments_, ';'],			$ => ({ type: 'expression', expression: Call(Identifier('import'), $[1]) } as const)),
+	Rule(['import', ()=>arguments_, ';'],			$ => ({ type: 'expression', expression: Call(Common.stampPos(Identifier('import'), $), $[1]) } as const)),
 	Rule([decorator_list, EXPORT_KW, export_declaration], $ => {
 		const decl = $[2];
 		return	decl.type === 'export_decl' && decl.declaration.type === 'class_decl' ? { ...decl, declaration: { ...decl.declaration, decorators: $[0] } }
