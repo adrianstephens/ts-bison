@@ -48,7 +48,9 @@ export type WatInstr = Instr | SwitchPlaceholder | ({ op: '__local'} & WatLocal)
 
 // A `switch` whose key names a macro parameter can't be resolved at parse time (the macro body is fully reduced before it's ever stored in ctx.macros, long before any call site picks an argument)
 // -- it's left as this placeholder for expandCall's substInstr to resolve per call, once the parameter is actually bound to a caller-supplied $tag. See the `switch` rule below.
-export interface SwitchArm			{ values: index[]; body: WatInstr[] }
+// `otherwise`: an `(else ...)` arm, taken when no arm lists the tag.
+export interface SwitchArm			{ values: index[]; body: WatInstr[]; otherwise?: boolean }
+export const pickArm = (arms: readonly SwitchArm[], tag: index) => arms.find(a => a.values.includes(tag)) ?? arms.find(a => a.otherwise);
 export interface SwitchPlaceholder	{ op: '__switch'; key: string; arms: SwitchArm[] }
 
 interface Field<T extends string, V> {
@@ -116,10 +118,9 @@ function expandMacro(ctx: ParseCtx, macro: MacroDef, args: WatInstr[][]): WatIns
 				if (!arg || arg.length !== 1 || arg[0].op !== 'local.get' || typeof arg[0].localIndex !== 'string')
 					throw new Error(`switch key '${i.key}' isn't a parameter bound to a bare $tag argument at this call site`);
 				const tag = arg[0].localIndex;
-				for (const arm of i.arms) {
-					if (arm.values.includes(tag))
-						return arm.body.flatMap(substInstr);
-				}
+				const arm = pickArm(i.arms, tag);
+				if (arm)
+					return arm.body.flatMap(substInstr);
 				throw new Error(`switch '${i.key}' -- no arm matches '${tag}'`);
 			}
 			default:
@@ -434,6 +435,7 @@ const instr = Rules<WatInstr[]>(self => {
 	const switch_arm = Rules<SwitchArm>(
 		Rule(['(', id, MaybeList(self), ')'],							$ => ({ values: [$[1]], body: $[2].flat() })),
 		Rule(['(', '(', MaybeList(id), ')', MaybeList(self), ')'],		$ => ({ values: $[2], body: $[4].flat() })),
+		Rule(['(', 'else', MaybeList(self), ')'],						$ => ({ values: [], body: $[2].flat(), otherwise: true })),
 	);
 
 	return [
@@ -514,10 +516,9 @@ const instr = Rules<WatInstr[]>(self => {
 		const tag = ctx.defines.get(key);
 		if (tag === undefined)
 			return [{ op: '__switch', key, arms: $[3] }];
-		for (const arm of $[3]) {
-			if (arm.values.includes(tag))
-				return arm.body;
-		}
+		const arm = pickArm($[3], tag);
+		if (arm)
+			return arm.body;
 		throw new Error(`switch '${key}': no arm matches '${tag}'`);
 	}),
 	];

@@ -1414,6 +1414,23 @@ async function main() {
 	}
 
 	{
+		// A `u8[]` is an `Array<u8>`, stored PACKED (`RawArray<u8>`): a literal is built as that storage, a read widens by the
+		// element's sign, and a `number[]` passed to a parameter that does not escape specializes the callee.
+		const { packedLiteral, numberArrayArg } = await compile(`
+			function sum(a: u8[]): number {
+				let s = 0;
+				for (let i = 0; i < a.length; i++)
+					s += a[i];
+				return s;
+			}
+			export function packedLiteral(): number { return sum([200, 7]); }
+			export function numberArrayArg(): number { const xs: number[] = [3, 4]; return sum(xs); }
+		`);
+		check("packedLiteral() (a u8[] literal is packed bytes)", packedLiteral(), 207);
+		check("numberArrayArg() (a number[] into a non-escaping u8[] param)", numberArrayArg(), 7);
+	}
+
+	{
 		// `String.split` was declared `string | RegExp` in lib.d.ts but only the RegExp half was ever
 		// implemented, so a string separator type-checked and then failed codegen trying to convert the
 		// string to a `RegExp`. The two degenerate cases are the ones worth pinning: an empty separator

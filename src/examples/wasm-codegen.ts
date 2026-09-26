@@ -972,7 +972,7 @@ export function makeAsm(asm: string, defines: Record<string, string | number> | 
 							return false;
 						body.push((I[type] as any)[oper]);
 					} else if (i.op === '__switch' && i.key === '$T') {
-						const arm = i.arms.find(a => a.values.includes(`$${type}`));
+						const arm = WAT.pickArm(i.arms, `$${type}`);
 						if (!arm)
 							return false;
 						if (!process(arm.body))

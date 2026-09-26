@@ -4022,7 +4022,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			let got = emitExpr(e, ctx, want);
 			// A raw array erased into a non-raw slot (`any`, a field, a `??=` default) is boxed first: read back, it is cast to an
 			// `Array` class -- its OWN type's if that adopts this storage, else its context's, else (an array all the same) this storage's.
-			if (W.isArr(got) && !W.isArr(want)) {
+			// A slot that is itself such a class is what the literal was built AS: `coerceValue` boxes straight into it.
+			if (W.isArr(got) && !W.isArr(want) && !(W.isRef(want) && storageKindOf(want) === got.arr)) {
 				const k = got.arr;
 				const owner = (t: Type | undefined) => { const w = t && typeOf(t); return W.isRef(w) && storageKindOf(w) === k ? w : undefined; };
 				const ownT = checkerTypeOf(unwrapAs(e), ctx.scope);
@@ -6462,12 +6463,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const contextForcesAny = !contextualElement || T.isAny(T.resolve(ctx.scope, contextualElement));
 				// An empty literal has no elements for `arrayKindOf` to read and the checker types it `never[]`/`any[]` (always 'ref'): `want`'s kind, else the CONTEXTUAL
 				// element type, which is what its non-empty sibling would infer (`[]` beside `[1,2]` in `number[][]` must be the same `f64` array, not boxed-`any`).
+				// A slot naming its storage is what the literal is built AS (a `u8[]` is packed bytes), whatever its elements' own kind.
 				const kind = wantArr === 'ref' || (W.isAny(want) && contextForcesAny) ? 'ref'
-					: e.elements.length === 0 ? (wantArr ?? (contextualElement && W.elementKind(typeOf(T.resolve(ctx.scope, contextualElement)))) ?? arrayKindOf(e, ctx))
-					: arrayKindOf(e, ctx);
-				if (!kind || kind === 'i16' || kind === 'i8')
+					: wantArr ?? (e.elements.length === 0 ? (contextualElement && W.elementKind(typeOf(T.resolve(ctx.scope, contextualElement)))) ?? arrayKindOf(e, ctx)
+					: arrayKindOf(e, ctx));
+				if (!kind)
 					throw 'array literals are only supported for number[]/boolean[]/T[]';
-				emitArrayElements(e.elements, ctx, kind === 'ref' ? W.REF_ANY_NULLABLE : kind, kind, types.array(kind), contextualElement);
+				// A packed element is pushed as the `i32` it is stored from.
+				emitArrayElements(e.elements, ctx, kind === 'ref' ? W.REF_ANY_NULLABLE : kind === 'i8' || kind === 'i16' ? 'i32' : kind, kind, types.array(kind), contextualElement);
 				return W.ARRAY[kind];
 			}
 
@@ -9198,9 +9201,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				if (m) {
 					defines[p.name] = m;
 				} else {
+					// A reference argument's tag is `ref`: a `(switch $T ...)` over it then takes its `(else ...)` arm.
 					const w = typeOf(typeArgs[i]);
-					if (typeof w === 'string')
-						defines[p.name] = w;
+					defines[p.name] = typeof w === 'string' ? w : 'ref';
 				}
 			});
 		}

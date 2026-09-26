@@ -11,7 +11,8 @@ export class RawArray<T> {
 	[i: number]: T;
 
 	get length(): u32			{ return __asm<[], u32>('array.len')(); }
-	__get(i: i32): T			{ return __asm<[i32], T>('array.get $this')(i); }
+	// A packed element (`u8`, `i16`) is read widened, by its own sign.
+	__get(i: i32): T			{ return __asm<[i32], T>(`(switch $T (($u8 $u16) array.get_u $this) (($i8 $i16) array.get_s $this) (else array.get $this))`)(i); }
 	__set(i: i32, v: T): void	{ return __asm<[i32, T], void>('array.set $this')(i, v); }
 
 	// `$this` IS the array type here, so these need no `TYPEINDEX`, and the operand order a receiver
