@@ -749,6 +749,15 @@ interface AssignTarget { wtype: W.Type; old?: number; write(tee: boolean): void 
 
 
 
+// An overloaded function is called only through its signatures, so an implementation whose return the checker inferred returns what
+// they do (`Rule(...)`'s `{rhs, action}` is a `Rule<T>`) -- not a shape of its own, whose struct depended on what was compiled first.
+function overloadedReturn(fn: TS.CallSig, checked: Type | undefined): Type | undefined {
+	if (!fn.inferredReturn || checked?.type !== 'object')
+		return undefined;
+	const returns = checked.members.flatMap(m => m.type === 'call' ? [m.returnType ?? T.VOID] : []);
+	return returns.length > 1 && returns.length === checked.members.length ? T.combineTypes(returns) : undefined;
+}
+
 // A top-level `const f = (...) => ...` is never reassigned, so it is a `function_decl` (`functionDeclByName`); `promotedConsts` keeps `__toplevel` from also building it.
 // Not when the const is annotated: its callers see the annotation (optional parameters, overloads), not the arrow.
 function arrowOrFunctionToDecl(name: string, e: JS.Arrow<Type> | JS.FunctionExpr<Type>): FunctionDecl {
@@ -5368,7 +5377,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// known target type even though the caller's declared signature names the exact shape. An explicit annotation is safe too (the checker verified assignability,
 		// so the physical wtypes are equivalent, upcast is free); a later, genuinely different but compatible use of the same closure value still hits `coerceTop`'s wrapper.
 		const wantSig	= W.isClosure(want) ? closureSigOf(want) : undefined;
-		const result	= wantSig?.result ?? (e.returnType ? typeOf(e.returnType) : 'void');
+		const overloaded	= e.name ? overloadedReturn(e, (e as { scope?: Scope }).scope?.value(e.name)) : undefined;
+		const result	= wantSig?.result ?? (overloaded ? typeOf(overloaded) : e.returnType ? typeOf(e.returnType) : 'void');
 		if (!result)
 			throw 'closure has an unsupported return type';
 
@@ -5484,7 +5494,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// class in the program and shape matching then refuses to guess. One the checker only INFERRED yields to the caller's context,
 		// which is what reads the value: `rules<F | H>(rule(x => ({ type: 'f', ... })))` builds an `F`, not its own `{type; n}`.
 		const contextReturn	= fnContext?.type === 'function' ? fnContext.returnType : undefined;
-		const returnContext	= e.inferredReturn ? contextReturn ?? e.returnType : e.returnType ?? contextReturn;
+		const returnContext	= overloaded ?? (e.inferredReturn ? contextReturn ?? e.returnType : e.returnType ?? contextReturn);
 		const { funcTypeIndex, structTypeIndex } = ensureClosureType(sig);
 		const { funcIndex, typeIndex }	= types.funcAt(funcTypeIndex);
 		const info: FuncInfo = { ...sig, funcIndex, typeIndex };
@@ -8135,7 +8145,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const moduleScope = moduleScopeOf(homeModule);
 			const checkedType = moduleScope?.value(realName) ?? global.value(realName);
 			const inferredReturnType = !decl.returnType && checkedType?.type === 'function' ? checkedType.returnType : undefined;
-			const result = decl.returnType ? typeOf(decl.returnType)
+			const overloaded = overloadedReturn(decl, checkedType);
+			const result = overloaded ? typeOf(overloaded)
+				: decl.returnType ? typeOf(decl.returnType)
 				: inferredReturnType ? typeOf(inferredReturnType)
 				: 'void';
 			if (!result)
@@ -8155,7 +8167,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const info: FuncInfo = {params: params.map(r => r.wtype), result, funcIndex, typeIndex, defaults: defaultsWithImplicitUndefined(decl.params), resolvedParams: params, hasRest: !!decl.rest?.typeAnnotation};
 			funcs.set(homeKey(homeModule, name), info);
 			worklist.push(W.withCatchAt(() => {
-				const ctx	= new FunctionContext(name, new Scope(homeScope ?? libGlobal), plainReturn(result, decl.returnType as Type | undefined), undefined, homeModule);
+				const ctx	= new FunctionContext(name, new Scope(homeScope ?? libGlobal), plainReturn(result, overloaded ?? decl.returnType as Type | undefined), undefined, homeModule);
 				ctx.ownBody = decl.body!;
 				ctx.declareParams(params).forEach(st => emitStmt(st, ctx));
 				hoistVars(decl.body!, params, ctx);

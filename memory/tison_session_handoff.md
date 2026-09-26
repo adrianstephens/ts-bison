@@ -81,10 +81,10 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`
    (`541f9c3`, 133 decls); `noteTypes` opened an ARRAY type on differing element SKETCH, now on differing element STORAGE
    (`rawElemKind`) -- `Rules<any>` was opened against `any[]`, both `anyref` arrays (ts-parser.ts, 23 decls).
-   **Still open:** js-parser.ts (13 decls): `cannot convert ref:{rhs;action}` (the `Rule(...)` implementation's literal)
-   `to ref:Rule<any>` in `OneOf`'s `names.map(name => Rule([name]))` closure return. Not reproducible in a small program --
-   whole-program state; 7589a98 also STOPPED opening ~20 shapes the parent opened (ClassDecl, Module, TemplatePart...).
-   Probe: `assistant/probe-decl.ts assistant/selfhost-snapshot/tison/src/examples/TS/js-parser.ts ObjectPattern`.
+   Fixed too (js-parser.ts, 13 decls): an OVERLOADED function's implementation with an inferred return built its literal as a
+   shape of its own, matched to the declared interface (`Rule<any>`) only if that class happened to be registered already --
+   compile ORDER decided it. `overloadedReturn`: such an implementation returns, and builds, its signatures' return type
+   (compileFunc and emitClosureLiteral). `probe-decl.ts` has `WAT=<regex>` to print matching functions.
 3. Found, not fixed: numeric `let` messages print the precise value where tsc says `number`.
    DONE: `var` is function-scoped. Checker: a `var` binds in `scope.varScope()` (a `checkBlock` body -- function, program,
    static block -- or a namespace body; nested blocks use `checkNestedBlock`); `hoistVar`'s `home` binds, its `scope`
