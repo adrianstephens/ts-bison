@@ -2577,12 +2577,12 @@ function matchInfer(pattern: Type, actual: Type, scope: Scope, out: Map<string, 
 			const expanded = resolve(scope, pattern, depth - 1);
 			if (expanded.type !== 'ref' || expanded.name !== pattern.name)
 				return matchInfer(expanded, actual, scope, out, depth - 1);
-			// A resolved primitive (`string`, `number`, &c) can never structurally match a generic ref pattern
+			// A resolved primitive (`string`, a literal `'k'`, a range) can never structurally match a generic ref pattern
 			// like `PromiseLike<infer R>` -- no type arguments, no generic shape -- so this is a confident `false`,
 			// not the usual "differently-named, could still be an unresolved match" `undefined`. A function type is the
 			// same answer for the same reason: it has no keyed members, and a class ref (kept nominal by `resolve`, so it
 			// never expanded above) is not something a function value is an instance of.
-			return isPrimitive(a) || a.type === 'function' || a.type === 'constructor' ? false : undefined;
+			return isPrimitive(a) || a.type === 'literal' || a.type === 'range' || a.type === 'function' || a.type === 'constructor' ? false : undefined;
 		}
 		return pattern.typeArgs.length === named.typeArgs!.length
 			&& pattern.typeArgs.every((p, i) => matchInfer(p, named.typeArgs![i], scope, out, depth - 1) !== false)
@@ -2669,7 +2669,9 @@ function matchInfer(pattern: Type, actual: Type, scope: Scope, out: Map<string, 
 		// `a` may be a plain object/intersection with call/construct signature *members* (`{new(...): infer R}`
 		// matched structurally), or itself a bare `constructor`/`function` value (e.g. a class reference used as
 		// a spec entry) -- semantically the same thing for matching purposes, so both are checked below.
-		const aMembers = a.type === 'object' ? a.members : a.type === 'intersection' ? a.types.flatMap(x => x.type === 'object' ? x.members : []) : undefined;
+		// A class ref stays nominal through `resolve`; its instance members are what a structural pattern is matched against.
+		const shaped	= a.type === 'ref' && isClassRef(a, scope) ? resolveMembers(a, scope) : a;
+		const aMembers	= shaped.type === 'object' ? shaped.members : shaped.type === 'intersection' ? shaped.types.flatMap(x => x.type === 'object' ? x.members : []) : undefined;
 		for (const m of pattern.members) {
 			// `new(...): infer R` / `(...): infer R` -- a call/construct signature, not a keyed property: matched
 			// against `a`'s own signature of the same kind, if it has one (a plain data-spec object never does,
@@ -2687,18 +2689,22 @@ function matchInfer(pattern: Type, actual: Type, scope: Scope, out: Map<string, 
 					return false;
 				continue;
 			}
-			if (m.type !== 'property' || typeof m.key !== 'string' || !containsKind(m.typeAnnotation, 'infer'))
+			if ((m.type !== 'property' && m.type !== 'method') || typeof m.key !== 'string')
 				continue;
-			// A function/constructor type HAS no keyed members, so a required property is a confident miss -- same answer the
-			// absent-property case below gives. Anything else isn't a shape this can look a property up in at all.
-			if (!aMembers)
+			// A method is its function type, as `lookupMember` gives it; a required member the actual lacks is a confident miss, `infer` or not.
+			const want	= m.type === 'property' ? m.typeAnnotation : TS.FunctionType({ params: m.params, rest: m.rest, returnType: m.returnType ?? ANY, typeParams: m.typeParams });
+			const infers	= containsKind(want, 'infer');
+			// A function/constructor type HAS no keyed members, so a required property is a confident miss; a primitive has its boxed interface's.
+			if (!aMembers && !(isPrimitive(a) || a.type === 'literal' || a.type === 'range')) {
+				if (!infers)
+					continue;
 				return a.type === 'function' || a.type === 'constructor' ? (hasMod(m, 'optional') ? undefined : false) : undefined;
-			// `lookupMember` gets its own fresh budget, not `matchInfer`'s remaining `depth` -- unrelated recursions, same
-			// reasoning as `lookupMember`'s own `resolve()` call and `isAssignable`'s per-member `lookupMember` call.
-			const t = lookupMember(a, m.key, scope);
+			}
+			// `lookupMember` gets its own fresh budget, not `matchInfer`'s remaining `depth` -- unrelated recursions.
+			const t = lookupMember(a.type === 'literal' || a.type === 'range' ? widenLiterals(a, false, true) : a, m.key, scope);
 			if (!t)
 				return hasMod(m, 'optional') ? undefined : false;
-			if (matchInfer(m.typeAnnotation, t, scope, out, depth - 1) === false)
+			if (infers && matchInfer(want, t, scope, out, depth - 1) === false)
 				return false;
 		}
 		return true;
