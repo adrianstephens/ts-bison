@@ -127,8 +127,11 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    over the old value held by name, typed as the assignment -- the checker types `x += a` as the stepped range; `s += 1` on a
    string and `**=` on any target now work; +0.4% WAT from the held value's set/get). NOT done: the binary case's own ladder
    (typeof test, &&/||, ??, string concat, bigint native, owner method/`compare`, numeric inline) and the object literal
-   (~265 lines). Found: a small bigint held as a machine int meeting `BigInt.add` fails (`s = s + 1n`, `cannot convert
-   arr:i32 to i32`) -- the limb result cannot narrow back into the int slot.
+   (~265 lines). Found: a small bigint held as a machine int meeting `BigInt.add` fails (`let s = 1n; s = s + 1n`, `cannot convert
+   arr:i32 to i32`). Traced: the stamps are exact (`s + 1n :: 2n`), the local IS an `i32`, but `wtypeOf(s)` answers the limb
+   array -- for an identifier it reads the scope's type, not the local's own wtype -- so `bigintNative` declines. Root: make an
+   identifier's physical type its local's wtype (check what else reads `physicalTypeOf`). Also: a bigint LITERAL type (`2n`)
+   gets no machine representation in `wasmTypeOf`, unlike a number literal and a bigint range.
    `assistant/callstamp-probe.ts '<src>'` prints a snippet's stamps (sig, origin, type args).
    **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`
    (`541f9c3`, 133 decls); `noteTypes` opened an ARRAY type on differing element SKETCH, now on differing element STORAGE
