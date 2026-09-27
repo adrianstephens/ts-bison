@@ -85,7 +85,7 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    checker resolves what codegen compiles): `544b0d8` typed-array values are `typeof TypedArray<u8>` etc. in typedarray.ts's
    `declare global` (TS instantiation expressions + `declare global` in a global-space block are checker features now; a
    MODULE's `declare global` is still ignored -- hoisting it locally shadowed a global it must merge with, +2 corpus FPs).
-   Backend (this commit): a call site is `CallSite` = the source node, or bare args for a call codegen makes itself;
+   Backend `416cc54`: a call site is `CallSite` = the source node, or bare args for a call codegen makes itself;
    `resolvedCall` resolves the latter as the same call on a receiver typed as the implementation (`$receiver` in a child scope),
    and `Number(x)`/`BigInt(x)`/`String(x)` (codegen LOWERS a call on a class to its constructor) as `new` on the class.
    `implementationOf` = the one body, or the one `sig.origin` names (`namedBody`, through `templateOf` for a generic
@@ -97,6 +97,21 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    rule(b))` instantiates each inner call at its own callback (was the outer union), a callback annotated `[string, Node]`
    is not `readonly`; an alias expanded to its object type (`Pair`) is the same type (checker cosmetics, not fixed). WAT
    +71 lines (+0.03%): two tests compile one more instance each, for those two decisions.
+   Survey after `416cc54`: 132 decls REGRESSED, all one cause -- a stamp is taken when a closure is first checked, and a
+   `let`/`const` declared LATER in its block was unbound (`any`) there. `2491c21`: `hoist` binds each lazily
+   (`Scope.addLazyValue`, typed by `hoistVar` into a throwaway scope on first read); speculative walks (`trying`) stamp no
+   scope either. `134ae8c`: an implementation's type args (a lib.d.ts declaration compiled from lib/*.ts) come from a plain
+   structural match of declared types, not value inference (which reads `u8` as `number`). Then: an assignment's value is
+   contextually typed by the target's DECLARED type (TS never narrows a target); +2 corpus "false positives" are TRUE errors
+   tsc reports too -- excessPropertyCheckWithUnions.ts has no `.errors.txt` in the checkout, so the corpus calls it tsc-clean.
+   **Open, the user's call:** TS's inference PRIORITY (a callback's return outranks the destination) needs `settleFromReturn`
+   deleted, which breaks the towasm test "an arrow's inferred return yields to its caller's context": codegen builds
+   `rule(x => ({ type: 'h', s }))` as the shape the checker infers, not the `F | H` its caller reads -- flow-directed literal
+   layout, which the user deferred. The 56 `'get'` survey rows PREDATE this work (in the `db83cf8` run): `ownerOf(WAT)` on a
+   namespace receiver (`WAT.parseAsmBody(...)` in `makeAsm`) builds the namespace's object shape, and an export typed
+   `TypeT<any>` (@isopodlabs/binary) has a `get` field that is an intersection of two function types, with no representation.
+   Found, not fixed: a `CM<number>` (a union of generic interfaces) passed to a `CM<any>` parameter traps -- the two unions'
+   member structs differ (`A<number>` vs `A<any>`); no call resolution involved.
    **Next: step 3**, a `resolveCallee` classifier for `case 'call'` (~230 lines + ~400 in helpers), as `resolvePlace` did.
    `assistant/callstamp-probe.ts '<src>'` prints a snippet's stamps (sig, origin, type args).
    **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`

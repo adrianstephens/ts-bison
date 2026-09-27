@@ -2545,7 +2545,9 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// stripped because they defeat inference against a `C<...>`-shaped return without adding
 				// anything: an `undefined` right side doesn't need a contextual type, and the assignability
 				// check below still judges against the full declared `lt`.
-				const rt = recurse(e.value, e.target.type === 'array' || e.target.type === 'object' ? undefined : T.nonNullable(lt, scope));
+				// An assignment target is never narrowed: its context is what it may hold, not what it holds now.
+				const target = e.target.type === 'identifier' ? scope.declared(e.target.name) ?? lt : lt;
+				const rt = recurse(e.value, e.target.type === 'array' || e.target.type === 'object' ? undefined : T.nonNullable(target, scope));
 				const compound = e.operator && !LOGICAL_OPS.has(e.operator) ? arithmetic(e.operator, before, rt, scope) : undefined;
 				// Assignments are judged against the declaration-site type, not any active narrowing -- a dotted target goes through
 				// `lookupMember` on the object's own type, not `typeOf` (which would consult the narrowings map instead).
