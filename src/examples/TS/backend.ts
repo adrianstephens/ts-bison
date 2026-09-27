@@ -1174,6 +1174,11 @@ function namedBody<M>(bodies: M[], checked: CheckedCall | undefined, label: stri
 	return body;
 }
 
+function importedFunction(imports: Map<string, Map<string, { module: string; name: string }>>, decls: Map<string, FunctionDecl>, name: string, home: string) {
+	const imported = imports.get(home)?.get(name);
+	return imported && decls.has(homeKey(imported.module, imported.name)) ? imported : undefined;
+}
+
 const ctorsOf = (cls: TS.Class) => (cls.body as TS.ClassMember[]).filter((m): m is MethodMember => m.type === 'method' && m.key === 'constructor' && !!m.body);
 
 function collectOpenShapes(
@@ -1223,11 +1228,6 @@ function collectOpenShapes(
 			: u.type === 'assign' && !u.operator && readsOpenIn(u.value, scope);
 	};
 	const open = (id: Slot | undefined, slot: Type, scope: Scope) => id ? openSlots.add(id) : openShapes.add(openKey(slot, scope));
-
-	function importedFunction(name: string, homeModule: string) {
-		const imported = namedImportsByModule.get(homeModule)?.get(name);
-		return imported && functionDeclByName.has(homeKey(imported.module, imported.name)) ? imported : undefined;
-	}
 
 	// A declared slot meeting a VALUE: an object/array literal is built AT the slot and has no layout of its own yet, so only what it holds can widen anything -- hence the descent.
 	// `erased`: an array ELEMENT slot does not survive to the literal's emit site -- `Array<T>` collapses `T` to `any` -- so the literal builds its own shape, and only then can it widen anything.
@@ -1360,7 +1360,7 @@ function collectOpenShapes(
 			escaping.set(c, new Set(c.params.flatMap(p => T.isParamProperty(p) && typeof p.key === 'string' ? [p.key] : [])));
 		const decls: Callable[] = [...[...new Set(functionDeclByName.values())].filter(d => d.body), ...ctors];
 		const calleeOf	= (callee: Expr, home: string) => callee.type === 'identifier'
-			? functionDeclByName.get(homeKey(home, callee.name)) ?? (imp => imp && functionDeclByName.get(homeKey(imp.module, imp.name)))(importedFunction(callee.name, home))
+			? functionDeclByName.get(homeKey(home, callee.name)) ?? (imp => imp && functionDeclByName.get(homeKey(imp.module, imp.name)))(importedFunction(namedImportsByModule, functionDeclByName, callee.name, home))
 			: undefined;
 		for (let changed = true; changed; ) {
 			changed = false;
@@ -4702,8 +4702,229 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 
-	// `call` is the call of `name` itself, or only arguments where codegen makes the call (then never of a generic function). `homeModule`
-	// names the module whose `functionDeclByName` bucket an unqualified `name` resolves against (a `NS.foo(...)` call site passes the target).
+	type CallRecv	= { expr: Expr; optional: boolean };
+	type Callee		=
+		| { kind: 'asm'; asm: Expr & { type: 'call' } }
+		| { kind: 'callMethod'; fn: Expr }
+		| { kind: 'self'; name: string }
+		| { kind: 'function'; name: string; home: string }
+		| { kind: 'construct'; cls: ClassInfo; label: string; lowered: boolean }
+		| { kind: 'intrinsic'; which: string; call: Expr & { type: 'call' } }
+		| { kind: 'builtin'; name: string }
+		| { kind: 'static'; owner: ClassInfo; name: string }
+		| { kind: 'method'; owner: ClassInfo; name: string; recv: CallRecv; bypassVirtual?: boolean }
+		| { kind: 'union'; owners: ClassInfo[]; name: string; recv: CallRecv }
+		| { kind: 'dynamic'; name: string; recv: CallRecv }
+		| { kind: 'closure'; wtype: W.ClosureType; optional: boolean }
+		| { kind: 'anyValue' };
+
+	function classifyCall(e: CallNode, ctx: FunctionContext, want?: W.Type): Callee {
+		const callee = e.callee;
+		if (e.type === 'new') {
+			// A plain identifier naming a lib class (`Map`) has no `Scope.decl` for `classRefTarget` to follow.
+			const target	= classRefTarget(callee, ctx.scope) ?? (callee.type === 'identifier' ? { name: callee.name, scope: ctx.scope } : undefined);
+			const cls		= target && ensureClass(target.name, newTypeArgs(target.name, e.typeArgs, e, ctx, want), target.scope);
+			if (!cls)
+				throw `'new' is only supported for a known class`;
+			return { kind: 'construct', cls, label: target.name, lowered: false };
+		}
+		if (callee.type === 'call' && isAsm(callee))
+			return { kind: 'asm', asm: callee };
+		if (callee.type === 'member' && callee.property === 'call' && !callee.optional && isFunctionTyped(callee.object, ctx))
+			return { kind: 'callMethod', fn: callee.object };
+		if (callee.type === 'identifier') {
+			if (ctx.selfCall && ctx.name === callee.name)
+				return { kind: 'self', name: callee.name };
+			const named = namedCallee(callee.name, e, ctx);
+			if (named)
+				return named;
+		}
+		if (callee.type === 'member' && callee.object.type === 'identifier') {
+			// `functionDeclByName`, not `resolveDecl`: an unrelated same-named `LIB_DECL_MAP` global must never answer for a namespace member.
+			const nsDecl	= ctx.scope.namespace(callee.object.name)?.decl(callee.property);
+			const home		= nsDecl && stmtHomeModule.get(nsDecl);
+			if (home !== undefined && functionDeclByName.has(homeKey(home, callee.property)))
+				return { kind: 'function', name: callee.property, home };
+		}
+		if (callee.type === 'member' && !ctx.isNamespaceValue(callee)) {
+			const { object: obj, property: name } = callee;
+			const optional = isOptionalChainLink(callee);
+			if (optional) {
+				const w = wtypeOf(obj, ctx);
+				if (!w || typeof w === 'string')
+					throw `'a?.${name}(...)' needs an object-typed value on its left`;
+			} else if (obj.type === 'super') {
+				// Never virtual: the ancestor's own implementation, however far up it is declared.
+				const superClass = (ctx.owner && 'fields' in ctx.owner ? ctx.owner as ClassInfo : undefined)?.superClass;
+				if (!superClass)
+					throw `'super.${name}(...)' has no superclass to resolve against`;
+				return { kind: 'method', owner: superClass, name, recv: { expr: { type: 'this' }, optional }, bypassVirtual: true };
+			} else if (obj.type === 'identifier') {
+				const intrinsic = objectIntrinsic(e);
+				if (intrinsic)
+					return { kind: 'intrinsic', which: intrinsic, call: e };
+				const owner = namespaceOwner(obj.name, ctx);
+				if (owner)
+					return { kind: 'static', owner, name };
+				if (builtins.has(`${obj.name}.${name}`))
+					return { kind: 'builtin', name: `${obj.name}.${name}` };
+			}
+			const recv	= { expr: obj, optional };
+			const owner	= ownerOf(obj, ctx);
+			if (owner)
+				return { kind: 'method', owner, name, recv };
+			const owners = unionMethodOwners(obj, name, e.arguments, ctx);
+			if (owners)
+				return { kind: 'union', owners, name, recv };
+			if (dispatchesAsAny(obj, e.arguments, ctx))
+				return { kind: 'dynamic', name, recv };
+			throw `unknown method '${name}' (its receiver's type: '${T.typeKey(ctx.narrowedTypeOf(obj)).slice(0, 160)}')`;
+		}
+		// A local's own slot, not its checker type rebuilt: an unannotated parameter with a default has no representation of its own.
+		const physical	= callee.type === 'identifier' && ctx.resolvesName(callee.name) ? ctx.resolvedWtype(callee.name) : wtypeOf(callee, ctx);
+		const narrowed	= !W.isClosure(physical) && isFunctionTyped(callee, ctx) ? typeOf(ctx.narrowedTypeOf(callee)) : undefined;
+		const closure	= W.isClosure(physical) ? physical : W.isClosure(narrowed) ? narrowed : undefined;
+		if (closure)
+			return { kind: 'closure', wtype: closure, optional: !!e.optional };
+		if ((T.isAny(ctx.narrowedTypeOf(callee)) || physicallyAny(callee, ctx)) && !e.arguments.some(a => a.type === 'spread'))
+			return { kind: 'anyValue' };
+		throw 'only direct calls to named functions, methods, or Math intrinsics are supported';
+	}
+
+	function namedCallee(name: string, e: CallNode, ctx: FunctionContext): Callee | undefined {
+		const home = ctx.homeModule;
+		const declared = functionDeclByName.has(homeKey(home, name)), imported = importedFunction(namedImportsByModule, functionDeclByName, name, home);
+		if (ctx.resolvesName(name) || isModuleValue(name, ctx) || (!declared && !imported && W.isClosure(lazyGlobalFor(name, ctx)?.wrapper.result)))
+			return undefined;
+		if (builtins.has(name) || moduleAsmBuiltins.has(homeKey(home, name)) || declared || funcs.has(name))
+			return { kind: 'function', name, home };
+		if (imported)
+			return { kind: 'function', name: imported.name, home: imported.module };
+		// A class is callable: its constructor is the conversion (`String(x)`).
+		const cls = ensureClass(name, e.typeArgs, ctx.scope);
+		return cls ? { kind: 'construct', cls, label: name, lowered: true } : { kind: 'function', name, home };
+	}
+
+	function emitCallee(c: Callee, e: CallNode, ctx: FunctionContext, want?: W.Type, callContext?: Type): W.Type {
+		switch (c.kind) {
+			case 'asm': {
+				if (e.arguments.some(a => a.type === 'spread'))
+					throw 'inline asm does not support spread call arguments';
+				const owner = ctx.owner;
+				try {
+					const builtin = makeAsm(c.asm, { typeOf }, owner?.typeIndex ? { this: owner?.typeIndex } : {});
+					return emitInline('<inline>', builtin(e.arguments.map(a => operandInfo(a, ctx)), ctx), e.arguments, ctx);
+				} catch (err) {
+					throw `inline asm failed to resolve ${err}`;
+				}
+			}
+			case 'callMethod':
+				return emitFunctionCallMethod(c.fn, e.arguments, ctx, want);
+			case 'self': {
+				const { funcIndex, params, result, hasRest } = ctx.selfCall!;
+				ctx.emit(I.local.get(ctx.closureEnv!.envLocal.index));
+				emitCallArgs(c.name, params, undefined, !!hasRest, e.arguments, ctx);
+				ctx.emit(I.call(funcIndex));
+				return result;
+			}
+			case 'function':
+				return emitCall(c.name, e, ctx, callContext ?? (() => checkerTypeOf(e, ctx.scope)), c.home);
+			case 'construct': {
+				const ctor = ensureCtor(c.cls, c.lowered ? e.arguments : e, ctx);
+				emitCallArgs(`${c.label}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, e.arguments, ctx, ctor.resolvedParams);
+				ctx.emit(I.call(ctor.funcIndex));
+				return c.cls.thisWtype!;
+			}
+			case 'intrinsic':
+				return c.which === 'defineProperty' ? emitObjectDefineProperty(e.arguments, ctx)
+					: c.which === 'assign' ? emitObjectAssign(c.call, ctx)
+					// SameValue, decided at run time by typed lib code: an operand is often a boxed union value.
+					: c.which === 'is' ? emitCall('__towasm_same_value', e.arguments, ctx)
+					: emitObjectEntries(e.arguments, ctx, c.which as 'entries' | 'keys' | 'values');
+			case 'builtin':
+				return emitCall(c.name, e.arguments, ctx);
+			case 'static':
+				return emitMethodCall(c.owner, c.name, e, ctx);
+			case 'method':
+			case 'union':
+			case 'dynamic': {
+				const recv = c.recv.expr;
+				if (c.recv.optional) {
+					const w = wtypeOf(e, ctx);
+					const [held, result] = c.kind === 'method'
+						? [c.owner.thisWtype && typeof c.owner.thisWtype !== 'string' ? c.owner.thisWtype : wtypeOf(recv, ctx)!, methodSig(c.owner, c.name, ctx)?.result]
+						: [W.REF_ANY, c.kind === 'union' ? w ?? want ?? W.REF_ANY : w && w !== 'void' ? w : W.REF_ANY];
+					if (!result)
+						throw `'a?.${c.name}(...)' is not supported -- only a plain user-defined method (not a 'Math'/prelude intrinsic) can be guarded by '?.' in this pass`;
+					return emitGuardedCall(recv, held, result, want, push => emitReceiverCall(c, e, ctx, push, result === 'void' ? result : types.nullable(result)), ctx);
+				}
+				// A method that reassigns `this` writes its updated receiver back to where it came from, an lvalue.
+				if (c.kind === 'method' && !c.bypassVirtual && ensureMethod(c.owner, c.name, e, ctx)?.reassignsThis)
+					return ctx.inScope((): W.Type => {
+						const target = emitAssignTarget(recv, ctx, 'keep');
+						coerceTop(target.wtype, ctx, c.owner.thisWtype!);
+						const result = emitMethodCall(c.owner, c.name, e, ctx);
+						target.write(false);
+						return result;
+					});
+				return emitReceiverCall(c, e, ctx, w => emitAs(recv, ctx, w), c.kind === 'union' ? wtypeOf(e, ctx) ?? want ?? W.REF_ANY : want ?? W.REF_ANY);
+			}
+			case 'closure': {
+				const call = () => emitClosureCall(c.wtype, sourceArgs('<closure>', c.wtype, e.arguments, ctx), ctx);
+				if (!c.optional || !c.wtype.nullable) {
+					emitAs(e.callee, ctx, c.wtype);
+					return call();
+				}
+				return emitGuardedCall(e.callee, c.wtype, closureSigOf(c.wtype).result, want, push => (push(c.wtype), call()), ctx);
+			}
+			case 'anyValue': {
+				emitAs(e.callee, ctx, W.REF_ANY);
+				const info = ensureAnyCallDispatch(emitDynamicArgs(e.arguments, ctx), want ?? W.REF_ANY);
+				ctx.emit(I.call(info.funcIndex));
+				return info.result;
+			}
+		}
+	}
+
+	// A union's members are dispatched inline, since the arguments are expressions here: re-emitted per arm, evaluated once.
+	function emitReceiverCall(c: Callee & { kind: 'method' | 'union' | 'dynamic' }, e: CallNode, ctx: FunctionContext, push: (w: W.Type) => void, result: W.Type): W.Type {
+		if (c.kind === 'method') {
+			push(c.owner.thisWtype!);
+			return emitMethodCall(c.owner, c.name, e, ctx, c.bypassVirtual);
+		}
+		if (c.kind === 'union') {
+			const recv = ctx.declareLocal(`$udisp$${ctx.tempCounter++}`, W.REF_ANY_NULLABLE);
+			push(W.REF_ANY_NULLABLE);
+			ctx.emit(I.local.set(recv.index));
+			emitTypeCascade(ctx, recv.index, c.owners.map(m => ({ heap: m.typeIndex, emit: () => coerceTop(emitMethodCall(m, c.name, e, ctx), ctx, result) })), trap(ctx), result);
+			return result;
+		}
+		push(W.REF_ANY);
+		const info = ensureAnyDispatch(c.name, emitDynamicArgs(e.arguments, ctx), e.arguments.map(a => ctx.narrowedTypeOf(a)), result, ctx);
+		ctx.emit(I.call(info.funcIndex));
+		return info.result;
+	}
+
+	// As a statement, a `?.` call builds no `undefined` for its skipped arm.
+	function emitGuardedCall(recv: Expr, recvWtype: W.Type, result: W.Type, want: W.Type | undefined, call: (push: (w: W.Type) => void) => W.Type, ctx: FunctionContext): W.Type {
+		const held = types.nullable(recvWtype);
+		const push = (local: number) => (w: W.Type) => ctx.emit(I.local.get(local), ...W.typeEq(w, held) ? [] : [I.ref.as_non_null]);
+		emitAs(recv, ctx, held);
+		if (want === 'void') {
+			const local = ctx.declareLocal(`$optcall$${ctx.tempCounter++}`, held);
+			ctx.emit(I.local.tee(local.index), I.ref.is_null, I.i32.eqz);
+			ctx.emitIf(undefined, () => {
+				if (call(push(local.index)) !== 'void')
+					ctx.emit(I.drop);
+			});
+			return 'void';
+		}
+		if (result === 'void')
+			throw `a '?.' call whose callee returns 'void' can't become 'void | undefined'`;
+		const resultWtype = types.nullable(result);
+		return ctx.emitOptionalAccess(held, resultWtype, toValType, local => coerceTop(call(push(local)), ctx, resultWtype));
+	}
+
 	function emitCall(name: string, call: CallSite, ctx: FunctionContext, expected?: Expected, homeModule: string = ctx.homeModule): W.Type {
 		const args = argsOf(call);
 		let decl;
@@ -4721,22 +4942,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		} else {
 			decl = functionDeclByName.get(homeKey(homeModule, name));
 			// A pre-seeded host import (`LIB_HOST_IMPORTS`) has no `FunctionDecl` to compile a body from -- a missing `decl` is only a real error when `funcs` doesn't already know the name either.
-			if (!decl && !funcs.has(name)) {
-				// A plain `import { foo }` binding: retried in the declaring module, as a namespace-qualified call is.
-				const imported = importedFunction(name, homeModule);
-				if (imported)
-					return emitCall(imported.name, call, ctx, expected, imported.module);
-				// `C(...)` on a class calls its constructor, which is the conversion (`String`'s is `return s.toString()`); explicit type arguments pick
-				// the instantiation as `new C<T>()`'s do. Constructing is codegen's own lowering, so it is resolved as a `new` on the class.
-				const cls = ensureClass(name, typeArgsOf(call), ctx.scope);
-				if (cls) {
-					const ctor = ensureCtor(cls, args, ctx);
-					emitCallArgs(`${name}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, args, ctx, ctor.resolvedParams);
-					ctx.emit(I.call(ctor.funcIndex));
-					return cls.thisWtype!;
-				}
-				throw `call to unknown function '${name}'`;
-			}
 		}
 
 		// A pre-seeded host import (`LIB_HOST_IMPORTS`) has no `FunctionDecl` and belongs to no module, so it is registered
@@ -6926,26 +7131,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				return wtype;
 			}
 
-			case 'new': {
-				// `new ArrayBuffer(n)`/`Uint8Array`/etc: real views over a GC byte buffer, resolved through the generic `ensureClass`/`ensureCtor` dispatch below like any
-				// other class -- including the array-literal form (`new Uint8Array([1, 2, 3])`), an ordinary call against the `constructor(elements: number[])` overload
-				// (`lib/typedarray.ts`), same as a real `number[]` variable would be.
-				// `ctx.scope` (not `global`): a non-entry function's own compiled body now roots its scope at its OWN declaring module (see `compileFunc`'s `homeScope`),
-				// so a class declared in the SAME file as the function being compiled resolves here even when the entry module itself never imports that class by name.
-				// `classRefTarget` additionally covers `new T.Scope(...)` and a local alias to either; a plain identifier naming a lib class (`Set`, `Map` -- no
-				// `Scope.decl` of its own) falls through to the unqualified lookup it always used.
-				const target = classRefTarget(e.callee, ctx.scope)
-					?? (e.callee.type === 'identifier' ? { name: e.callee.name, scope: ctx.scope } : undefined);
-				if (!target)
-					throw `'new' is only supported for a known class`;
-				const cls = ensureClass(target.name, newTypeArgs(target.name, e.typeArgs, e, ctx, want), target.scope);
-				if (!cls)
-					throw `'new' is only supported for a known class`;
-				const ctor = ensureCtor(cls, e, ctx);
-				emitCallArgs(`${target.name}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, e.arguments, ctx, ctor.resolvedParams);
-				ctx.emit(I.call(ctor.funcIndex));
-				return cls.thisWtype!;
-			}
+			case 'new':
+			case 'call':
+				return emitCallee(classifyCall(e, ctx, want), e, ctx, want, callContext);
 
 			// `` tag`Hello ${name}` `` -- synthesized as `tag(strings, ...values)` and re-entered via `emitExpr`, so it reuses the
 			// ordinary `case 'call'` path below and coercion comes free from `emitCallArgs`.
@@ -6961,231 +7149,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					e.tag,
 					[JS.ArrayLit(strings), ...e.quasi.filter(p => p.exp).map(p => p.exp!)],
 				) as Expr, ctx, want);
-			}
-
-			case 'call': {
-				// A bare `__asm<[Params],Result>('...')(args...)` call anywhere an expression is allowed, not just a class member's
-				// sole body statement (`scanInlineMethods`): `$this`/element-kind resolve from `ctx.owner` live here rather than
-				// pre-computed, so this works in a top-level function body too.
-				if (e.callee.type === 'call' && isAsm(e.callee)) {
-					if (e.arguments.some(a => a.type === 'spread'))
-						throw 'inline asm does not support spread call arguments';
-					const owner = ctx.owner;
-					try {
-						const builtin = makeAsm(e.callee, { typeOf }, owner?.typeIndex ? {this: owner?.typeIndex} : {});
-						return emitInline('<inline>', builtin(e.arguments.map(a => operandInfo(a, ctx)), ctx), e.arguments, ctx);
-					} catch (e) {
-						throw `inline asm failed to resolve ${e}`;
-					}
-				}
-
-				if (e.callee.type === 'member' && e.callee.property === 'call' && !e.callee.optional && isFunctionTyped(e.callee.object, ctx))
-					return emitFunctionCallMethod(e.callee.object, e.arguments, ctx, want);
-
-				if (e.callee.type === 'identifier') {
-					// A recursive call to the nested `function_decl` currently being compiled, from inside its own body -- resolved to a
-					// direct, statically-known `call` (reusing the same env), not a `call_ref` through a closure struct (see `FuncCtx.selfCall`'s own comment for why).
-					if (ctx.selfCall && ctx.name === e.callee.name) {
-						const { funcIndex, params, result, hasRest } = ctx.selfCall;
-						ctx.emit(I.local.get(ctx.closureEnv!.envLocal.index));
-						emitCallArgs(e.callee.name, params, undefined, !!hasRest, e.arguments, ctx);
-						ctx.emit(I.call(funcIndex));
-						return result;
-					}
-					// A name bound to a VALUE is called through what it holds (below); only a declared function is called by name. A module const holding a
-					// closure (`Rule = makeRule(...)`) is a value, found by the lookup a plain read uses; `const f = () => ...` is a declaration.
-					const name		= e.callee.name;
-					const holdsValue	= ctx.resolvesName(name) || isModuleValue(name, ctx)
-						|| (!functionDeclByName.has(homeKey(ctx.homeModule, name)) && !importedFunction(name, ctx.homeModule) && W.isClosure(lazyGlobalFor(name, ctx)?.wrapper.result));
-					// `callContext` is the hint this call consumed on the way in, for its own type-argument inference.
-					if (!holdsValue)
-						return emitCall(name, e, ctx, callContext ?? (() => checkerTypeOf(e, ctx.scope)));
-				}
-
-				// `obj?.method(...)` -- the `?.` sits on the `member` callee (a chain further out continues one, e.g.
-				// `obj?.a.method(...)`; `isOptionalChainLink`, not a bare `e.callee.optional`, see `case 'member'`'s own comment):
-				// one guarded operation, `obj` evaluated once and the call only in the non-null arm, restricted to a real user
-				// method (`ensureMethod`), never a `Math`/prelude intrinsic whose result type depends on the call site.
-				// A namespace-import-qualified call (`NS.foo(...)`, `import * as NS from '...'`) of a function the target module declares,
-				// a `const foo = () => ...` included; anything else it declares (a class, a factory-made closure) takes the paths below.
-				// `functionDeclByName`, not `resolveDecl`: it must never fall back to an unrelated same-named `LIB_DECL_MAP` global.
-				if (e.callee.type === 'member' && e.callee.object.type === 'identifier') {
-					const nsDecl	= ctx.scope.namespace(e.callee.object.name)?.decl(e.callee.property);
-					const nsTarget	= nsDecl && stmtHomeModule.get(nsDecl);
-					if (nsTarget !== undefined && functionDeclByName.has(homeKey(nsTarget, e.callee.property)))
-						return emitCall(e.callee.property, e, ctx, undefined, nsTarget);
-				}
-
-				if (e.callee.type === 'member' && !ctx.isNamespaceValue(e.callee)) {
-					if (isOptionalChainLink(e.callee)) {
-						const objExpr		= e.callee.object;
-						const methodName	= e.callee.property;
-						const physWtype		= wtypeOf(objExpr, ctx);
-						if (!physWtype || typeof physWtype === 'string')
-							throw `'a?.${methodName}(...)' needs an object-typed value on its left`;
-						const owner = ownerOf(objExpr, ctx);
-						if (!owner) {
-							// A receiver typed `any` still has its method at run time: the ordinary dispatch (`ensureAnyDispatch`), inside
-							// the null guard, so a nullish receiver skips the arguments too (walker.ts `stmt.finalizer?.some(...)`).
-							if (dispatchesAsAny(objExpr, e.arguments, ctx)) {
-								const w = wtypeOf(e, ctx);
-								const resultWtype = w && w !== 'void' ? types.nullable(w) : W.REF_ANY_NULLABLE;
-								emitAs(objExpr, ctx, W.REF_ANY_NULLABLE);
-								return ctx.emitOptionalAccess(W.REF_ANY_NULLABLE, resultWtype, toValType, objLocal => {
-									ctx.emit(I.local.get(objLocal), I.ref.as_non_null);
-									ctx.emit(I.call(ensureAnyDispatch(methodName, emitDynamicArgs(e.arguments, ctx), e.arguments.map(a => ctx.narrowedTypeOf(a)), resultWtype, ctx).funcIndex));
-								});
-							}
-							throw `unknown method '${methodName}' (its receiver's type: '${T.typeKey(ctx.narrowedTypeOf(objExpr)).slice(0, 160)}')`;
-						}
-						const objWtype = owner.thisWtype && typeof owner.thisWtype !== 'string' ? types.nullable(owner.thisWtype) : physWtype;
-						const method = ensureMethod(owner, methodName, e, ctx);
-						if (!method)
-							throw `'a?.${methodName}(...)' is not supported -- only a plain user-defined method (not a 'Math'/prelude intrinsic) can be guarded by '?.' in this pass`;
-						// As a statement the value is discarded, so a `void` method needs no `void | undefined`: just the guarded call.
-						if (want === 'void') {
-							emitAs(objExpr, ctx, objWtype);
-							const objLocal = ctx.declareLocal(`$optcall$${ctx.tempCounter++}`, objWtype);
-							ctx.emit(I.local.tee(objLocal.index), I.ref.is_null, I.i32.eqz);
-							ctx.emitIf(undefined, () => {
-								ctx.emit(I.local.get(objLocal.index), I.ref.as_non_null);
-								if (emitMethodCall(owner, methodName, e, ctx) !== 'void')
-									ctx.emit(I.drop);
-							});
-							return 'void';
-						}
-						if (method.result === 'void')
-							throw `'a?.${methodName}(...)' is not supported -- '${methodName}' returns 'void', which can't become 'void | undefined'`;
-						emitAs(objExpr, ctx, objWtype);
-						const resultWtype = types.nullable(method.result);
-						return ctx.emitOptionalAccess(objWtype, resultWtype, toValType, objLocal => {
-							// Receiver pushed directly, skipping `emitMethodCall`'s own `receiver` param
-							// needs an explicit `ref.as_non_null` here, always sound since `readCore` only runs in the proven-non-null arm.
-							ctx.emit(I.local.get(objLocal), I.ref.as_non_null);
-							coerceTop(emitMethodCall(owner, methodName, e, ctx), ctx, resultWtype);
-						});
-					}
-
-					// `super.method(...)` -- by definition never virtual: real TS's own `super.x()` semantics
-					// mean "the ancestor's own implementation, whichever one actually defines it," never "redo
-					// the receiver's runtime-type dispatch" (that's exactly what distinguishes it from
-					// `this.method()`). `emitMethodCall(superClass, ...)` -- not the cascade `ensureVirtualDispatch`
-					// might otherwise route a same-named call through -- reaches `ensureMethod`'s own ordinary
-					// "not overridden by `superClass` itself -> delegate further up the chain" fallback for free,
-					// so this resolves correctly even when `superClass` itself doesn't define `method` either.
-					if (e.callee.object.type === 'super') {
-						const superClass = (ctx.owner && 'fields' in ctx.owner ? ctx.owner as ClassInfo : undefined)?.superClass;
-						if (!superClass)
-							throw `'super.${e.callee.property}(...)' has no superclass to resolve against`;
-						// `this`'s own static type is the current class (more derived than `superClass`) --
-						// wasm-GC struct subtyping (`ensureClass`'s own `supertypes`) makes it directly usable as
-						// `superClass`'s own receiver type, no cast needed, same as any other upcast in this file.
-						emitAs({ type: 'this' }, ctx, superClass.thisWtype!);
-						return emitMethodCall(superClass, e.callee.property, e, ctx, true);
-					}
-
-					const obj = e.callee.object;
-					if (obj.type === 'identifier') {
-						// `Object.entries` -- a known global intrinsic (see `emitObjectEntries`'s own comment for why it can't just be
-						// `namespaceOwner`/`ensureClass`-dispatched like an ordinary static method), checked before the generic paths below.
-						const intrinsic = objectIntrinsic(e);
-						if (intrinsic === 'defineProperty')
-							return emitObjectDefineProperty(e.arguments, ctx);
-						if (intrinsic === 'assign')
-							return emitObjectAssign(e, ctx);
-						// SameValue, decided at run time by typed lib code: an operand is often a boxed union value.
-						if (intrinsic === 'is')
-							return emitCall('__towasm_same_value', e.arguments, ctx);
-						if (intrinsic)
-							return emitObjectEntries(e.arguments, ctx, intrinsic as 'entries' | 'keys' | 'values');
-						const owner = namespaceOwner(obj.name, ctx);
-						if (owner)
-							return emitMethodCall(owner, e.callee.property, e, ctx);
-						const name = `${obj.name}.${e.callee.property}`;
-						if (builtins.has(name))
-							return emitCall(name, e.arguments, ctx);
-					}
-					const owner = ownerOf(obj, ctx);
-					if (process.env.MDBG && owner)
-						console.error('MDBG2', T.exprKey(obj), '| owner', owner.name, '| narrowed', T.typeKey(ctx.narrowedTypeOf(obj)).slice(0, 80), '| slot', T.typeKey(checkerTypeOf(obj, ctx.scope)).slice(0, 80));
-					if (!owner) {
-						// A union receiver: each member's method, inline rather than a shared dispatcher since the arguments are expressions here --
-						// re-emitted per arm, but evaluated once, as exactly one arm runs.
-						const methodName = e.callee.property;
-						const unionOwners = unionMethodOwners(obj, methodName, e.arguments, ctx);
-						if (unionOwners) {
-							const result = wtypeOf(e, ctx) ?? want ?? W.REF_ANY;
-							const recv = ctx.declareLocal(`$udisp$${ctx.tempCounter++}`, W.REF_ANY_NULLABLE);
-							emitAs(obj, ctx, W.REF_ANY_NULLABLE);
-							ctx.emit(I.local.set(recv.index));
-							emitTypeCascade(ctx, recv.index, unionOwners.map(m => ({ heap: m.typeIndex, emit: () => coerceTop(emitMethodCall(m, methodName, e, ctx), ctx, result) })), trap(ctx), result);
-							return result;
-						}
-						// Otherwise a receiver typed or STORED as `any` (an open shape) resolves through a runtime dispatch, as in JS.
-						// `want ?? REF_ANY`: a bare expression-statement passes no `want`; `coerceTop` widens to `REF_ANY`.
-						if (dispatchesAsAny(obj, e.arguments, ctx)) {
-							emitAs(obj, ctx, W.REF_ANY);
-							const info = ensureAnyDispatch(e.callee.property, emitDynamicArgs(e.arguments, ctx), e.arguments.map(a => ctx.narrowedTypeOf(a)), want ?? W.REF_ANY, ctx);
-							ctx.emit(I.call(info.funcIndex));
-							return info.result;
-						}
-						throw `unknown method '${e.callee.property}' (its receiver's type: '${T.typeKey(ctx.narrowedTypeOf(obj)).slice(0, 160)}')`;
-					}
-					// A method that reassigns `this` (`reassignsThis`/`assignsToThis`) needs its receiver's real physical lvalue --
-					// `emitAssignTarget('keep')` pushes that value and sets up the write-back (same machinery compound
-					// assignment/`++`/`--` use); `target.write` then consumes the callee's extra updated-`this` result, leaving the
-					// declared result underneath. A receiver with nothing to write back to gets `emitAssignTarget`'s own error, for free.
-					const property	= e.callee.property;
-					if (ensureMethod(owner, property, e, ctx)?.reassignsThis) {
-						return ctx.inScope((): W.Type => {
-							const target = emitAssignTarget(obj, ctx, 'keep');
-							// The lvalue read may be a boxed `anyref` (every ref-kind array element is stored generically), so the pushed
-							// receiver needs the same narrowing cast the non-reassigning path below gets from its own `emitAs`.
-							coerceTop(target.wtype, ctx, (owner as ClassInfo).thisWtype!);
-							const result = emitMethodCall(owner, property, e, ctx);
-							target.write(false);
-							return result;
-						});
-					}
-					// `emitAs`, not a raw `emitExpr` -- `obj` may be a ref-kind array element read, boxed `anyref` -- the call needs the real narrowed receiver type first, same as `case 'member'`'s getter/field reads.
-					emitAs(obj, ctx, (owner as ClassInfo).thisWtype!);
-					return emitMethodCall(owner, e.callee.property, e, ctx);
-				}
-
-				// A closure value called directly: a local (`callback(x)`), a module-level factory-made const (`Rule = makeRule(...)`), an array element, a call's
-				// result (`mk(1)(2)`). Callable is exactly "wasm type is a closure"; a boxed union slot narrowed to one is cast back out by `emitAs`.
-				{
-					// A local's own slot, not its checker type rebuilt: a nested `function add(x, y = base * 2)` has an unannotated `y` with no representation.
-					const physical		= e.callee.type === 'identifier' && ctx.resolvesName(e.callee.name) ? ctx.resolvedWtype(e.callee.name) : wtypeOf(e.callee, ctx);
-					const narrowed		= !W.isClosure(physical) && isFunctionTyped(e.callee, ctx) ? typeOf(ctx.narrowedTypeOf(e.callee)) : undefined;
-					const calleeWtype	= W.isClosure(physical) ? physical : W.isClosure(narrowed) ? narrowed : undefined;
-					if (calleeWtype) {
-						const call = () => emitClosureCall(calleeWtype, sourceArgs('<closure>', calleeWtype, e.arguments, ctx), ctx);
-						emitAs(e.callee, ctx, calleeWtype);
-						if (!e.optional || !calleeWtype.nullable)
-							return call();
-						// `f?.()` short-circuits to `undefined` on a nullish callee, as `a?.[i]`/`a?.m()` do.
-						const result = closureSigOf(calleeWtype).result;
-						if (result === 'void')
-							throw "'f?.()' is not supported -- 'f' returns 'void', which can't become 'void | undefined'";
-						const resultWtype = types.nullable(result);
-						return ctx.emitOptionalAccess(calleeWtype, resultWtype, toValType, objLocal => {
-							ctx.emit(I.local.get(objLocal));
-							coerceTop(call(), ctx, resultWtype);
-						});
-					}
-				}
-
-				// A callee typed `any` (core.ts `params[0](() => rules)`), or held as one (a union of signatures): dispatched over the program's closure types.
-				if ((T.isAny(ctx.narrowedTypeOf(e.callee)) || physicallyAny(e.callee, ctx)) && !e.arguments.some(a => a.type === 'spread')) {
-					emitAs(e.callee, ctx, W.REF_ANY);
-					const info = ensureAnyCallDispatch(emitDynamicArgs(e.arguments, ctx), want ?? W.REF_ANY);
-					ctx.emit(I.call(info.funcIndex));
-					return info.result;
-				}
-
-				throw 'only direct calls to named functions, methods, or Math intrinsics are supported';
-
 			}
 
 			// Closures: a captured arrow/function-expression literal compiles to a 2-field `{code, env}`
@@ -8081,11 +8044,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return map;
 	}
 
-	// A plain `import { foo }` binding in `homeModule` that names a function its declaring module compiles.
-	function importedFunction(name: string, homeModule: string) {
-		const imported = namedImportsByModule.get(homeModule)?.get(name);
-		return imported && functionDeclByName.has(homeKey(imported.module, imported.name)) ? imported : undefined;
-	}
 
 	function ensureFunc(name: string, decl: FunctionDecl, homeModule = '.'): FuncInfo {
 		return funcs.get(homeKey(homeModule, name)) ?? compileFunc(name, decl, homeModule)!;
@@ -9804,6 +9762,26 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 	// A call through an `any` callee (core.ts `params[0](...)`): tested against every closure type the program has, each argument converted to that type's
 	// parameter (one the call leaves out takes `undefined`) and the result to what the call wants. Only candidates the arguments and result fit.
+	// An argument the call leaves out takes its default, else `undefined`; a `void` call discards the callee's result, as JS does.
+	function dispatchArm(dctx: FunctionContext, args: number[], argWtypes: W.Type[], params: W.Type[], defaults: (Expr | undefined)[] | undefined, want: W.Type, call: (pushArgs: () => void) => W.Type, name?: string) {
+		const result = call(() => params.forEach((p, j) => {
+			if (j < args.length) {
+				dctx.emit(I.local.get(args[j]));
+				coerceTop(argWtypes[j], dctx, p);
+			} else if (!defaults) {
+				emitAs(Identifier('undefined'), dctx, p);
+			} else if (defaults[j]) {
+				emitAs(defaults[j]!, dctx, p);
+			} else {
+				throw `'${name}' needs more than ${args.length} argument(s)`;
+			}
+		}));
+		if (want === 'void' && result !== 'void')
+			dctx.emit(I.drop);
+		else
+			coerceTop(result, dctx, want);
+	}
+
 	function ensureAnyCallDispatch(argWtypes: W.Type[], want: W.Type): FuncInfo {
 		return synthesize(`<any dispatch>.#call(${argWtypes.map(W.typeKey).join(',')})=>${W.typeKey(want)}`, () => ({
 			params: [anyParam('callee'), ...argWtypes.map((wtype, i) => anyParam(`arg${i}`, wtype))], result: want,
@@ -9813,21 +9791,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				&& c.sig.params.slice(argWtypes.length).every(p => W.isNullable(p) || W.isAny(p)));
 			if (!candidates.length)
 				throw `no closure type in the program takes ${argWtypes.length} such argument(s) -- a call through 'any' needs at least one real candidate`;
-			emitTypeCascade(dctx, callee, candidates.map(c => ({ heap: c.structTypeIndex, emit: () => {
-				const result = emitClosureCall({ closure: c.sig, nullable: false }, () => c.sig.params.forEach((p, j) => {
-					if (j < args.length) {
-						dctx.emit(I.local.get(args[j]));
-						coerceTop(argWtypes[j], dctx, p);
-					} else {
-						emitAs(Identifier('undefined'), dctx, p);
-					}
-				}), dctx);
-				// A `void` call discards whatever the callee returns, as JS does.
-				if (want === 'void' && result !== 'void')
-					dctx.emit(I.drop);
-				else
-					coerceTop(result, dctx, want);
-			} })), trap(dctx), want);
+			emitTypeCascade(dctx, callee, candidates.map(c => ({ heap: c.structTypeIndex, emit: () =>
+				dispatchArm(dctx, args, argWtypes, c.sig.params, undefined, want, push => emitClosureCall({ closure: c.sig, nullable: false }, push, dctx)),
+			})), trap(dctx), want);
 		});
 	}
 
@@ -9850,35 +9816,17 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			});
 			if (!methods.length && !held.length)
 				throw `no reachable class (or 'number'/'boolean'/'string'/array) declares a '${name}' callable with ${argTs.length} such argument(s) -- a dynamic dispatch on 'any' needs at least one real candidate`;
-			const pushArgs = (params: W.Type[], missing: (j: number) => void) => params.forEach((p, j) => {
-				if (j < args.length) {
-					dctx.emit(I.local.get(args[j]));
-					coerceTop(argWtypes[j], dctx, p);
-				} else {
-					missing(j);
-				}
-			});
-			// A `void` call discards whatever the callee returns, as JS does (`m.set(k, v);` returns the map).
-			const dropOrCoerce = (result: W.Type) => want === 'void' && result !== 'void' ? dctx.emit(I.drop) : coerceTop(result, dctx, want);
 			emitTypeCascade(dctx, recv, [
 				...methods.map(c => ({ heap: c.heap, emit: () => {
 					if (c.boxed)
 						dctx.emit(I.struct.get(c.heap as number, 0));
-					// A trailing parameter the call leaves out takes its default (an optional one's implicit `undefined`).
-					pushArgs(c.funcInfo.params, j => {
-						const d = c.funcInfo.defaults?.[j];
-						if (!d)
-							throw `'${name}' needs more than ${args.length} argument(s)`;
-						emitAs(d, dctx, c.funcInfo.params[j]);
-					});
-					dctx.emit(I.call(c.funcInfo.funcIndex));
-					dropOrCoerce(c.funcInfo.result);
+					dispatchArm(dctx, args, argWtypes, c.funcInfo.params, c.funcInfo.defaults ?? [], want, push => (push(), dctx.emit(I.call(c.funcInfo.funcIndex)), c.funcInfo.result), name);
 				} })),
 				...held.map(({ cls, idx, wt, sig }) => ({ heap: cls.typeIndex, emit: () => {
 					const callable: W.ClosureType = { ...wt, nullable: false };
 					dctx.emit(I.struct.get(cls.typeIndex, idx));
 					coerceTop(wt, dctx, callable);
-					dropOrCoerce(emitClosureCall(callable, () => pushArgs(sig.params, j => emitAs(Identifier('undefined'), dctx, sig.params[j])), dctx));
+					dispatchArm(dctx, args, argWtypes, sig.params, undefined, want, push => emitClosureCall(callable, push, dctx));
 				} })),
 			], trap(dctx), want);
 		});

@@ -114,7 +114,14 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    `TypeT<any>` (@isopodlabs/binary) has a `get` field that is an intersection of two function types, with no representation.
    Found, not fixed: a `CM<number>` (a union of generic interfaces) passed to a `CM<any>` parameter traps -- the two unions'
    member structs differ (`A<number>` vs `A<any>`); no call resolution involved.
-   **Next: step 3**, a `resolveCallee` classifier for `case 'call'` (~230 lines + ~400 in helpers), as `resolvePlace` did.
+   **DONE step 3:** `classifyCall(e, ctx, want)` decides a call's `Callee` once (asm, `.call`, self-recursion, declared function incl.
+   import/namespace, construct incl. `C(x)` on a class, `Object` intrinsic, builtin, static, method/super, union, any-dispatch,
+   closure, any-callee); `emitCallee` emits it -- `case 'call'` and `case 'new'` are one line. `emitGuardedCall` is the one `?.` guard
+   (method, union, dispatch, closure); `emitReceiverCall` the one receiver emitter; `dispatchArm` the one runtime-dispatch arm
+   (`ensureAnyDispatch`, `ensureAnyCallDispatch`); `emitCall` lost its import/class fallback. Suite WAT byte-identical;
+   backend.ts -52 lines. Not merged, deliberately: the analysis pass's two callee resolvers (`calleeOf` for escaping params,
+   `monomorphized` for slots) answer slightly different questions (nested `function_decl`s), so unifying them is a behaviour change.
+   Still by NAME, not the stamp: `namedCallee` (a top-level `const f = () => ...` has no signature `origin` to read).
    `assistant/callstamp-probe.ts '<src>'` prints a snippet's stamps (sig, origin, type args).
    **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`
    (`541f9c3`, 133 decls); `noteTypes` opened an ARRAY type on differing element SKETCH, now on differing element STORAGE
