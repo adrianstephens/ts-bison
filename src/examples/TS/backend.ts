@@ -5,7 +5,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import * as W from '../wasm-codegen';
 import { Literal, Identifier, Binary, Assign, Conditional, Member, hasMod, Module as CModule } from '../common';
-import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, resolveOverload, isConstContext, flowSlotOf, checkedTypeOf, isPurePath, assignsToThis, collectHoistedLocals } from './checker';
+import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, isConstContext, flowSlotOf, checkedTypeOf, checkedCallOf, type CheckedCall, isPurePath, assignsToThis, collectHoistedLocals } from './checker';
 import { Walker, walker, walkerB } from './walker';
 import { makeAsm as makeAsm0 } from '../wasm-codegen';
 import { foldConstants, BuildStateMachine, StateMachine, SuspendBoundary } from './transform';
@@ -131,6 +131,11 @@ type Module			= CModule<Stmt>;
 type BindingTarget	= JS.BindingTarget;
 type FunctionDecl	= JS.FunctionDecl<Type>;
 type MethodMember	= JS.Method<Type>;
+type CallNode		= Expr & { type: 'call' | 'new' };
+// A call as codegen compiles it: its source node, or the arguments of one codegen makes itself (`resolvedCall` resolves that, if it must).
+type CallSite		= CallNode | Expr[];
+const argsOf		= (call: CallSite) => Array.isArray(call) ? call : call.arguments;
+const typeArgsOf	= (call: CallSite) => Array.isArray(call) ? undefined : call.typeArgs;
 // What a parameter can escape from: a named function or a constructor.
 type Callable		= { params: JS.Param<Type>[]; body?: Stmt[] };
 type Scope			= T.Scope;
@@ -314,7 +319,7 @@ class FunctionContext extends W.FunctionContext {
 	initializing?:		JS.Var<Type>[];
 
 	// A one-shot hint for the *very next* expression about to be compiled: the enclosing declaration's own real TS type (a var_decl's `Expr[]`, or one array literal element's own `Expr`).
-	// Used only to contextually infer a generic call's own type param (`inferCallTypeArgs` feeds it to the checker's `inferTypeArgMap`, the `expected` vs `sig.returnType` step).
+	// Used only to contextually infer a generic call's own type param (`callTypeArgs`' storage-refinement policy).
 	// Set by `case 'var_decl'` and `case 'array'`'s per-element loop; always consumed-then-cleared by a `call` (`emitExpr`'s own entry), so it never leaks into an unrelated sub-expression (a call's own arguments, a nested literal).
 	// Deliberately narrow -- not a general "expected type" channel threaded through every expression.
 	contextualReturn?:	Type;
@@ -1155,6 +1160,26 @@ let openReads: ReadonlySet<Expr> = new Set();
 const VERIFY_OPEN_SHAPES	= !!process.env.DBG_VERIFYSHAPES;
 
 // A class's constructor implementations: `ensureCtor` specializes each for its arguments' layouts, as a named function is.
+// The checker's resolution of a call: its stamp, else the one a query leaves (a node codegen built).
+function callOf(e: CallNode, scope: Scope): CheckedCall | undefined {
+	if (!checkedCallOf(e))
+		checkerTypeOf(e, scope);
+	return checkedCallOf(e);
+}
+
+// A generic class instance's members are copies (`substituteClassTypeParam`); a signature's `origin` may name a copy or the template.
+const memberTemplate	= new WeakMap<object, unknown>();
+const templateOf		= (m: unknown) => (typeof m === 'object' && m && memberTemplate.get(m)) || m;
+
+// The one of `bodies` a checker resolution names (`CallSig.origin`).
+function namedBody<M>(bodies: M[], checked: CheckedCall | undefined, label: string): M {
+	const origin	= templateOf(checked?.sig.origin);
+	const body		= bodies.find(d => templateOf(d) === origin);
+	if (!body)
+		throw `internal: the checker's resolution of '${label}' names none of its bodies`;
+	return body;
+}
+
 const ctorsOf = (cls: TS.Class) => (cls.body as TS.ClassMember[]).filter((m): m is MethodMember => m.type === 'method' && m.key === 'constructor' && !!m.body);
 
 function collectOpenShapes(
@@ -1434,8 +1459,8 @@ function collectOpenShapes(
 					}
 					// A class's constructor, as a named function below: an argument lands in its parameter (a parameter property's field too),
 					// and one that does not escape is no slot, since the constructor is compiled per argument layout.
-					// The overload `ensureCtor` picks: the checker's, unless an `any` argument leaves it to the widest (`overloadForArgs`).
-					const ctors = e.type === 'new' ? (all => all.length > 1 && !e.arguments.some(a => T.isAny(checkerTypeOf(a, scope))) ? [resolveOverload('', all, e.arguments, scope)] : all)
+					// The overload `ensureCtor` picks: the checker's, unless an `any` argument leaves it to the widest (`implementationOf`).
+					const ctors = e.type === 'new' ? (all => all.length > 1 && !e.arguments.some(a => T.isAny(checkerTypeOf(a, scope))) ? [namedBody(all, callOf(e, scope), T.exprKey(e))] : all)
 						((c => c ? ctorsOf(c) : [])(classDeclOf(checkerTypeOf(e, scope), scope))) : [];
 					if (e.type === 'new' && ctors.length)
 						e.arguments.forEach((a, i) => {
@@ -1468,8 +1493,8 @@ function collectOpenShapes(
 								if (a.type !== 'object' && a.type !== 'array' && !fnAt(i) && !escapes(i))
 									notASlot.add(a);
 							});
-						// The checker stamps the overload IT chose; codegen resolves its own (`resolveOverload`), so every candidate's
-						// parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
+						// The body codegen compiles need not be the signature the checker chose (an overload's implementation, the widest for
+						// an `any` argument), so every candidate's parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
 						// Over-approximating costs speed; missing a slot miscompiles.
 						} else {
 							const fn	= T.resolve(scope, checkerTypeOf(unwrapAs(e.callee), scope));
@@ -1910,7 +1935,12 @@ function substituteClassTypeParam(decl: JS.ClassDecl<Type>, map: ReadonlyMap<str
 	// substituting into one can only corrupt a static's OWN same-named type parameter -- `Array<any>`'s
 	// `_alloc<T>(n): T[]` became `any[]`, allocating `arr:ref` whatever it was called with, so `$ret` never had a chance to resolve it.
 	// Order is structural, so `out.body[i]` is `decl.body[i]` throughout.
-	out.body = out.body.map((m, i) => hasMod(decl.body[i] as { modifiers?: string[] }, 'static') ? decl.body[i] : m);
+	out.body = out.body.map((m, i) => {
+		if (hasMod(decl.body[i] as { modifiers?: string[] }, 'static'))
+			return decl.body[i];
+		memberTemplate.set(m, templateOf(decl.body[i]));
+		return m;
+	});
 	return out;
 }
 
@@ -2782,7 +2812,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return { params, result, hasRest, defaults, resolvedParams, restElem };
 	}
 
-	// A genuinely overloaded VALUE type (every member a 'call' signature): overloads are a type-checking-only fiction with one underlying function, and a value has no name (`resolveOverload` handles named groups).
+	// A genuinely overloaded VALUE type (every member a 'call' signature): overloads are a type-checking-only fiction with one underlying function, and a value has no name (`implementationOf` handles named groups).
 	// So the overloads' physical signatures merge into ONE position by position: a param in every overload keeps its type, one missing from some becomes optional/nullable.
 	function mergeOverloadSigs(sigs: FullSig[]): FullSig | undefined {
 		if (!sigs.length)
@@ -4683,10 +4713,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 
-	// `typeArgs` is only meaningful for a plain user-declared generic function (`builtins` entries and host imports never are):
-	// an explicit `identity<number>(5)` call-site list, or `undefined` when left implicit to `ensureGenericFunc`. `homeModule`
+	// `call` is the call of `name` itself, or only arguments where codegen makes the call (then never of a generic function). `homeModule`
 	// names the module whose `functionDeclByName` bucket an unqualified `name` resolves against (a `NS.foo(...)` call site passes the target).
-	function emitCall(name: string, args: Expr[], ctx: FunctionContext, typeArgs?: Type[], expected?: Expected, homeModule: string = ctx.homeModule): W.Type {
+	function emitCall(name: string, call: CallSite, ctx: FunctionContext, expected?: Expected, homeModule: string = ctx.homeModule): W.Type {
+		const args = argsOf(call);
 		let decl;
 		const builtin = builtins.get(name) ?? moduleAsmBuiltins.get(homeKey(homeModule, name));
 		if (builtin) {
@@ -4708,14 +4738,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// member-callee branch), just reached via a bare identifier instead of `NS.foo(...)`.
 				const imported = importedFunction(name, homeModule);
 				if (imported)
-					return emitCall(imported.name, args, ctx, typeArgs, expected, imported.module);
+					return emitCall(imported.name, call, ctx, expected, imported.module);
 				// `C(...)` where `C` names a CLASS: the primitive wrappers are called without `new`, and their constructors are
 				// the conversion (`String`'s is `return s.toString()`). Structural, not a name list -- a constructor that IGNORES
 				// its argument would silently compute the wrong value, hence the `wrapper/call` difftest cases and real constructors.
-				// `typeArgs`, not `undefined`: `Array<undefined>(n)` says which instantiation it wants as plainly as
+				// The call's type arguments: `Array<undefined>(n)` says which instantiation it wants as plainly as
 				// `new Array<undefined>(n)` does (js-parser.ts's `holes`). A generic class called with none still throws --
 				// this path has no expression node to infer from, the way `case 'new'`'s `newTypeArgs` does.
-				const cls = ensureClass(name, typeArgs, ctx.scope);
+				// Constructing is codegen's own lowering, so the constructor is resolved as a `new` on the class (bare `args`).
+				const cls = ensureClass(name, typeArgsOf(call), ctx.scope);
 				if (cls) {
 					const ctor = ensureCtor(cls, args, ctx);
 					emitCallArgs(`${name}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, args, ctx, ctor.resolvedParams);
@@ -4730,7 +4761,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// under its BARE name, not `homeKey(homeModule, name)`; looking it up the latter way missed and `compileFunc` then crashed.
 		const info = decl
 			? (decl.typeParams?.length
-				? ensureGenericFunc(name, decl, args, typeArgs, ctx, expected, homeModule)
+				? ensureGenericFunc(name, decl, call, ctx, expected, homeModule)
 				: ensureStructuralInstance(name, decl, args, ctx, homeModule) ?? ensureFunc(name, decl, homeModule))
 			: funcs.get(name);
 		if (!info)
@@ -4743,8 +4774,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// Dispatches a `receiver.name(...args)` call against any `ClassInfo` -- `inlineMethods` (checked first) splices its instructions into the caller with no `call`.
 	// `receiver` is `undefined` for a namespace-style call (`Math.sqrt(x)`), where there is no real value to push, just a bare name used to look up `owner`.
 	// `bypassVirtual` is set only by `super.method(...)`, which is by definition never virtual regardless of whether `owner` has overriding subclasses.
-	function emitMethodCall(owner: ClassInfo, name: string, args: Expr[], ctx: FunctionContext, typeArgs?: Type[], bypassVirtual?: boolean): W.Type {
-		const inline = owner.inlineMethods?.get(name);
+	function emitMethodCall(owner: ClassInfo, name: string, call: CallSite, ctx: FunctionContext, bypassVirtual?: boolean): W.Type {
+		const args		= argsOf(call);
+		const typeArgs	= typeArgsOf(call);
+		const inline	= owner.inlineMethods?.get(name);
 		if (inline) {
 			if (args.some(a => a.type === 'spread'))
 				throw 'spread call arguments are not supported';
@@ -4754,7 +4787,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// `owner.decl.name`, not `owner.name`: `hasDeclaredOverride` is keyed by the bare declared name, while a generic
 		// instantiation's `owner.name` is a mangled composite -- which `ensureVirtualDispatch` doesn't support, so it never matches.
 		const method = !bypassVirtual && !typeArgs && owner.decl.name && hasDeclaredOverride(owner.decl.name + moduleTag(stmtHomeModule.get(owner.decl)), name) ? ensureVirtualDispatch(owner, name, ctx)
-			: ensureMethod(owner, name, args, ctx, typeArgs);
+			: ensureMethod(owner, name, call, ctx);
 		if (!method) {
 			// Not a declared method -- a closure-typed *field* called via member syntax ('this.step(v)') is a real, general
 			// capability: read the field off the receiver already on the stack, then the same call_ref dance `case 'call'` does.
@@ -6935,7 +6968,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const cls = ensureClass(target.name, newTypeArgs(target.name, e.typeArgs, e, ctx, want), target.scope);
 				if (!cls)
 					throw `'new' is only supported for a known class`;
-				const ctor = ensureCtor(cls, e.arguments, ctx);
+				const ctor = ensureCtor(cls, e, ctx);
 				emitCallArgs(`${target.name}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, e.arguments, ctx, ctor.resolvedParams);
 				ctx.emit(I.call(ctor.funcIndex));
 				return cls.thisWtype!;
@@ -6993,7 +7026,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						|| (!functionDeclByName.has(homeKey(ctx.homeModule, name)) && !importedFunction(name, ctx.homeModule) && W.isClosure(lazyGlobalFor(name, ctx)?.wrapper.result));
 					// `callContext` is the hint this call consumed on the way in, for its own type-argument inference.
 					if (!holdsValue)
-						return emitCall(name, e.arguments, ctx, e.typeArgs, callContext ?? (() => checkerTypeOf(e, ctx.scope)));
+						return emitCall(name, e, ctx, callContext ?? (() => checkerTypeOf(e, ctx.scope)));
 				}
 
 				// `obj?.method(...)` -- the `?.` sits on the `member` callee (a chain further out continues one, e.g.
@@ -7007,7 +7040,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					const nsDecl	= ctx.scope.namespace(e.callee.object.name)?.decl(e.callee.property);
 					const nsTarget	= nsDecl && stmtHomeModule.get(nsDecl);
 					if (nsTarget !== undefined && functionDeclByName.has(homeKey(nsTarget, e.callee.property)))
-						return emitCall(e.callee.property, e.arguments, ctx, e.typeArgs, undefined, nsTarget);
+						return emitCall(e.callee.property, e, ctx, undefined, nsTarget);
 				}
 
 				if (e.callee.type === 'member' && !ctx.isNamespaceValue(e.callee)) {
@@ -7033,8 +7066,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							throw `unknown method '${methodName}' (its receiver's type: '${T.typeKey(ctx.narrowedTypeOf(objExpr)).slice(0, 160)}')`;
 						}
 						const objWtype = owner.thisWtype && typeof owner.thisWtype !== 'string' ? types.nullable(owner.thisWtype) : physWtype;
-						const typeArgs = e.typeArgs;
-						const method = ensureMethod(owner, methodName, e.arguments, ctx, typeArgs);
+						const method = ensureMethod(owner, methodName, e, ctx);
 						if (!method)
 							throw `'a?.${methodName}(...)' is not supported -- only a plain user-defined method (not a 'Math'/prelude intrinsic) can be guarded by '?.' in this pass`;
 						// As a statement the value is discarded, so a `void` method needs no `void | undefined`: just the guarded call.
@@ -7044,7 +7076,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							ctx.emit(I.local.tee(objLocal.index), I.ref.is_null, I.i32.eqz);
 							ctx.emitIf(undefined, () => {
 								ctx.emit(I.local.get(objLocal.index), I.ref.as_non_null);
-								if (emitMethodCall(owner, methodName, e.arguments, ctx, typeArgs) !== 'void')
+								if (emitMethodCall(owner, methodName, e, ctx) !== 'void')
 									ctx.emit(I.drop);
 							});
 							return 'void';
@@ -7057,7 +7089,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// Receiver pushed directly, skipping `emitMethodCall`'s own `receiver` param
 							// needs an explicit `ref.as_non_null` here, always sound since `readCore` only runs in the proven-non-null arm.
 							ctx.emit(I.local.get(objLocal), I.ref.as_non_null);
-							coerceTop(emitMethodCall(owner, methodName, e.arguments, ctx, typeArgs), ctx, resultWtype);
+							coerceTop(emitMethodCall(owner, methodName, e, ctx), ctx, resultWtype);
 						});
 					}
 
@@ -7076,11 +7108,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						// wasm-GC struct subtyping (`ensureClass`'s own `supertypes`) makes it directly usable as
 						// `superClass`'s own receiver type, no cast needed, same as any other upcast in this file.
 						emitAs({ type: 'this' }, ctx, superClass.thisWtype!);
-						return emitMethodCall(superClass, e.callee.property, e.arguments, ctx, e.typeArgs, true);
+						return emitMethodCall(superClass, e.callee.property, e, ctx, true);
 					}
 
 					const obj = e.callee.object;
-					const typeArgs = e.typeArgs;
 					if (obj.type === 'identifier') {
 						// `Object.entries` -- a known global intrinsic (see `emitObjectEntries`'s own comment for why it can't just be
 						// `namespaceOwner`/`ensureClass`-dispatched like an ordinary static method), checked before the generic paths below.
@@ -7096,7 +7127,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							return emitObjectEntries(e.arguments, ctx, intrinsic as 'entries' | 'keys' | 'values');
 						const owner = namespaceOwner(obj.name, ctx);
 						if (owner)
-							return emitMethodCall(owner, e.callee.property, e.arguments, ctx, typeArgs);
+							return emitMethodCall(owner, e.callee.property, e, ctx);
 						const name = `${obj.name}.${e.callee.property}`;
 						if (builtins.has(name))
 							return emitCall(name, e.arguments, ctx);
@@ -7114,7 +7145,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							const recv = ctx.declareLocal(`$udisp$${ctx.tempCounter++}`, W.REF_ANY_NULLABLE);
 							emitAs(obj, ctx, W.REF_ANY_NULLABLE);
 							ctx.emit(I.local.set(recv.index));
-							emitTypeCascade(ctx, recv.index, unionOwners.map(m => ({ heap: m.typeIndex, emit: () => coerceTop(emitMethodCall(m, methodName, e.arguments, ctx, typeArgs), ctx, result) })), trap(ctx), result);
+							emitTypeCascade(ctx, recv.index, unionOwners.map(m => ({ heap: m.typeIndex, emit: () => coerceTop(emitMethodCall(m, methodName, e, ctx), ctx, result) })), trap(ctx), result);
 							return result;
 						}
 						// Otherwise a receiver typed or STORED as `any` (an open shape) resolves through a runtime dispatch, as in JS.
@@ -7132,21 +7163,20 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// assignment/`++`/`--` use); `target.write` then consumes the callee's extra updated-`this` result, leaving the
 					// declared result underneath. A receiver with nothing to write back to gets `emitAssignTarget`'s own error, for free.
 					const property	= e.callee.property;
-					const args		= e.arguments;
-					if (ensureMethod(owner, property, args, ctx, typeArgs)?.reassignsThis) {
+					if (ensureMethod(owner, property, e, ctx)?.reassignsThis) {
 						return ctx.inScope((): W.Type => {
 							const target = emitAssignTarget(obj, ctx, 'keep');
 							// The lvalue read may be a boxed `anyref` (every ref-kind array element is stored generically), so the pushed
 							// receiver needs the same narrowing cast the non-reassigning path below gets from its own `emitAs`.
 							coerceTop(target.wtype, ctx, (owner as ClassInfo).thisWtype!);
-							const result = emitMethodCall(owner, property, args, ctx, typeArgs);
+							const result = emitMethodCall(owner, property, e, ctx);
 							target.write(false);
 							return result;
 						});
 					}
 					// `emitAs`, not a raw `emitExpr` -- `obj` may be a ref-kind array element read, boxed `anyref` -- the call needs the real narrowed receiver type first, same as `case 'member'`'s getter/field reads.
 					emitAs(obj, ctx, (owner as ClassInfo).thisWtype!);
-					return emitMethodCall(owner, e.callee.property, e.arguments, ctx, typeArgs);
+					return emitMethodCall(owner, e.callee.property, e, ctx);
 				}
 
 				// A closure value called directly: a local (`callback(x)`), a module-level factory-made const (`Rule = makeRule(...)`), an array element, a call's
@@ -8043,31 +8073,24 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		});
 	}
 
-	// Converts a generic call's arguments into the `(argTs, restElementTs)` shape the checker's own `inferTypeArgMap` takes, and lets that answer:
-	// explicit call-site type args win; otherwise the checker's own policy (`T.Inference`, the contextual result type, deferred callback-return candidates) picks the instantiation.
-	// Re-implementing that policy here is why the two could disagree about which instantiation a call picks.
-	// `expected` is towasm's equivalent of the checker's contextual type (`ctx.contextualReturn`), passed when the call site had one (currently only `case 'array'` and `case 'var_decl'` seed it).
+	// The instantiation of generic `decl` (the body compiled) a call resolved to: the checker's own type arguments where it resolved `decl` itself,
+	// else the ones under which `decl` realizes the signature it did resolve (an overload's implementation, a lib body behind a declared one).
+	// Codegen POLICY on top: a storage refinement (`i32`, an alias of `number`) is a narrower REPRESENTATION, kept wherever nothing asks otherwise;
+	// a context that names the base type itself (`const b: number[] = xs.map(charCode)`) is what the result is stored as, so it instantiates there.
 	type Expected = Type | (() => Type);
-	function inferCallTypeArgs(typeParams: TS.TypeParam[], params: JS.Param<Type>[], args: Expr[], typeArgs: Type[] | undefined, ctx: FunctionContext, expected?: Expected, returnType?: Type, rest?: JS.Rest<Type>): Map<string, Type> {
-		const scope = ctx.scope;
-		// A spread position has no single argument type (`instantiate`'s own `argTs` convention); it and the plain arguments past
-		// `params` fill the rest parameter, as the checker's own tuple of them.
-		// NARROWED, as the checker infers: `if (t.type === 'object_pattern') mapObject(t, ...)` instantiates at that member, not the whole union.
-		const argTs: (Type | undefined)[] = args.map(a => a.type === 'spread' ? undefined : ctx.narrowedTypeOf(a));
-		const restArgs = args.flatMap((a, i): TS.TupleElement[] => {
-			if (a.type !== 'spread')
-				return i >= params.length && argTs[i] ? [argTs[i]] : [];
-			const t		= T.resolveOwn(checkerTypeOf(a.operand, scope), scope);
-			const el	= T.arrayLikeElement(t);
-			return el ? [{ type: 'spread', argument: TS.ArrayType(el) }] : t.type === 'tuple' ? t.elements : [];
-		});
-		const sig		= { params, rest, returnType, typeParams };
-		const want		= typeof expected === 'function' ? expected() : expected;
-		const map		= checkerInferTypeArgMap(sig, argTs, typeArgs, scope, restArgs, want);
-		// A storage refinement (`i32`, an alias of `number`) is a narrower REPRESENTATION, kept wherever nothing asks otherwise; a context that names the base type itself
-		// (`const b: number[] = xs.map(charCode)`) is what the result is stored as, so it instantiates there rather than needing a conversion from an `Array<i32>`.
-		if (want && returnType && !typeArgs) {
-			const context = checkerInferTypeArgMap({ params: [], returnType, typeParams }, [], undefined, scope, undefined, want);
+	function callTypeArgs(decl: JS.CallSig<Type>, checked: CheckedCall | undefined, ctx: FunctionContext, explicit: boolean, expected?: Expected): Map<string, Type> {
+		const typeParams	= decl.typeParams!;
+		if (!checked)
+			throw `internal: a call of a generic has no resolution`;
+		const { sig, typeArgs } = checked;
+		const scope			= ctx.scope;
+		const inst			= typeArgs ? T.instantiateSig(sig, typeArgs) : sig;
+		const map			= templateOf(sig.origin) === templateOf(decl)
+			? new Map(typeParams.map((p, i) => [p.name, typeArgs!.get(sig.typeParams![i].name)!]))
+			: checkerInferTypeArgMap(decl, inst.params.map(p => p.typeAnnotation), undefined, scope, inst.rest?.typeAnnotation && [{ type: 'spread', argument: inst.rest.typeAnnotation }], inst.returnType);
+		const want			= typeof expected === 'function' ? expected() : expected;
+		if (want && decl.returnType && !explicit) {
+			const context = checkerInferTypeArgMap({ params: [], returnType: decl.returnType, typeParams }, [], undefined, scope, undefined, want);
 			for (const [name, t] of map) {
 				const wanted = context.get(name);
 				if (wanted && (T.isRef(wanted, 'number') || T.isRef(wanted, 'bigint')) && T.machineOf(t, scope) && T.isAssignable(t, wanted, scope))
@@ -8088,7 +8111,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 	// Resolves a generic top-level function call to its monomorphized `FuncInfo`, cached under the same composite-key shape `ensureClass` uses for `Box<number>` (`identity<number>`).
-	// Unlike a class reference, a function's type arguments are usually inferred from the arguments (`inferCallTypeArgs`); explicit call-site type args are honored too.
+	// Its type arguments are the ones the checker resolved the call with (`callTypeArgs`), explicit or inferred.
 	// The instance is checked as a declaration of its own: its narrowing depends on the type arguments (`typeof x === 'string'` on `T | string` after `Array.isArray`), which the template can't see.
 	function instantiateDecl(decl: FunctionDecl, map: Map<string, Type>, homeModule: string): FunctionDecl {
 		const inst = { ...substituteTypeParams(map).statement(decl)!, typeParams: undefined } as FunctionDecl;
@@ -8096,9 +8119,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return inst;
 	}
 
-	function ensureGenericFunc(name: string, decl: FunctionDecl, args: Expr[], typeArgs: Type[] | undefined, ctx: FunctionContext, expected?: Expected, homeModule = '.'): FuncInfo {
+	function ensureGenericFunc(name: string, decl: FunctionDecl, call: CallSite, ctx: FunctionContext, expected?: Expected, homeModule = '.'): FuncInfo {
+		if (Array.isArray(call))
+			throw `internal: codegen's own call of generic '${name}' has no node to resolve`;
 		const typeParams	= decl.typeParams!;
-		const map			= inferCallTypeArgs(typeParams, decl.params, args, typeArgs, ctx, expected, decl.returnType as Type | undefined, decl.rest);
+		const args			= call.arguments;
+		const map			= callTypeArgs(decl, callOf(call, ctx.scope), ctx, !!call.typeArgs, expected);
 		// A class instance filling a structural parameter specializes the instantiation further, as it does a plain function.
 		const substituted	= decl.params.map(p => p.typeAnnotation ? { ...p, typeAnnotation: T.substituteType(p.typeAnnotation, map) } : p);
 		const structural	= decl.body && structuralParams(substituted, args, ctx);
@@ -9244,7 +9270,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const superDecls = superClass.methodDecls.get('constructor');
 				if (!superDecls)
 					throw `superclass '${superClass.name}' needs an explicit constructor for 'super(...)' to call`;
-				const superCtor = resolveOverload(`${superClass.name}'s constructor`, superDecls, call.arguments, ctx.scope);
+				const superCtor = implementationOf(superClass, undefined, superDecls, call, ctx);
 				if (!superCtor.body)
 					throw `needs a body (overload signatures are not supported)`;
 
@@ -9276,30 +9302,46 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 	}
 
-	// `resolveOverload` for CODEGEN: the checker picks the first overload an argument fits, and `any` fits every one of them --
-	// fine for checking, a miscompile here, since the value's real type is only known at run time and the chosen overload then
-	// converts as if it were the declared one (`Number(a)` on an `any` holding a bigint cast to the number box and trapped). An
-	// argument that is statically `any` therefore takes the candidate whose parameter accepts every OTHER candidate's -- the one
-	// written to tell them apart at run time (`Number(value: number | bigint | string | boolean)`). None such: the checker's choice.
-	function overloadForArgs(label: string, decls: MethodMember[], args: Expr[], ctx: FunctionContext, typeArgs?: Type[]): MethodMember {
-		const chosen	= resolveOverload(label, decls, args, ctx.scope, typeArgs);
-		const dynamic	= args.map((a, i) => T.isAny(ctx.narrowedTypeOf(a)) ? i : -1).filter(i => i >= 0);
-		if (!dynamic.length || decls.length < 2)
-			return chosen;
-		const paramAt	= (d: MethodMember, i: number) => T.paramTypeAt(T.FixSig(d, T.ANY), i, ctx.scope);
-		const bodied	= decls.filter(d => d.body && d.params.length >= args.length);
-		const widest	= bodied.find(d => dynamic.every(i => bodied.every(o => T.isAssignable(paramAt(o, i) ?? T.ANY, paramAt(d, i) ?? T.ANY, ctx.scope))));
-		return widest ?? chosen;
+	// The checker's resolution of a call on `owner`: of its method `name`, else of its constructor. A call codegen makes itself is resolved
+	// as that same call on a value of the implementation's own type, bound in a scope of its own.
+	function resolvedCall(owner: ClassInfo, name: string | undefined, call: CallSite, ctx: FunctionContext): CheckedCall | undefined {
+		if (!Array.isArray(call))
+			return callOf(call, ctx.scope);
+		const self		= owner.thisTsType;
+		const recvType	= name ? self : self.type === 'ref' ? { type: 'typeof' as const, name: self.name, typeArgs: self.typeArgs, declScope: self.declScope } : undefined;
+		if (!recvType)
+			throw `internal: '${owner.name}' has a constructor but no class to construct`;
+		const scope = new Scope(ctx.scope);
+		scope.addValue('$receiver', recvType);
+		const receiver: Expr = Identifier('$receiver');
+		return callOf(name ? JS.Call(JS.Member(receiver, name), call) : { type: 'new', callee: receiver, arguments: call }, scope);
 	}
 
-	function ensureCtor(cls: ClassInfo, args: Expr[], callerCtx: FunctionContext): FuncInfo {
+	// Which of `decls` a call compiles: the only body, or the one the checker's resolution names. Codegen POLICY on top: an argument that is
+	// statically `any` fits every overload, but its real type is known only at run time, so it takes the candidate whose parameter accepts
+	// every other's -- the one written to tell them apart (`Number(value: number | bigint | string | boolean)`).
+	function implementationOf(owner: ClassInfo, name: string | undefined, decls: MethodMember[], call: CallSite, ctx: FunctionContext): MethodMember {
+		const bodied = decls.filter(d => d.body);
+		if (bodied.length < 2)
+			return bodied[0] ?? decls[0];
+		const chosen	= namedBody(bodied, resolvedCall(owner, name, call, ctx), `${owner.name}.${name ?? 'constructor'}`);
+		const args		= argsOf(call);
+		const dynamic	= args.map((a, i) => T.isAny(ctx.narrowedTypeOf(a)) ? i : -1).filter(i => i >= 0);
+		if (!dynamic.length)
+			return chosen;
+		const paramAt	= (d: MethodMember, i: number) => T.paramTypeAt(T.FixSig(d, T.ANY), i, ctx.scope);
+		const fitting	= bodied.filter(d => d.params.length >= args.length);
+		return fitting.find(d => dynamic.every(i => fitting.every(o => T.isAssignable(paramAt(o, i) ?? T.ANY, paramAt(d, i) ?? T.ANY, ctx.scope)))) ?? chosen;
+	}
+
+	function ensureCtor(cls: ClassInfo, call: CallSite, callerCtx: FunctionContext): FuncInfo {
 		const decls = cls.methodDecls.get('constructor');
 		if (!decls)
 			throw `class '${cls.name}' needs an explicit constructor`;
 
-		const chosen = overloadForArgs(`${cls.name}'s constructor`, decls, args, callerCtx);
+		const chosen = implementationOf(cls, undefined, decls, call, callerCtx);
 		// A parameter whose argument is a different struct specializes the constructor for it, as `ensureStructuralInstance` does a function.
-		const params = chosen.body && structuralParams(chosen.params, args, callerCtx);
+		const params = chosen.body && structuralParams(chosen.params, argsOf(call), callerCtx);
 		return ensureCtorDecl(cls, chosen, params ? { ...chosen, params } : undefined);
 	}
 
@@ -9436,17 +9478,17 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return info;
 	}
 
-	// `args`/`callerCtx` pick the overload when `name` has more than one real body (`resolveOverload`); safe to pass an empty probe list for the one-body case.
-	// `typeArgs`: a call-site type argument list for a generic *method*'s own type params (`obj.map<number>(f)`), layered on `owner`'s already-concrete class params.
-	function ensureMethod(owner: ClassInfo, name: string, args: Expr[], callerCtx: FunctionContext, typeArgs?: Type[]): FuncInfo | undefined {
+	// `call` picks the body when `name` has more than one, and a generic method's own type arguments (`implementationOf`, `callTypeArgs`);
+	// an empty argument list probes a one-body method's signature.
+	function ensureMethod(owner: ClassInfo, name: string, call: CallSite, callerCtx: FunctionContext): FuncInfo | undefined {
 		const decls		= owner.methodDecls.get(name);
 		const fullName	= `${owner.name}.${name}`;
 		// Not overridden by `owner` itself: delegate straight to the ancestor's own compiled function (cached under *its* key, e.g. `A.greet`, not `owner.name`'s) rather
 		// than recompiling a duplicate. Sound and free: wasm-GC struct subtyping (`ensureClass`'s own `supertypes`) makes a `(ref Derived)` value directly callable
 		// wherever `(ref A)` is declared, no cast needed -- this is why a non-overridden inherited method stays a single, plain `call`.
 		if (!decls)
-			return owner.superClass && ensureMethod(owner.superClass, name, args, callerCtx, typeArgs);
-		let decl = overloadForArgs(fullName, decls, args, callerCtx, typeArgs);
+			return owner.superClass && ensureMethod(owner.superClass, name, call, callerCtx);
+		let decl = implementationOf(owner, name, decls, call, callerCtx);
 		// Qualified so it can share `funcs` with plain top-level functions (bare identifiers can't contain
 		// '.') without colliding; only suffixed when there's a real overload set to disambiguate.
 		let key = decls.length > 1 ? `${fullName}#${decls.indexOf(decl)}` : fullName;
@@ -9456,7 +9498,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// substituted (from `ensureClass`), so only `U` remains; a `MethodMember` isn't a `walk` root node, so signature pieces go through `T.substituteType` individually
 		// (as checker.ts's `instantiate` does) and the body through `substituteTypeParams` (a plain `Statement[]`, which `walk` does accept directly).
 		if (decl.typeParams?.length) {
-			const map = inferCallTypeArgs(decl.typeParams, decl.params, args, typeArgs, callerCtx, callerCtx.callContext, decl.returnType, decl.rest);
+			const map = callTypeArgs(decl, resolvedCall(owner, name, call, callerCtx), callerCtx, !!typeArgsOf(call), callerCtx.callContext);
 			key		= genericKey(key, decl.typeParams, map, global);
 			decl	= {
 				...decl,
@@ -9927,7 +9969,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// verified: every override shares `owner`'s param/result wasm types (TS keeps override signatures compatible).
 	function ensureVirtualDispatch(owner: ClassInfo, name: string, ctx: FunctionContext): FuncInfo {
 		return synthesize(`<virtual dispatch>.${owner.name}.${name}<virtual>`, () => {
-			// `[]` is safe for a real-arg method: `resolveOverload` reads `args` only to pick among a genuine overload set, which this does not support.
+			// `[]` is safe for a real-arg method: arguments only pick among several bodies, which virtual dispatch does not support.
 			const base = ensureMethod(owner, name, [], ctx);
 			if (!base)
 				throw `internal: virtual dispatch requested for unknown method '${owner.name}.${name}'`;
