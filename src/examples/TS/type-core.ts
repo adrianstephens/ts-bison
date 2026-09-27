@@ -1152,10 +1152,10 @@ let depthBails = 0;
 
 // A named alias's body is a question of its own, resolved with a fresh `depth` budget: a chain of structural steps
 // (`Omit` -> mapped -> `Exclude` -> `keyof`) must not leave it none. Re-entering one with the same arguments is a cycle.
-const expanding = new Map<unknown, Set<string>>();
+const expanding = new WeakMap<object, Set<string>>();
 let aliasNesting = 0;
 const ALIAS_NESTING_LIMIT = 40;
-function resolveAliasBody(scope: Scope, alias: unknown, args: readonly Type[], body: () => Type, stopAtRef: boolean, ref: Type): Type {
+function resolveAliasBody(scope: Scope, alias: object, args: readonly Type[], body: () => Type, stopAtRef: boolean, ref: Type): Type {
 	const key	= args.map(a => typeKey(a)).join(',');
 	const open	= expanding.get(alias) ?? expanding.set(alias, new Set()).get(alias)!;
 	if (open.has(key)) {
