@@ -218,6 +218,10 @@ function argContext(a: Expr, declared: Type | undefined, sig: TS.CallSig, scope:
 	const constParam = declared.type === 'ref' && !declared.typeArgs ? sig.typeParams?.find(p => p.name === declared.name && p.const) : undefined;
 	if (constParam)
 		return constContext(constParam.constraint);
+	// As TS's `getApparentTypeOfContextualType`, a bare type parameter's context is its constraint.
+	const bare = declared.type === 'ref' && !declared.typeArgs ? sig.typeParams?.find(p => p.name === declared.name) : undefined;
+	if (bare)
+		return bare.constraint && argContext(a, bare.constraint, sig, scope);
 	// A GENERIC parameter still gives its tuple SHAPE to an array literal or a call (its type params land only as inert per-position
 	// hints, so `[[k, v]]` and `xs.map(x => [a, b])` become tuples), and itself to an `as const` argument, which reads only mutability.
 	const generic	= !!sig.typeParams?.some(p => T.mentionsTypeParam(declared, p.name));
@@ -1995,7 +1999,9 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 
 			case 'object': {
 				// A union context is first narrowed by this literal's own discriminant values, as TS does (`type: 'inter'` picks Inter).
-				const context = expected && discriminateContext(expected, e, scope);
+				// Inside a const context the contextual type is what it stands in for: a call there is ordinary (`{ entry: assign(...) }`).
+				const inner		= isConstContext(expected) ? expected.typeArgs?.[0] : expected;
+				const context	= inner && discriminateContext(inner, e, scope);
 				// A later property overrides an earlier one with the same key -- real JS object-literal semantics,
 				// and what lets a spread's own members participate (`{...X, key: override}` or `{key, ...X}`).
 				// One shape per ALTERNATIVE: a spread of a union distributes, as TS's `getSpreadType` does.
@@ -2091,7 +2097,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 							case 'field': {
 								// A literal stays literal where its context expects one (TS's isLiteralOfContextualType): `{ kind: "mod" }` as a `Mod`.
 								// A value `as const` reaches is itself in the const context, and does not widen.
-								const valueConst = isConstContext(expected) ? constContextOf(p.value!, expected.typeArgs?.[0] && key !== undefined ? contextualMember(expected.typeArgs[0], key, scope) : undefined) : undefined;
+								const valueConst = isConstContext(expected) ? constContextOf(p.value!, expectedMember) : undefined;
 								const _t = isConstContext(expected) && valueConst ? typeOf(p.value!, scope, false, valueConst, yieldCollector, err, stamp, overStamps)
 									: widenForContext(typeOf(p.value!, scope, false, expectedMember, yieldCollector, err, stamp, overStamps), expectedMember, scope);
 								if (key !== undefined)
