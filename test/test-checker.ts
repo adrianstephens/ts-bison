@@ -290,6 +290,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a tuple with a rest matches from both ends', "const v: [...string[], 'a' | 'b'] = ['x', 'y', 'a']; const w: [number, ...string[]] = [1, 2]; const t3 = ['x', 'y'] as const; const u: [string, string, 'a'] = [...t3, 'a']; const c = [...t3, 'a'] as const; const n: number = c;", [NOT_ASSIGNABLE('[1, 2]', '[number, ...string[]]'), NOT_ASSIGNABLE('readonly ["x", "y", "a"]', 'number')]],
 	['a homomorphic mapped parameter infers by reversing it', "declare function s<T>(i: { [K in keyof T]: () => T[K] }): T; const r: string = s({ c: () => 1 }); declare function k<C extends string>(i: { [K in C]: number }): C; const q: number = k({ c: 1, d: 2 }); declare function f<T>(o: T, p: Partial<T>): T; const o = { a: 5, b: 7 }; const w: string = f(o, { b: 9 });", ["is not assignable to type 'string'", NOT_ASSIGNABLE('"c" | "d"', 'number'), "is not assignable to type 'string'"]],
 	['a type-parameter parameter gives its constraint as context', "interface AF<A> { o?: A } declare function mk<A extends string>(): AF<A>; declare function cm<const C extends { e?: AF<'k'> }>(c: C): C; cm({ e: mk() }); declare function cn<C extends { e?: AF<'k'> }>(c: C): C; cn({ e: mk() });", []],
+	['an inference its constraint does not admit fails the argument', 'declare function g<T extends { a: string }>(t: T): T; g({ a: 1 });', ["Argument of type '{"]],
 ];
 
 (async () => {

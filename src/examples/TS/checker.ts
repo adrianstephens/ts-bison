@@ -1797,7 +1797,9 @@ export function inferTypeArgMap(sig: TS.CallSig, argTs: (Type | undefined)[], ty
 	sig.typeParams.forEach(p => {
 		const t = inferred.get(p.name);
 		if (t && !inference!.wasDefaulted(p.name)) {
-			map.set(p.name, t);
+			// As TS's `getInferredType`: an inference its constraint does not admit gives way to the constraint, and the argument then fails against it.
+			const constraint = p.constraint && T.substituteType(p.constraint, inferred);
+			map.set(p.name, constraint && !T.isAssignable(t, constraint, scope) ? constraint : t);
 			return;
 		}
 		const assumed = t ?? p.default ?? p.constraint ?? T.ANY;
