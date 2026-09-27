@@ -132,7 +132,7 @@ type BindingTarget	= JS.BindingTarget;
 type FunctionDecl	= JS.FunctionDecl<Type>;
 type MethodMember	= JS.Method<Type>;
 type CallNode		= Expr & { type: 'call' | 'new' };
-// A call as codegen compiles it: its source node, or the arguments of one codegen makes itself (`resolvedCall` resolves that, if it must).
+// Its source node, or only the arguments of a call codegen makes itself.
 type CallSite		= CallNode | Expr[];
 const argsOf		= (call: CallSite) => Array.isArray(call) ? call : call.arguments;
 const typeArgsOf	= (call: CallSite) => Array.isArray(call) ? undefined : call.typeArgs;
@@ -171,7 +171,6 @@ function rawElemKind(a: Type | undefined, resolve: (t: Type) => W.Type | undefin
 // A machine type's slot, as a value or an asm operand: a narrow int is held in the 32-bit type it widens to.
 const machineSlot = (m: T.Machine): W.Type => m === 'i8' || m === 'i16' ? 'i32' : m === 'u8' || m === 'u16' ? 'u32' : m;
 
-// What an element of `kind` storage is emitted as before it is stored: a packed element from the `i32` it is stored from.
 const elementValueType = (kind: W.ElementI): W.Type => kind === 'ref' ? W.REF_ANY_NULLABLE : kind === 'i8' || kind === 'i16' ? 'i32' : kind;
 
 const isInt32 = (w: W.Type | undefined): boolean => {
@@ -179,7 +178,6 @@ const isInt32 = (w: W.Type | undefined): boolean => {
 	return k === 'i32' || k === 'u32';
 };
 
-// A bigint's own representation, its limb array, whatever its nullability.
 const isBigLimbs = (w: W.Type): boolean => W.typeEq(W.isNullable(w) ? { ...w, nullable: false } : w, W.ARRAY.i32);
 
 // A function value's own properties that its closure struct stores, by field index (after `code` and `env`).
@@ -313,13 +311,11 @@ class FunctionContext extends W.FunctionContext {
 	// This function's own top-level statement list (not descending into a nested closure's own body -- the same boundary `ownBoundNames`/`collectFreeVars` use), consulted only by `ensureForwardHolder`.
 	// It finds a sibling `const`/`let` declared LATER in this same body that an EARLIER closure literal needs to forward-reference; set once after construction.
 	ownBody?:			Stmt[];
-	// The function's `var`s, declared up front (`hoistVars`).
 	readonly vars		= new Set<string>();
 	// Declarators whose initializers are compiling right now, innermost last -- see `ensureForwardHolder`.
 	initializing?:		JS.Var<Type>[];
 
 	// A one-shot hint for the *very next* expression about to be compiled: the enclosing declaration's own real TS type (a var_decl's `Expr[]`, or one array literal element's own `Expr`).
-	// Used only to contextually infer a generic call's own type param (`callTypeArgs`' storage-refinement policy).
 	// Set by `case 'var_decl'` and `case 'array'`'s per-element loop; always consumed-then-cleared by a `call` (`emitExpr`'s own entry), so it never leaks into an unrelated sub-expression (a call's own arguments, a nested literal).
 	// Deliberately narrow -- not a general "expected type" channel threaded through every expression.
 	contextualReturn?:	Type;
@@ -754,8 +750,7 @@ interface AssignTarget { wtype: W.Type; old?: number; write(tee: boolean): void 
 
 
 
-// An overloaded function is called only through its signatures, so an implementation whose return the checker inferred returns what
-// they do (`Rule(...)`'s `{rhs, action}` is a `Rule<T>`) -- not a shape of its own, whose struct depended on what was compiled first.
+// An overload set's implementation with an inferred return returns its signatures' type: a shape of its own would depend on compile order.
 function overloadedReturn(fn: TS.CallSig, checked: Type | undefined): Type | undefined {
 	if (!fn.inferredReturn || checked?.type !== 'object')
 		return undefined;
@@ -1160,7 +1155,7 @@ let openReads: ReadonlySet<Expr> = new Set();
 const VERIFY_OPEN_SHAPES	= !!process.env.DBG_VERIFYSHAPES;
 
 // A class's constructor implementations: `ensureCtor` specializes each for its arguments' layouts, as a named function is.
-// The checker's resolution of a call: its stamp, else the one a query leaves (a node codegen built).
+// The stamp, else the one a checker query leaves on a node codegen built.
 function callOf(e: CallNode, scope: Scope): CheckedCall | undefined {
 	if (!checkedCallOf(e))
 		checkerTypeOf(e, scope);
@@ -1171,7 +1166,6 @@ function callOf(e: CallNode, scope: Scope): CheckedCall | undefined {
 const memberTemplate	= new WeakMap<object, unknown>();
 const templateOf		= (m: unknown) => (typeof m === 'object' && m && memberTemplate.get(m)) || m;
 
-// The one of `bodies` a checker resolution names (`CallSig.origin`).
 function namedBody<M>(bodies: M[], checked: CheckedCall | undefined, label: string): M {
 	const origin	= templateOf(checked?.sig.origin);
 	const body		= bodies.find(d => templateOf(d) === origin);
@@ -1434,7 +1428,7 @@ function collectOpenShapes(
 				scope = saved;
 				return r;
 			};
-			// A named function's declared parameter is NOT a slot: the callee is compiled per argument layout (test `structuralParam`).
+			// A named function's declared parameter is NOT a slot: the callee is compiled per argument layout.
 			// A literal argument is still built AS that parameter's type, so what it holds does meet that type's members.
 			const notASlot = new WeakSet<object>();
 			walkerB(
@@ -1459,7 +1453,6 @@ function collectOpenShapes(
 					}
 					// A class's constructor, as a named function below: an argument lands in its parameter (a parameter property's field too),
 					// and one that does not escape is no slot, since the constructor is compiled per argument layout.
-					// The overload `ensureCtor` picks: the checker's, unless an `any` argument leaves it to the widest (`implementationOf`).
 					const ctors = e.type === 'new' ? (all => all.length > 1 && !e.arguments.some(a => T.isAny(checkerTypeOf(a, scope))) ? [namedBody(all, callOf(e, scope), T.exprKey(e))] : all)
 						((c => c ? ctorsOf(c) : [])(classDeclOf(checkerTypeOf(e, scope), scope))) : [];
 					if (e.type === 'new' && ctors.length)
@@ -1493,8 +1486,7 @@ function collectOpenShapes(
 								if (a.type !== 'object' && a.type !== 'array' && !fnAt(i) && !escapes(i))
 									notASlot.add(a);
 							});
-						// The body codegen compiles need not be the signature the checker chose (an overload's implementation, the widest for
-						// an `any` argument), so every candidate's parameter is a slot this value may reach -- `new Set([x])` fits `readonly T[]` and `Iterable<T>` alike.
+						// The compiled body need not be the chosen signature (an overload's implementation, the widest for an `any` argument), so every candidate's parameter is a slot this value may reach.
 						// Over-approximating costs speed; missing a slot miscompiles.
 						} else {
 							const fn	= T.resolve(scope, checkerTypeOf(unwrapAs(e.callee), scope));
@@ -2250,8 +2242,7 @@ function readsPastEnd(e: Expr, ctx: FunctionContext): boolean {
 	return T.unionMembers(T.resolve(ctx.scope, ctx.narrowedTypeOf(e)), ctx.scope).some(m => T.isNullish(m, ctx.scope));
 }
 
-// A numeric/bitwise binary op's instructions as data (`Inline`), keyed by `BINARY_OP_NAMES`'s method name. `proven` is the type the
-// result is known to fit: 32-bit `+ - *` stays in 32 bits only when it is `i32`/`u32`, else it is a number's exact `f64`.
+// `proven`: the type the result fits. 32-bit `+ - *` stays 32-bit only when that is `i32`/`u32`, else it is the exact `f64`.
 function numericOpInline(method: string, a: W.Type | undefined, b: W.Type | undefined, ctx: FunctionContext, proven?: W.Type): Inline {
 	const at = W.scalarKind(a), bt = W.scalarKind(b);
 	const t	=	at === 'i64' || bt === 'i64' ? 'i64'
@@ -2569,8 +2560,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// and a `bigint` only qualifies on a real `i64` slot; everything rejected here belongs to `ensureLazyGlobal`.
 	// Returns the FOLDED initializer the global must actually be registered with (`-99` is a `unary` node and
 	// the emitter accepts only a literal), so the test and the value used can't drift apart.
-	// A lib module-level value a wasm global can be INITIALIZED from (the entry module's own top-level test), registered on first
-	// use. Anything else -- an array, object, string, `new` -- is `lazyGlobalFor`'s.
+	// Only a value a wasm global can be initialized from; anything else is `lazyGlobalFor`'s.
 	function libGlobalFor(name: string) {
 		const decl	= LIB_DECL_MAP.get(name);
 		const eager	= decl?.type === 'var_decl' && decl.init ? eagerGlobalInit(decl.init, decl.typeAnnotation) : undefined;
@@ -2812,7 +2802,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return { params, result, hasRest, defaults, resolvedParams, restElem };
 	}
 
-	// A genuinely overloaded VALUE type (every member a 'call' signature): overloads are a type-checking-only fiction with one underlying function, and a value has no name (`implementationOf` handles named groups).
+	// An overload set as a VALUE has one underlying function and no name to pick an implementation by.
 	// So the overloads' physical signatures merge into ONE position by position: a param in every overload keeps its type, one missing from some becomes optional/nullable.
 	function mergeOverloadSigs(sigs: FullSig[]): FullSig | undefined {
 		if (!sigs.length)
@@ -3976,7 +3966,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return want;
 	}
 
-	// A lib function's index, compiled on first use.
 	function libFuncIndex(name: string): number {
 		const decl = LIB_DECL_MAP.get(name);
 		if (decl?.type !== 'function_decl')
@@ -4733,19 +4722,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			decl = functionDeclByName.get(homeKey(homeModule, name));
 			// A pre-seeded host import (`LIB_HOST_IMPORTS`) has no `FunctionDecl` to compile a body from -- a missing `decl` is only a real error when `funcs` doesn't already know the name either.
 			if (!decl && !funcs.has(name)) {
-				// `name` may be a plain (non-namespace) `import { foo }` binding local to `homeModule`: resolve it to the declaring
-				// module and retry there -- the same redirect a namespace-qualified call site's own `nsTarget` makes (`case 'call'`'s
-				// member-callee branch), just reached via a bare identifier instead of `NS.foo(...)`.
+				// A plain `import { foo }` binding: retried in the declaring module, as a namespace-qualified call is.
 				const imported = importedFunction(name, homeModule);
 				if (imported)
 					return emitCall(imported.name, call, ctx, expected, imported.module);
-				// `C(...)` where `C` names a CLASS: the primitive wrappers are called without `new`, and their constructors are
-				// the conversion (`String`'s is `return s.toString()`). Structural, not a name list -- a constructor that IGNORES
-				// its argument would silently compute the wrong value, hence the `wrapper/call` difftest cases and real constructors.
-				// The call's type arguments: `Array<undefined>(n)` says which instantiation it wants as plainly as
-				// `new Array<undefined>(n)` does (js-parser.ts's `holes`). A generic class called with none still throws --
-				// this path has no expression node to infer from, the way `case 'new'`'s `newTypeArgs` does.
-				// Constructing is codegen's own lowering, so the constructor is resolved as a `new` on the class (bare `args`).
+				// `C(...)` on a class calls its constructor, which is the conversion (`String`'s is `return s.toString()`); explicit type arguments pick
+				// the instantiation as `new C<T>()`'s do. Constructing is codegen's own lowering, so it is resolved as a `new` on the class.
 				const cls = ensureClass(name, typeArgsOf(call), ctx.scope);
 				if (cls) {
 					const ctor = ensureCtor(cls, args, ctx);
@@ -4994,15 +4976,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return wtype;
 	}
 
-	// Where a value is read or written. Each operand (a receiver, an index) is evaluated onto the stack at a representation
-	// its `emit` is given; `load` turns them into the value, `store` consumes them with the value above (absent: read-only).
-	// `tee` stores and keeps the value, where cheaper; `bounded`, for an element read that may run past the end (`readsPastEnd`), reads it absent there.
+	// Operands (a receiver, an index) are emitted at a representation their `emit` is given; `load` makes the value, `store` takes it above them.
+	// No `store`: read-only. `tee` stores and keeps the value where cheaper; `bounded` reads an element past the end as absent.
 	interface Operand { wtype: W.Type; emit(w: W.Type): void }
 	interface Place { wtype: W.Type; operands: Operand[]; load(): void; store?(): void; tee?(): void; bounded?(resultWtype: W.Type): void }
 
-	// The one classification of a place, for a read and (`write`) for a write: the kinds and their order are shared, so the two
-	// sides cannot drift apart; a kind whose value type differs by direction (an accessor's getter vs setter) picks by `write`.
-	// `undefined`: a name bound to nothing a place can hold.
+	// One classification for reads and writes, so the two cannot drift; a kind whose type differs by direction (getter vs setter) picks by `write`.
 	function resolvePlace(target: Expr, ctx: FunctionContext, write = false): Place | undefined {
 		// The value into a named local, for a store that calls a method with it; a chainable result (`Map.set`'s `this`) is dropped.
 		const storeByCall = (wtype: W.Type, call: (name: string) => W.Type) => () => {
@@ -5057,8 +5036,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// `emitAs`: the receiver may be a boxed `anyref` (a ref-kind array element), and a struct access needs the real narrowed ref.
 			const receiver	= (wtype: W.Type) => expr(target.object, wtype);
 
-			// A dynamic object (`{[k: string]: V}`, routed to `Map` -- `indexSignatureValueType`): `o.a` is `o['a']`, the key's
-			// entry, never the map's own members (`env.size` reads the `'size'` key).
+			// A dynamic object (`{[k: string]: V}`, a `Map`): `o.a` is the key's entry, never one of the map's own members.
 			if (cls && !isOptionalChainLink(target) && indexSignatureValueType(T.resolve(ctx.scope, ctx.narrowedTypeOf(target.object))) && methodSig(cls, 'get', ctx)) {
 				const key: Expr = Literal(prop);
 				if (!write)
@@ -5198,7 +5176,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const n		= ctx.tempCounter++;
 				const ids	= { obj: Identifier(`#keyobj$${n}`), key: Identifier(`#key$${n}`), val: Identifier(`#keyval$${n}`) };
 				const isKey	= (f: { name: string }) => Binary<Expr, '==='>('===', ids.key, Literal(f.name));
-				// The operands into the named locals the synthesized comparisons read, declared on first use.
 				const hold	= (id: Identifier, wtype: W.Type, t: Type) => ctx.emit(I.local.set((ctx.lookup(id.name) ?? ctx.declareValue(id.name, wtype, t)).index));
 				const holdOperands = () => { hold(ids.key, keyWtype, T.STRING); hold(ids.obj, cls.thisWtype!, cls.thisTsType!); };
 				return { wtype: W.REF_ANY_NULLABLE, operands: [expr(target.object, cls.thisWtype!), expr(target.index, keyWtype)],
@@ -5247,8 +5224,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return undefined;
 	}
 
-	// A place's value: its operands, then `load`. A `?.` link tests its receiver first and reads nothing when that is nullish; a
-	// `bounded` place is checked against its length.
 	function emitPlaceRead(e: Expr, place: Place, ctx: FunctionContext): W.Type {
 		const [recv, ...rest] = place.operands;
 		// The absent-able value as its own type is held (a number's box is `f64`, whatever the place's compact form).
@@ -5276,9 +5251,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return place.wtype;
 	}
 
-	// Two questions: whether the current value needs reading at all (`'none'`, only a plain `=` skips it), and whether it needs
-	// preserving for `.old` (`'keep'`, postfix `++`/`--`) or just combining once (`'discard'`). `held`: the place's operands go
-	// into locals even for `'none'` -- a conditional target's arms cannot leave them on the stack.
+	// `old`: `'none'` for a plain `=`, `'keep'` for postfix `++`/`--`, else `'discard'`.
+	// `held`: operands go into locals even for `'none'` -- a conditional target's arms cannot leave them on the stack.
 	function emitAssignTarget(target: Expr, ctx: FunctionContext, old: 'none' | 'discard' | 'keep', held = old !== 'none'): AssignTarget {
 		if (target.type === 'assign' && isPurePath(target.target)) {
 			// `(a.b ??= []).push(x)`: the assignment runs first, and its own target is where the write-back goes (a wasm array's
@@ -6065,7 +6039,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				const place = resolvePlace(e, ctx);
 				if (place)
 					return emitPlaceRead(e, place, ctx);
-				// A plain named function read as a value (`ensureFunctionValueWrapper`), or an `import { foo }` binding of one.
 				const fnValue = functionValueDecl(e, ctx);
 				if (fnValue)
 					return emitFunctionValue(fnValue, want, ctx);
@@ -8073,10 +8046,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		});
 	}
 
-	// The instantiation of generic `decl` (the body compiled) a call resolved to: the checker's own type arguments where it resolved `decl` itself,
-	// else the ones under which `decl` realizes the signature it did resolve (an overload's implementation, a lib body behind a declared one).
-	// Codegen POLICY on top: a storage refinement (`i32`, an alias of `number`) is a narrower REPRESENTATION, kept wherever nothing asks otherwise;
-	// a context that names the base type itself (`const b: number[] = xs.map(charCode)`) is what the result is stored as, so it instantiates there.
+	// The type arguments the checker resolved `decl` with, or under which `decl` realizes the signature it resolved (an overload's implementation).
+	// A storage refinement (`i32`) stays, unless the context names its base type: the result is stored as that, so it instantiates there.
 	type Expected = Type | (() => Type);
 	function callTypeArgs(decl: JS.CallSig<Type>, checked: CheckedCall | undefined, ctx: FunctionContext, explicit: boolean, expected?: Expected): Map<string, Type> {
 		const typeParams	= decl.typeParams!;
@@ -8111,7 +8082,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 	// Resolves a generic top-level function call to its monomorphized `FuncInfo`, cached under the same composite-key shape `ensureClass` uses for `Box<number>` (`identity<number>`).
-	// Its type arguments are the ones the checker resolved the call with (`callTypeArgs`), explicit or inferred.
 	// The instance is checked as a declaration of its own: its narrowing depends on the type arguments (`typeof x === 'string'` on `T | string` after `Array.isArray`), which the template can't see.
 	function instantiateDecl(decl: FunctionDecl, map: Map<string, Type>, homeModule: string): FunctionDecl {
 		const inst = { ...substituteTypeParams(map).statement(decl)!, typeParams: undefined } as FunctionDecl;
@@ -9317,9 +9287,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return callOf(name ? JS.Call(JS.Member(receiver, name), call) : { type: 'new', callee: receiver, arguments: call }, scope);
 	}
 
-	// Which of `decls` a call compiles: the only body, or the one the checker's resolution names. Codegen POLICY on top: an argument that is
-	// statically `any` fits every overload, but its real type is known only at run time, so it takes the candidate whose parameter accepts
-	// every other's -- the one written to tell them apart (`Number(value: number | bigint | string | boolean)`).
+	// A statically-`any` argument fits every overload but its type is known only at run time, so it takes the candidate whose
+	// parameter accepts every other's -- the one written to tell them apart.
 	function implementationOf(owner: ClassInfo, name: string | undefined, decls: MethodMember[], call: CallSite, ctx: FunctionContext): MethodMember {
 		const bodied = decls.filter(d => d.body);
 		if (bodied.length < 2)
@@ -9478,8 +9447,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return info;
 	}
 
-	// `call` picks the body when `name` has more than one, and a generic method's own type arguments (`implementationOf`, `callTypeArgs`);
-	// an empty argument list probes a one-body method's signature.
+	// An empty argument list only probes a one-body method's signature.
 	function ensureMethod(owner: ClassInfo, name: string, call: CallSite, callerCtx: FunctionContext): FuncInfo | undefined {
 		const decls		= owner.methodDecls.get(name);
 		const fullName	= `${owner.name}.${name}`;
@@ -9679,9 +9647,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		});
 	}
 
-	// `x[i]` with a NUMBER key where `x` is erased: whatever holds elements (a string, a class with an index accessor) reads its own,
-	// and anything else looks `i` up as the string key it is in JS. A read out of range, or not an integer, is `undefined`; a write
-	// at a non-negative integer is the element write a typed `x[i] = v` makes, and at any other key the key's.
+	// A number key on an erased receiver: an element holder reads or writes its own element (a read past the end is `undefined`);
+	// any other key is the string key JS makes of it.
 	function ensureAnyIndex(kind: 'get' | 'set'): FuncInfo {
 		return synthesize(`<any index ${kind}>`, () => ({
 			params: [anyParam('recv'), { key: 'idx', wtype: 'f64' as W.Type, tsType: T.NUMBER }, ...(kind === 'set' ? [anyParam('value', W.REF_ANY_NULLABLE)] : [])],

@@ -1295,8 +1295,7 @@ function checkExcessProps(lit: Expr, target: Type, pos: Location, targetScope: S
 
 function hoist(block: Stmt[], scope: Scope) {
 	const fnGroups = new Map<string, JS.FunctionDecl<any>[]>();
-	// `declare global { ... }` where this block already IS the global space (the lib's root, a script): its body declares here, ambient
-	// by grammar. Not yet in a module, which must merge into the global space instead (still ignored there, as before).
+	// `declare global` in a block that is already global (the lib's root, a script) declares here; a module's is not merged yet.
 	const inGlobal	= !scope.parent || scope.globalSpace;
 	const stmts		= block.flatMap(s => inGlobal && s.type === 'module_decl' && s.name === 'global' ? (s.body as Stmt[]).map(d => d.type === 'var_decl' ? { ...d, ambient: true } : d) : [s]);
 
@@ -1831,7 +1830,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 		return next && T.rangeToType(next);
 	}
 
-	// A step's value (`x + a` in `x = x + a`) is the stepped range: by the user's rule it never overflows, and codegen reads it.
+	// A step's value (`x + a` in `x = x + a`) is the stepped range, which never overflows its machine int.
 	function stampStep(value: Expr, r: T.NumRange | undefined): T.NumRange | undefined {
 		if (r && stamp && !narrowing)
 			(value as { checkedType?: Type }).checkedType = T.rangeToType(r);
