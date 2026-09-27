@@ -1150,6 +1150,34 @@ function reduceIntersection(t: TS.IntersectionType, scope: Scope, depth: number)
 // How many times `resolve` has run out of depth: a result produced while one did depends on the caller's depth, not on the type.
 let depthBails = 0;
 
+// A named alias's body is a question of its own, resolved with a fresh `depth` budget: a chain of structural steps
+// (`Omit` -> mapped -> `Exclude` -> `keyof`) must not leave it none. Re-entering one with the same arguments is a cycle.
+const expanding = new Map<unknown, Set<string>>();
+let aliasNesting = 0;
+const ALIAS_NESTING_LIMIT = 40;
+function resolveAliasBody(scope: Scope, alias: unknown, args: readonly Type[], body: () => Type, stopAtRef: boolean, ref: Type): Type {
+	const key	= args.map(a => typeKey(a)).join(',');
+	const open	= expanding.get(alias) ?? expanding.set(alias, new Set()).get(alias)!;
+	if (open.has(key)) {
+		scope.hitDepthLimit('Scope.resolve(circular alias)');
+		depthBails++;
+		return ref;
+	}
+	if (aliasNesting >= ALIAS_NESTING_LIMIT) {
+		scope.hitDepthLimit('Scope.resolve(alias nesting)');
+		depthBails++;
+		return ANY;
+	}
+	open.add(key);
+	aliasNesting++;
+	try {
+		return resolve(scope, body(), undefined, stopAtRef);
+	} finally {
+		aliasNesting--;
+		open.delete(key);
+	}
+}
+
 export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): Type {
 	const idx = stopAtRef ? 1 : 0;
 	const slot = scope.resolveCache?.get(t);
@@ -1449,15 +1477,13 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 						return t;
 					const entry = ns.type(name);
 					if (entry) {
-						if (!entry.typeParams?.length)
-							return resolve(ns, entry.type, depth - 1, stopAtRef);
-						if (!t.typeArgs) {
-							entry.defaultSubstitution ??= substituteType(entry.type, typeArgMap(entry.typeParams, undefined));
-							return resolve(ns, entry.defaultSubstitution, depth - 1, stopAtRef);
-						}
-						const tparams	= entry.typeParams;
+						const tparams = entry.typeParams;
+						if (!tparams?.length)
+							return resolveAliasBody(ns, entry, [], () => entry.type, stopAtRef, t);
+						if (!t.typeArgs)
+							return resolveAliasBody(ns, entry, [], () => entry.defaultSubstitution ??= substituteType(entry.type, typeArgMap(tparams, undefined)), stopAtRef, t);
 						const args		= [...typeArgMap(tparams, t.typeArgs).values()];
-						const subst		= (as: Type[]) => resolve(ns, substituteType(entry.type, new Map(tparams.map((p, i) => [p.name, as[i]]))), depth - 1, stopAtRef);
+						const subst		= (as: Type[]) => resolveAliasBody(ns, entry, as, () => substituteType(entry.type, new Map(tparams.map((p, i) => [p.name, as[i]]))), stopAtRef, t);
 						// A conditional alias whose CHECK TYPE is a naked type parameter DISTRIBUTES over a
 						// union argument: `Extract<A | B, U>` is `(A extends U ? A : never) | (B extends U ?
 						// B : never)`. Tested as a whole instead, the union isn't assignable to the `extends`

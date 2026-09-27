@@ -110,6 +110,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a loop exit knows its counter', 'let i = 0; for (; i < 3; i++) {} let q = ""; q = i;', ["Type '3' is not assignable to type 'string'"]],
 	['a countdown ends in range', 'let m = 10; while (m > 0) m -= 2; let q = ""; q = m;', ["Type 'number[-1..0] (int)' is not assignable"]],
 	['++ never overflows its i32 (the user\'s rule)', 'declare const c: boolean; let k = 0; while (c) k++; let q = ""; q = k;', ["Type 'number[0..2147483647] (int)' is not assignable"]],
+	['an alias chain deeper than one resolve budget', 'type A0 = { x: number }; type A1 = A0; type A2 = A1; type A3 = A2; type A4 = A3; type A5 = A4; type A6 = A5; type A7 = A6; type A8 = A7; type A9 = A8; type A10 = A9; type A11 = A10; type A12 = A11; declare const v: A12; const q: string = v.x;', [NOT_ASSIGNABLE('number', 'string')]],
 	['a function\'s own arguments',	'function f() { const q: string = arguments; }',										[NOT_ASSIGNABLE('IArguments', 'string')]],
 	// `var` is function-scoped: it binds in its body's scope, from any nested block, and a namespace body is its own
 	['var after its loop',			'function f() { for (var i = 0; i < 3; i++) {} const q: string = i; }',					[NOT_ASSIGNABLE('number', 'string')]],
