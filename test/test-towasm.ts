@@ -9068,6 +9068,12 @@ async function main() {
 			}
 		`);
 		check('a closure calls a generic with a const declared after it', fr.laterConst(), 50);
+
+		const og = await compile(`
+			function doubled(xs?: number[]): number { return xs?.map(x => x * 2).length ?? -1; }
+			export function optGeneric(): number { return doubled([1, 2, 3]) * 10 + doubled(); }
+		`);
+		check('a?.m() on a generic method', og.optGeneric(), 29);
 		check('uninitialized let: nullable', u.nullable(1) * 10 + u.nullable(0), 69);
 		check('uninitialized let: non-nullable ref', u.nonNull(1) * 10 + u.nonNull(0), 34);
 		check('uninitialized let: captured and assigned by a closure', u.captured(), 5);

@@ -4852,7 +4852,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				if (c.recv.optional) {
 					const w = wtypeOf(e, ctx);
 					const [held, result] = c.kind === 'method'
-						? [c.owner.thisWtype && typeof c.owner.thisWtype !== 'string' ? c.owner.thisWtype : wtypeOf(recv, ctx)!, methodSig(c.owner, c.name, ctx)?.result]
+						? [c.owner.thisWtype && typeof c.owner.thisWtype !== 'string' ? c.owner.thisWtype : wtypeOf(recv, ctx)!, ensureMethod(c.owner, c.name, e, ctx)?.result]
 						: [W.REF_ANY, c.kind === 'union' ? w ?? want ?? W.REF_ANY : w && w !== 'void' ? w : W.REF_ANY];
 					if (!result)
 						throw `'a?.${c.name}(...)' is not supported -- only a plain user-defined method (not a 'Math'/prelude intrinsic) can be guarded by '?.' in this pass`;
