@@ -109,11 +109,12 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    **Open, the user's call:** TS's inference PRIORITY (a callback's return outranks the destination) needs `settleFromReturn`
    deleted, which breaks the towasm test "an arrow's inferred return yields to its caller's context": codegen builds
    `rule(x => ({ type: 'h', s }))` as the shape the checker infers, not the `F | H` its caller reads -- flow-directed literal
-   layout, which the user deferred. The 56 `'get'` survey rows PREDATE this work (in the `db83cf8` run): `ownerOf(WAT)` on a
-   namespace receiver (`WAT.parseAsmBody(...)` in `makeAsm`) builds the namespace's object shape, and an export typed
-   `TypeT<any>` (@isopodlabs/binary) has a `get` field that is an intersection of two function types, with no representation.
-   Found, not fixed: a `CM<number>` (a union of generic interfaces) passed to a `CM<any>` parameter traps -- the two unions'
-   member structs differ (`A<number>` vs `A<any>`); no call resolution involved.
+   layout, which the user deferred. DONE: a namespace qualifying a call builds no object (`395543b`); a union of generic
+   instances meets the union it is passed as (`04f1229`, fixed by `f198436`: a value member pairs ONLY with its own
+   declaration's instantiation, and a NON-class generic is sketched by `layoutArgs` as `openKey` keys it -- a class keeps its
+   args' layouts, `ensureClass` collapses them only for a method-less class). Those 56 survey rows now stop at a NEW blocker
+   (59 rows): `cannot convert Generator<"f64"|"f32"|...> to Generator<any,...>` in `makeAsm`'s `for (const type of new
+   Set<NumericType>(...))` -- a generic CLASS instance meeting its `any` instantiation; whole-program, not reproducible alone.
    **DONE step 3:** `classifyCall(e, ctx, want)` decides a call's `Callee` once (asm, `.call`, self-recursion, declared function incl.
    import/namespace, construct incl. `C(x)` on a class, `Object` intrinsic, builtin, static, method/super, union, any-dispatch,
    closure, any-callee); `emitCallee` emits it -- `case 'call'` and `case 'new'` are one line. `emitGuardedCall` is the one `?.` guard
@@ -121,7 +122,13 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    (`ensureAnyDispatch`, `ensureAnyCallDispatch`); `emitCall` lost its import/class fallback. Suite WAT byte-identical;
    backend.ts -52 lines. Not merged, deliberately: the analysis pass's two callee resolvers (`calleeOf` for escaping params,
    `monomorphized` for slots) answer slightly different questions (nested `function_decl`s), so unifying them is a behaviour change.
-   Still by NAME, not the stamp: `namedCallee` (a top-level `const f = () => ...` has no signature `origin` to read).
+   DONE `e92fd8e`: `namedCallee` reads the stamp (arrow/function-expression signatures carry an `origin`).
+   Task 4 (consolidate `case 'binary'` and the object literal): compound assignment DONE (`1b96123`: the binary expression
+   over the old value held by name, typed as the assignment -- the checker types `x += a` as the stepped range; `s += 1` on a
+   string and `**=` on any target now work; +0.4% WAT from the held value's set/get). NOT done: the binary case's own ladder
+   (typeof test, &&/||, ??, string concat, bigint native, owner method/`compare`, numeric inline) and the object literal
+   (~265 lines). Found: a small bigint held as a machine int meeting `BigInt.add` fails (`s = s + 1n`, `cannot convert
+   arr:i32 to i32`) -- the limb result cannot narrow back into the int slot.
    `assistant/callstamp-probe.ts '<src>'` prints a snippet's stamps (sig, origin, type args).
    **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`
    (`541f9c3`, 133 decls); `noteTypes` opened an ARRAY type on differing element SKETCH, now on differing element STORAGE
