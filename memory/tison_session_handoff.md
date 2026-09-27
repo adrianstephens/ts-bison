@@ -131,8 +131,10 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    Root, pre-existing (same with the alias-budget change reverted): binary-libs' `wasm.Instr = bin.ReadType<typeof Instr>`,
    where `Instr` is a `bin.Switch(...)` over the whole opcode table (spreads of `mapTable(...)`), does NOT resolve in tison's
    checker -- a parameter typed `wasm.Instr` gets no representation and no errors, so `WatInstr` cannot narrow on `op` and the
-   callback's `a` gets no contextual type. Next: find which step of typing that `bin.Switch(...)` initializer (or ReadType over
-   it) fails -- a deep type-level computation. Also 3 peg.ts rows: `cannot convert Generator<any> to
+   callback's `a` gets no contextual type. DONE `18bc93b`..`cc1e63e` (9 checker commits): generic spread, `infer` vs primitives/
+   methods, PromiseLike, `!` context, union base-matching, variadic tuples, reverse mapped inference, type-param context,
+   constraint-checked inference -- makeInstr/Switch/NoPromise now type. **Next:** the full `Instr` evaluation RUNS AWAY
+   (45 CPU min, killed) -- profile with macOS `sample <pid>` on a probe of `ReadType<typeof Instr>` in `assistant/rt/`. Also 3 peg.ts rows: `cannot convert Generator<any> to
    Generator<NonTerminal>` (the reverse direction; not investigated).
    **DONE step 3:** `classifyCall(e, ctx, want)` decides a call's `Callee` once (asm, `.call`, self-recursion, declared function incl.
    import/namespace, construct incl. `C(x)` on a class, `Object` intrinsic, builtin, static, method/super, union, any-dispatch,
@@ -210,6 +212,11 @@ suites miss (it found the `x as T` operand gap), so run it after a change to how
 Run from the workspace root with the ABSOLUTE script path (a relative one failed when the shell cwd drifted).
 
 ## Open, NOT fixed
+
+- **Diagnostic positions are the NEXT token's** (the LALR reduce stamps `actionTok.pos`), so an error can sit lines below
+  its node; corpus A/B then shows a real tsc error on a different line. Fix: record each frame's first-token pos.
+- A non-bare `declare const x: typeof f` annotation resolves eagerly at hoist time (probe with a type alias instead).
+- `NoPromise<Promise<'z'>>` does not yield `'z'` (infer through `then`'s callback parameter); numeric key `0x00` prints as "0x00".
 
 - **Found 2026-09-22:** `gen.next()` with `N = undefined` demands an argument (checker/lib);
   class-NAME triggers remain (`Map` in `ensureAnyEntries`, `Array` in `expandArrayMembers`); `var_decl`'s three
