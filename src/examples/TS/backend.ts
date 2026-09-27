@@ -780,6 +780,13 @@ function wantedShape(want: W.Type | undefined, self: W.Type): W.Type {
 	return W.isRef(want) && W.isRef(self) ? want : self;
 }
 
+// A discriminant: a field declared as literals must share one of `values`; either side naming no literals admits anything.
+function admitsLiterals(declared: Type | undefined, values: readonly unknown[] | undefined): boolean {
+	const declaredVals = values && T.literalValues(declared ?? T.ANY);
+	return !values || !declaredVals || declaredVals.some(v => values.includes(v));
+}
+const writtenLiteral = (e: Expr) => e.type === 'literal' ? [e.value] : undefined;
+
 interface LocalField { index: number; wtype: W.Type; tsType: Type }
 
 // ===================================================================
@@ -3380,14 +3387,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			props.set(p.key, p.value);
 			explicit.add(p.key);
 		}
-		// A literal may legitimately omit a candidate's own *optional* fields (TS object-literal-against-interface
-		// semantics), so this is not an exact field-SET match: it names no field the candidate lacks, and no required
-		// field goes unfilled. `new Set`: one `ClassInfo` can be reachable under more than one key (a named
-		// alias/interface and its structurally identical anonymous shape share one -- see `ensureObjectShape`), and
-		// counting it twice fails the "exactly one candidate" test below. The field TYPES must accept the literal's
-		// own values, not just share names (the same check, and the same "unknown declared type is not judged"
-		// tolerance, `matchObjectShapeByType` makes), or it can't be stored in it (`{sig: Sig}` into `{sig: Meth}`).
-		// A written value is built in its field's context; a SPREAD's already has a layout, which the field must hold.
+		// A candidate names every key given, leaves no required field unfilled, and its field types accept the values: a written one is built in its
+		// field's context, a spread's already has a layout the field must hold. `new Set`: one class may be reachable under two keys.
 		const fits = (cls: ClassInfo) => [...props].every(([k, value]) => {
 			const declared = cls.fieldDeclaredType(k, global);
 			if (!declared)
@@ -3416,12 +3417,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (candidates.length === 0)
 			return fallback();
 
-		const matches = candidates.filter(cls => [...props].every(([key, value]) => {
-			if (value.type !== 'literal')
-				return true;
-			const vals = T.literalValues(cls.fieldDeclaredType(key, global) ?? T.ANY);
-			return !vals || vals.includes(value.value);
-		}));
+		const matches = candidates.filter(cls => [...props].every(([key, value]) => admitsLiterals(cls.fieldDeclaredType(key, global), writtenLiteral(value))));
 		return matches.length === 1 ? matches[0] : matches.length === 0 || !ctx.contextualReturn || T.isAny(ctx.contextualReturn) ? fallback() : undefined;
 	}
 
@@ -3464,22 +3460,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		);
 		if (candidates.length === 1)
 			return candidates[0];
-		// No declared interface/class has this exact field set either -- the same genuinely-anonymous-type gap
-		// `matchObjectShape`'s expression-level counterpart falls back to `ensureAnonObjectShape` for (its own
-		// comment), e.g. a bare `const mapSig = {...}`'s inferred var_decl type (never named via `interface`/`type X = ...`),
-		// not just an expression flowing straight through. Also reached when every name-matching candidate is ruled out
-		// by its own discriminant (`matches.length === 0` below): the same "nothing real represents this shape"
-		// outcome found one step later, e.g. `{type, body}` matching both `static_block` and `FunctionExpr`/`Arrow`.
+		// No declared shape has this field set, or (below) every candidate's discriminant rules it out: the type is anonymous.
 		if (candidates.length === 0)
 			return orElse();
 
-		const matches = candidates.filter(cls => [...props].every(([key, propType]) => {
-			const wantVals = T.literalValues(propType);
-			if (!wantVals)
-				return true;
-			const gotVals = T.literalValues(cls.fieldDeclaredType(key, global) ?? T.ANY);
-			return !gotVals || gotVals.some(v => wantVals.includes(v));
-		}));
+		const matches = candidates.filter(cls => [...props].every(([key, propType]) => admitsLiterals(cls.fieldDeclaredType(key, global), T.literalValues(propType))));
 		return matches.length === 1 ? matches[0] : matches.length === 0 ? orElse() : undefined;
 	}
 
@@ -3764,11 +3749,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// the ONE member it represents first: `matchObjectShape` only scans already-*registered* classes (`classes`), so the
 	// first literal of a shape (nothing yet built the interface's "official" struct via `ownerFor`) would build a
 	// narrower anon struct from its written properties than `ownerFor` later builds -- the exact mismatch that makes
-	// `ensureUnionFieldDispatch`'s `ref.test` cascade trap. Uses `ctx.contextualReturn` (the same mechanism `case
-	// 'array'`'s contextual-kind check relies on) to see the declared union, then matches the literal's discriminant
-	// value(s) against each member's declared literal type -- the same tiebreak
-	// `matchObjectShape`/`matchObjectShapeByType` use, before structural-only guessing. Requires one literal-valued
-	// property and exactly one matching member; ambiguity falls through to `matchObjectShape`'s own (unaffected) existing behavior.
 	// The context may BE this literal's shape, with no name of its own: a field's declared type, an unannotated arrow's inferred
 	// return (`{ sig: { params, result }, typeIndex }`). Resolved by TYPE, which settles declared-vs-anonymous the same way a
 	// named target does -- `matchObjectShape` cannot, since several declared shapes may carry the same field NAMES.
@@ -3794,6 +3774,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return value ? ensureClass('Map', [TS.RefType('string'), value]) : undefined;
 	}
 
+	// The declared union member (`ctx.contextualReturn`) the literal's written discriminants pick, before any structural guess.
 	function matchContextualUnionMember(e: JS.ObjectExpr<Type>, ctx: FunctionContext): ClassInfo | undefined {
 		if (!ctx.contextualReturn)
 			return undefined;
@@ -3815,20 +3796,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return undefined;
 		const matches = shapes.filter(({ objT }) => {
 			const fieldNames = new Set(objT.members.filter((m): m is TS.TypeMember & { type: 'property'; key: string } => m.type === 'property' && typeof m.key === 'string').map(m => m.key));
-			// The literal must name no field this member doesn't declare (an excess-property-style check -- otherwise
-			// `Field`'s own `key`/`typeAnnotation` names would equally "fit" `static_block`, which declares neither); a
-			// field this member declares as a real discriminant must admit this literal's value among its possible
-			// values -- one with no such signal isn't required to "match" anything.
+			// Excess-property style: the literal names no field this member doesn't declare, and a declared discriminant admits its value.
 			const required = objT.members.flatMap(m => m.type === 'property' && !hasMod(m, 'optional') ? [T.memberKey(m.key)] : []);
-			return [...props.keys()].every(k => fieldNames.has(k)) && (!supplied || required.every(k => supplied.has(k))) && [...props].every(([key, value]) => {
-				if (value.type !== 'literal')
-					return true;
-				const m = objT.members.find(m => m.type === 'property' && m.key === key);
-				if (m?.type !== 'property')
-					return false;
-				const vals = T.literalValues(m.typeAnnotation);
-				return !vals || vals.includes(value.value);
-			});
+			return [...props.keys()].every(k => fieldNames.has(k)) && (!supplied || required.every(k => supplied.has(k)))
+				&& [...props].every(([key, value]) => admitsLiterals(objT.members.find((m): m is TS.TypeMember & { type: 'property' } => m.type === 'property' && m.key === key)?.typeAnnotation, writtenLiteral(value)));
 		});
 		const owners = matches.map(m => ownerFor(m.raw) ?? matchObjectShapeByType(m.objT));
 		if (owners.length === 1)
@@ -4309,9 +4280,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	function emitTypeofTest(operand: Expr, tag: string, ctx: FunctionContext): boolean {
 		const t		= ctx.narrowedTypeOf(operand);
 		const answer = (v: 0 | 1) => {
-			// Still evaluated, for its side effects, exactly as an expression statement would.
-			if (emitExpr(operand, ctx, 'void') !== 'void')
-				ctx.emit(I.drop);
+			emitDiscarded(operand, ctx);
 			ctx.emit(I.i32.const(v));
 			return true;
 		};
@@ -4401,6 +4370,23 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return;
 		}
 		emitTruthyOf(emitExpr(e, ctx), ctx.narrowedTypeOf(e), ctx);
+	}
+
+	function emitDiscarded(e: Expr, ctx: FunctionContext): void {
+		if (emitExpr(e, ctx, 'void') !== 'void')
+			ctx.emit(I.drop);
+	}
+
+	// `a && b`/`a || b`/`a ?? b` over a left already on the stack: `right` runs in the arm the operator hands over to, `keep` in the other.
+	function emitShortCircuit(operator: '&&' | '||' | '??', leftWtype: W.Type, leftType: Type, wtype: W.Type, right: () => void, keep: (held: W.Local) => void, ctx: FunctionContext): void {
+		const held = ctx.declareLocal(`$logic$${ctx.tempCounter++}`, leftWtype);
+		ctx.emit(I.local.tee(held.index));
+		if (operator === '??')
+			ctx.emit(I.ref.is_null);
+		else
+			emitTruthyOf(leftWtype, leftType, ctx);
+		const takesRight = operator !== '||';
+		ctx.emitIf(toValType(wtype), takesRight ? right : () => keep(held), takesRight ? () => keep(held) : right);
 	}
 
 	// Split out of `emitTruthy` so `&&`/`||` can test their left operand after teeing it into a local -- re-emitting the
@@ -5220,8 +5206,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		ctx.emit(I.local.set(local.index));
 		for (const w of call.writes) {
 			const slot: Expr = Member(Identifier(name), w.key);
-			if (emitExpr(Assign(slot, w.value), ctx, 'void') !== 'void')
-				ctx.emit(I.drop);
+			emitDiscarded(Assign(slot, w.value), ctx);
 		}
 		ctx.emit(I.local.get(local.index));
 		return wtype;
@@ -6359,8 +6344,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// Every expression but the last runs purely for its side effects (`emitStmt`'s own `'void'`-then-`I.drop` idiom); only the last one's value (and `want`) matters.
 			case 'sequence':
 				for (let i = 0; i < e.expressions.length - 1; i++)
-					if (emitExpr(e.expressions[i], ctx, 'void') !== 'void')
-						ctx.emit(I.drop);
+					emitDiscarded(e.expressions[i], ctx);
 				return emitExpr(e.expressions[e.expressions.length - 1], ctx, want);
 
 			// A ref-kind element (`string[]`, a class array, ...) needs `REF_ANY` as the per-element target -- `coerceTop`'s widen-to-`any` case boxes each one, not
@@ -6369,13 +6353,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// a freshly synthesized anonymous shape (`ensureAnonObjectShape`) only when no declared type matches. Fields push in the *shape's own declared order*
 			// (`struct.new` needs every field value up front, in that fixed order), not the literal's written order -- looked up from its properties by name.
 			case 'object': {
-				// `want` naming one class wins outright when it does; otherwise a real declared union target (`ctx.contextualReturn`) discriminant-matched to one member
-				// wins next, which guarantees the exact same struct `ownerFor` would independently build for that member later -- `matchObjectShape`'s own candidate scan
-				// cannot, since nothing may have triggered building the interface's "official" struct yet. `matchObjectShape`'s structural/discriminant match runs only
-				// once both give up, most commonly for a `REF_ANY` target (a generic callback's own return value, boxed as `any` per `typeOf`'s own union case).
-				//
-				// A DECLARED shape first, then the union-shaped path, and an anonymous shape only after both: a written discriminant whose value is a union of literals
-				// (`{ type: kind, ... }`, `kind: 'f' | 'c'`) fits no single member, and taken as anonymous it built a struct no reader of the union could ever test for.
+				// A declared shape first (the one `ownerFor` builds for that type), then the union-shaped literal, and an anonymous shape last: a discriminant
+				// whose value is a union of literals fits no single member, and as anonymous it would build a struct no reader of the union tests for.
 				const split = conditionalSpread(e, ctx);
 				if (split)
 					return emitExpr(split, ctx, want);
@@ -6399,24 +6378,22 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					throw "an object literal needs a known target type (e.g. a 'const x: Point = {...}' with a plain 'type Point = {...}' alias) -- not supported here";
 				}
 
-				// A dynamic object -- this literal's target type was a structural index signature, `{[k: string]: V}`, routed to `Map<string, V>` by `indexSignatureValueType` --
-				// constructs via the real constructor plus one `.set(key, value)` call per property, not struct-field assignment: no fixed fields to assign at all, the whole point
-				// is an arbitrary, runtime key set. `set` returns `this`, so each call's result is already the next one's receiver -- no scratch local needed.
+				// A dynamic object (`{[k: string]: V}`, a `Map`) is its constructor plus one `set` per key. Without a spread, each `set`'s
+				// returned `this` is the next one's receiver; a spread walks its operand's keys, so the map is held in a local.
 				if (owner.decl.name === 'Map') {
 					const ctor = ensureCtor(owner, [], ctx);
 					emitCallArgs(`${owner.name}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, [], ctx, ctor.resolvedParams);
 					ctx.emit(I.call(ctor.funcIndex));
+					const entry = (p: (typeof e.properties)[number]): Expr[] => {
+						if (p.type !== 'field' || typeof p.key !== 'string' || !p.value)
+							throw `object literal for '${owner.name}' can only have plain 'key: value' properties (no methods or computed keys)`;
+						return [Literal(p.key), p.value];
+					};
 					if (!e.properties.some(p => p.type === 'spread')) {
-						for (const p of e.properties) {
-							if (p.type !== 'field' || typeof p.key !== 'string' || !p.value)
-								throw `object literal for '${owner.name}' can only have plain 'key: value' properties (no methods or computed keys)`;
-							emitMethodCall(owner, 'set', [Literal(p.key), p.value], ctx);
-						}
+						for (const p of e.properties)
+							emitMethodCall(owner, 'set', entry(p), ctx);
 						return owner.thisWtype!;
 					}
-					// `{...other, k: v}` -- spreading one dynamic object's own live entries into another needs a real loop over the keys `other` currently holds, so the map
-					// instance needs a real local to reference across iterations (the stack-chaining above, `set`'s own `this` return feeding the next call, only works for a
-					// fixed, statically-known sequence of calls). Each spread argument is evaluated once into a local, matching JS's one-evaluation-per-spread semantics,
 					const n			= ctx.tempCounter++;
 					const mapName	= `#dynobj$${n}`;
 					const mapLocal	= ctx.declareValue(mapName, owner.thisWtype!, owner.thisTsType!);
@@ -6424,8 +6401,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					let spreadIndex = 0;
 					for (const p of e.properties) {
 						if (p.type === 'spread') {
-							// A spread source whose own fields are STATICALLY KNOWN -- a plain object or class, not another dynamic object -- needs no runtime key walk: each
-							// known key becomes an ordinary `set`.
 							const srcCls = ownerOf(p.operand, ctx);
 							if (srcCls && srcCls.decl.name !== 'Map') {
 								const srcName	= `#spread$${n}$${spreadIndex++}`;
@@ -6443,8 +6418,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							const spreadLocal	= ctx.declareValue(spreadName, owner.thisWtype!, owner.thisTsType!);
 							emitSpreadOperand(p.operand, ctx, owner.thisWtype!);
 							ctx.emit(I.local.set(spreadLocal.index));
-							// The same desugaring `case 'for'`'s own `'in'` kind uses, synthesized directly rather than as a real `for...in` node -- there is no user-written
-							// loop variable or body, just one copy step per spread argument.
 							emitStmt({
 								type: 'for', kind: 'of',
 								init: JS.VarDecl('const', JS.Var(kName)),
@@ -6459,20 +6432,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							} as Stmt, ctx);
 							continue;
 						}
-						if (p.type !== 'field' || typeof p.key !== 'string' || !p.value)
-							throw `object literal for '${owner.name}' can only have plain 'key: value' properties (no methods or computed keys)`;
+						const args = entry(p);
 						ctx.emit(I.local.get(mapLocal.index));
-						if (emitMethodCall(owner, 'set', [Literal(p.key), p.value], ctx) !== 'void')
+						if (emitMethodCall(owner, 'set', args, ctx) !== 'void')
 							ctx.emit(I.drop);
 					}
 					ctx.emit(I.local.get(mapLocal.index));
 					return owner.thisWtype!;
 				}
 
-				// One source per target field name -- a plain value expression or a spread operand, with each `{...x}` operand evaluated once into its own scratch local
-				// right here (real JS's one-evaluation-per-spread semantics, matching the Map-backed case above) rather than re-emitting `p.operand` once per field it
-				// supplies. A later source for the same field name overwrites an earlier one, and only a field this class actually declares is ever read back off a spread
-				// operand -- any of the operand's own extra fields are simply not part of this shape, as a real JS spread's excess properties would never be looked at.
+				// Each spread operand is evaluated once, into a local, and only the fields this class declares are read back off it.
 				interface FieldSource { expr?: Expr; method?: JS.Method<Type>; spreadLocal?: W.Local; spreadCls?: ClassInfo; unionCls?: ClassInfo[]; dynamic?: TS.ObjectType[]; nullable?: boolean }
 				// Every source for a field, in written order -- not just the last one. `{...D, ...opts}` is the reason: an OPTIONAL property of a later operand is only
 				// "last wins" when it is actually present at runtime, so an absent one has to fall back to whatever came before it.
@@ -6487,18 +6456,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const spreadCls	= ownerOf(p.operand, ctx) ?? (spreadT.type === 'object' && !openShapes.has(openKey(spreadT, global)) ? ensureAnonObjectShape(spreadT) : undefined);
 						// A NULLABLE operand is one too (`{ ...more }`, `more?: Partial<Decl>`): spreading `undefined` supplies nothing.
 						if (!spreadCls || T.unionMembers(spreadT, ctx.scope).some(m => T.isNullish(m, ctx.scope))) {
-							// A union operand (`js-parser.ts`'s `{ ...args[0] }`, `args[0]: CallSig | Params`) reads each field off whichever member the value is, absent where
-							// it has none. A member stored as `any` (an open shape) has no struct to test for, so then each key its type names is read at run time, by name.
+							// A union operand reads each field off whichever member the value is, absent where it has none. A member stored as `any` (an open shape)
+							// has no struct to test for, so each key its type names is read at run time, by name.
 							const parts		= T.unionMembers(spreadT, ctx.scope);
 							const solid		= parts.filter(m => !T.isNullish(m, ctx.scope));
 							const owners	= spreadT.type === 'union' ? solid.flatMap(m => flattenOwners(m, ctx.scope) ?? [undefined]) : [];
 							const unionCls	= owners.length && owners.every((o): o is ClassInfo => !!o && o.typeIndex !== -1) ? owners : undefined;
 							const shapes	= solid.map(m => T.resolveObjectType(m, ctx.scope));
 							const dynamic	= !unionCls && solid.length && shapes.every((m): m is TS.ObjectType => !!m) ? shapes : undefined;
-							// An `any` operand (ts-parser.ts's `{type: 'class_decl', ...$[3]}`, where `$` is `WithTextPos<any[]>`) names no keys of its
-							// own, so the TARGET's are the ones to read: a real JS spread's excess properties are never looked at anyway, and nothing
-							// else here can say what the value holds. Hence `dynamic: []` -- read by name at run time, the operand's type naming none --
-							// and always nullable, since an `any` may hold `undefined`, which supplies nothing at all.
+							// An `any` operand names no keys, so the target's are read by name at run time (`dynamic: []`); it may hold `undefined`, so it is
+							// always nullable.
 							const anyOperand = !unionCls && !dynamic && T.isAny(spreadT);
 							if (!unionCls && !dynamic && !anyOperand)
 								throw `object literal for '${owner.name}': a spread operand needs a known object type, got '${T.typeKey(spreadT)}'`;
@@ -6543,9 +6510,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							ctx.emit(I.local.get(src.spreadLocal!.index), I.ref.as_non_null, I.call(ensureAnyField(name).funcIndex));
 							coerceTop(W.REF_ANY_NULLABLE, ctx, want);
 						};
-						// A slot with no zero has nothing to guard TO -- and this is the only source, or the chain would have
-						// handed a nullable `want`. The program's own type promised the key, so the read's own cast traps if
-						// it turns out absent, rather than inventing a value for it.
+						// A slot with no zero is this key's only source, which the program's type promised: an absent key traps in the read's cast
+						// rather than inventing a value.
 						if (!src.nullable || !ctx.hasDefaultValue(want, toValType))
 							return read();
 						ctx.emit(I.local.get(src.spreadLocal!.index), I.ref.is_null);
@@ -6701,8 +6667,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				if (e.operator === 'typeof') {
 					const known = T.typeofName(ctx.narrowedTypeOf(e.operand), ctx.scope);
 					if (known !== undefined) {
-						if (emitExpr(e.operand, ctx, 'void') !== 'void')
-							ctx.emit(I.drop);
+						emitDiscarded(e.operand, ctx);
 						return emitExpr(Literal(known), ctx, want);
 					}
 					return emitTypeofValue(e.operand, ctx);
@@ -6776,30 +6741,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						emitValue();
 					else switch (operator) {
 						case '&&':
-						case '||': {
-							// `a &&= b` assigns only when `a` is TRUTHY, `a ||= b` only when it is falsy, and in the other case `b` is not evaluated at all -- the same `if`-based
-							// shape `??=` uses below, keyed off truthiness rather than nullishness.
-							const isAnd	= operator === '&&';
-							const cur	= ctx.declareLocal(`$logical$assign$${ctx.tempCounter++}`, wtype);
-							ctx.emit(I.local.tee(cur.index));
-							emitTruthyOf(wtype, ctx.narrowedTypeOf(target), ctx);
-							// The truthy arm assigns for `&&=` and keeps the old value for `||=`, the falsy arm is the mirror, and `emitValue()` is reached only in the arm that
-							// actually assigns -- which is what leaves the right-hand side unevaluated in the other one.
-							const keep	= () => ctx.emit(I.local.get(cur.index));
-							ctx.emitIf(toValType(wtype), isAnd ? emitValue : keep, isAnd ? keep : emitValue);
-							break;
-						}
-
-						case '??': {
-							// `a ??= b` short-circuits -- `b` is only evaluated when `a` is null/undefined, unlike every other compound-assignment op. Mirrors the plain `??` binary-op's
-							// own `if`-based lowering, just feeding `target.write` instead of returning the value directly.
-							if (!W.isNullable(wtype))
+						case '||':
+						case '??':
+							if (operator === '??' && !W.isNullable(wtype))
 								throw "'??=' needs a nullable object-typed target (no boxing in this subset)";
-							const leftLocal = ctx.declareLocal(`$nullish$assign$${ctx.tempCounter++}`, wtype);
-							ctx.emit(I.local.tee(leftLocal.index), I.ref.is_null);
-							ctx.emitIf(toValType(wtype), emitValue, () => ctx.emit(I.local.get(leftLocal.index)));
+							emitShortCircuit(operator, wtype, ctx.narrowedTypeOf(target), wtype, emitValue, held => ctx.emit(I.local.get(held.index)), ctx);
 							break;
-						}
 
 						default: {
 							// The operator's own decision over the old value held by name, its result typed as the assignment's (a step's range for `+=`).
@@ -6817,7 +6764,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 			case 'binary': {
 				const { operator, left, right } = e;
-				// `typeof x === 'lit'` (either way round) -- a type test, handled before anything else.
 				if (operator === '===' || operator === '!==' || operator === '==' || operator === '!=') {
 					const asTypeof = (a: Expr, b: Expr) => a.type === 'unary' && a.operator === 'typeof'
 						&& b.type === 'literal' && typeof b.value === 'string' ? { operand: a.operand, tag: b.value } : undefined;
@@ -6832,81 +6778,47 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 
 				switch (operator) {
-					// `a && b` and `a || b` yield an OPERAND, not a boolean: `0.5 && 7` is `7`, `0 || 7` is `7`. Lowering to a bare boolean agrees with real JS in a
-					// condition, which is why it went unnoticed, but is simply the wrong value anywhere else; `emitTruthy` above keeps the cheap boolean form for conditions.
+					// `a && b`, `a || b` and `a ?? b` yield an OPERAND, not a boolean (`0.5 && 7` is `7`); `emitTruthy` keeps the boolean form for a condition.
 					case '&&':
-					case '||': {
-						const isAnd = operator === '&&';
-						// As a STATEMENT (`a && f()`) only the short-circuit is observable, and neither operand needs a representable result then -- `f()` may well return `void`.
-						if (want === 'void') {
+					case '||':
+					case '??': {
+						// As a statement only the short-circuit is observable, and neither operand needs a value (`a && f()` with a `void` `f`).
+						if (want === 'void' && operator !== '??') {
 							emitTruthy(left, ctx);
-							if (!isAnd)
+							if (operator === '||')
 								ctx.emit(I.i32.eqz);
-							ctx.emitIf(undefined, () => {
-								if (emitExpr(right, ctx, 'void') !== 'void')
-									ctx.emit(I.drop);
-							});
+							ctx.emitIf(undefined, () => emitDiscarded(right, ctx));
 							return 'void';
 						}
 						const leftWtype		= wtypeOf(left, ctx);
-						const rightWtype	= wtypeOf(right, ctx);
+						const rightWtype	= operator === '??' ? undefined : wtypeOf(right, ctx);
 						if (!leftWtype || leftWtype === 'void' || rightWtype === 'void')
 							throw `'${operator}' needs both operands to have a representable value type`;
-						// Same rule `typeOf`'s own union case uses -- one shared physical form when both sides already agree, else the checker's own type for the whole expression
-						// (a real union, so boxed). Not taken from the checker outright, so it stays correct where its type for `&&` is narrower than the two operands together.
-						// A right operand with no representation of its own (a bare `undefined`/`null`) is emitted into the whole expression's type, as a conditional's branch is:
-						// `every(...) || undefined` is a nullable boolean.
-						const self = rightWtype && W.typeEq(leftWtype, rightWtype) ? leftWtype : (wtypeOf(e, ctx) ?? W.REF_ANY);
-						// An object-shaped result is BUILT at the caller's type: struct fields are mutable, hence invariant, so a literal operand that inferred its own shape can
-						// never be converted afterwards.
-						const wtype = wantedShape(want, self);
-						const leftLocal = ctx.declareLocal(`$logic$left$${ctx.tempCounter++}`, leftWtype);
-						emitAs(left, ctx, leftWtype);
-						ctx.emit(I.local.tee(leftLocal.index));
-						emitTruthyOf(leftWtype, ctx.narrowedTypeOf(left), ctx);
-						const keepLeft = () => {
-							// Only the left's falsy (`&&`)/truthy (`||`) part is ever kept, and when that is just null/undefined (an object is never falsy) the result is the result
-							// type's own undefined, not the left's physical value.
-							if (T.isNullish(T.logicalLeftPart(ctx.narrowedTypeOf(left), operator, ctx.scope), ctx.scope)) {
-								emitAs(Identifier('undefined'), ctx, wtype);
-								return;
-							}
-							ctx.emit(I.local.get(leftLocal.index));
-							coerceTop(leftWtype, ctx, wtype);
-						};
-						const emitRight = () => emitAs(right, ctx, wtype);
-						ctx.emitIf(toValType(wtype), isAnd ? emitRight : keepLeft, isAnd ? keepLeft : emitRight);
-						return wtype;
-					}
-					// `a ?? b` -- a left that can never actually be null/undefined makes `b` provably dead code (as real TS's checker concludes), so it is evaluated and
-					// returned directly with no runtime check; `emitPatternBinding` relies on exactly this for a destructuring default on an already-non-nullable value.
-					case '??': {
-						const self = wtypeOf(e, ctx);
+						// Both sides' form when they agree, else the whole expression's type (the checker's alone can be narrower than both operands).
+						// A right with no representation of its own (a bare `undefined`) is emitted into that type, as a conditional's branch is.
+						const self = rightWtype && W.typeEq(leftWtype, rightWtype) ? leftWtype : wtypeOf(e, ctx);
 						if (!self)
-							throw "'??' has an unsupported result type";
+							throw `'${operator}' has an unsupported result type`;
+						// An object-shaped result is BUILT at the caller's type: struct fields are invariant, so a literal operand can't be converted afterwards.
 						const wtype = wantedShape(want, self);
-						const leftWtype = wtypeOf(left, ctx);
-						if (!leftWtype)
-							throw "'??' has an unsupported left-hand type";
-						if (!W.isNullable(leftWtype)) {
+						// A left that is never nullish makes the right of `??` dead code, as TS concludes (`emitPatternBinding`'s defaults rely on it).
+						if (operator === '??' && !W.isNullable(leftWtype)) {
 							emitAs(left, ctx, wtype);
 							return wtype;
 						}
 						emitAs(left, ctx, leftWtype);
-						const leftLocal = ctx.declareLocal(`$nullish$left$${ctx.tempCounter++}`, leftWtype);
-						ctx.emit(I.local.tee(leftLocal.index), I.ref.is_null);
-						ctx.emitIf(toValType(wtype), () => emitAs(right, ctx, wtype), () => {
-							ctx.emit(I.local.get(leftLocal.index));
+						emitShortCircuit(operator, leftWtype, ctx.narrowedTypeOf(left), wtype, () => emitAs(right, ctx, wtype), held => {
+							// When the kept part of the left is only null/undefined, the result is its type's own `undefined`, not the left's physical value.
+							if (T.isNullish(T.logicalLeftPart(ctx.narrowedTypeOf(left), operator, ctx.scope), ctx.scope))
+								return void emitAs(Identifier('undefined'), ctx, wtype);
+							ctx.emit(I.local.get(held.index));
 							coerceTop(leftWtype, ctx, wtype);
-						});
+						}, ctx);
 						return wtype;
 					}
 
-					// `x instanceof C`: `C` must be a plain class name -- exactly the constraint the checker's own narrowing already imposes (`checker.ts`'s
-					// `test.operator === 'instanceof'` case), so a program that narrows on this expression at all already satisfies it here. Lowers straight to `ref.test`
-					// against `C`'s own struct type, non-nullable form -- `null instanceof C` is `false` in real JS, which `(ref $C)` already gives for free. Reliable even
-					// between structurally-identical sibling classes: every struct/array type shares one rec group (see the group-building comment near the bottom of this
-					// file), which is what lets `ref.test` distinguish them -- the same guarantee `ensureVirtualDispatch`'s own `ref.test` cascade relies on.
+					// A `ref.test` against the non-nullable struct, so `null instanceof C` is false. One rec group for every struct is what lets it tell
+					// structurally identical sibling classes apart.
 					case 'instanceof': {
 						if (right.type !== 'identifier')
 							throw "'instanceof' is only supported against a plain class name";
@@ -6927,18 +6839,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						return 'i32';
 					}
 
-					// `k in obj` -- only over a dynamic object (structural `{[k: string]: V}`, routed to `Map<string, V>`), the one case this compiler can give real
-					// membership-test semantics to. Same shape as `instanceof` just above: resolve the class, dispatch to its own conventionally-named method (`has`).
 					case 'in': {
-						// `'k' in u` on a UNION is a TYPE test, not a property lookup -- how TypeScript narrows a union whose members aren't discriminated by a literal field --
-						// and since each member is its own nominal struct, the answer is simply which member `u` is: decided statically when every member agrees, else a
-						// `ref.test` over the members declaring it. A member declaring it OPTIONALLY counts as declaring it: this compiler has no notion of property presence --
-						// an optional field is physically there and null when unset -- and that is what TS's own `in` narrowing means by it ("this member is possible").
-						// The cost is that `in` cannot distinguish an omitted optional property from a set one; a null test would be a different wrong answer, rejecting a property
-						// explicitly set to `undefined`, which JS says IS present.
+						// On a union, `'k' in u` is a TYPE test: which member `u` is. A member declaring `k` optionally counts, as in TS's narrowing: a field is
+						// always physically present, so an omitted optional property cannot be told from a set one.
 						const key = left.type === 'literal' && typeof left.value === 'string' ? left.value : undefined;
-						// `T.unionMembers`, not a `.types` walk: `resolve` leaves a union's own members alone, so `typeof LIB_DECLS[number] | undefined` hides a further nested
-						// union behind one of them -- see that helper's own comment.
 						const flat = key === undefined ? [] : T.unionMembers(checkerTypeOf(unwrapAs(right), ctx.scope), ctx.scope)
 							.filter(m => !T.isNullish(m, ctx.scope));
 						if (key !== undefined && flat.length > 1) {
@@ -6952,9 +6856,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							if (state.every(x => !!x)) {
 								const declaring = state.filter(x => x!.has).map(x => x!.o);
 								if (!declaring.length || declaring.length === state.length) {
-									// Every member agrees, so the operand is only evaluated for its effects.
-									if (emitExpr(right, ctx, 'void') !== 'void')
-										ctx.emit(I.drop);
+									emitDiscarded(right, ctx);
 									ctx.emit(I.i32.const(declaring.length ? 1 : 0));
 									return 'i32';
 								}
@@ -6971,9 +6873,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						}
 						const cls = ownerOf(right, ctx);
 						if (!cls?.methodDecls.get('has')) {
-							// The runtime struct decides: a value typed as a BASE (`TS.Class`) may be a subtype that declares the key (`ClassDecl`), and a dynamic receiver has no
-							// static shape at all -- `ensureAnyIn`'s `ref.test` over every shape declaring it answers both, while a scalar or array receiver still gets the error
-							// rather than a silent `false`.
+							// The runtime struct decides, since a value typed as a base may be a subtype declaring the key; a scalar or array receiver is an error.
 							const recvWtype = key === undefined ? undefined : wtypeOf(right, ctx);
 							if (key !== undefined && W.isRef(recvWtype)) {
 								emitAs(right, ctx, W.REF_ANY_NULLABLE);
@@ -6992,19 +6892,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const rightIsNull	= T.isNullLiteral(right);
 						if (leftIsNull || rightIsNull) {
 							if (leftIsNull && rightIsNull) {
-								ctx.emit(I.i32.const(negate ? 0 : 1));	// `null === null`/`null === undefined` -- always true, no value to check.
+								ctx.emit(I.i32.const(negate ? 0 : 1));
 								return 'i32';
 							}
 							const valueExpr	= leftIsNull ? right : left;
 							const wt		= wtypeOf(valueExpr, ctx);
 							if (!W.isNullable(wt))
 								throw "comparing to 'null'/'undefined' needs a nullable object-typed value on the other side";
-							// `null` and `undefined` are the same physical value (`ref.null`), so `ref.is_null` answers both alike -- correct for `==`, but `null === undefined` is
-							// FALSE. A strict comparison can only separate them statically: when the value's type carries the OTHER nullish kind and not this one, the answer is
-							// constant, whatever it holds at runtime.
-							//
-							// Deliberately not extended to a type carrying NEITHER -- that still throws above, and must, because this compiler hands back a physical `undefined` in
-							// places whose declared type says it cannot (a missing key on `{[k: string]: V}`); a constant there would turn a loud error into a silent wrong one.
+							// `null` and `undefined` are both `ref.null`, so a strict comparison separates them only statically: when the type carries the other kind
+							// and not this one. Never for a type carrying neither: a missing `{[k: string]: V}` key is a physical `undefined` its type denies.
 							if (operator.length === 3) {
 								const kind	= T.nullLiteralKind(leftIsNull ? left : right)!;
 								const t		= T.resolve(ctx.scope, ctx.narrowedTypeOf(valueExpr));
@@ -7016,8 +6912,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 										: r.type === 'ref' && (r.name === 'undefined' || r.name === 'void');
 								});
 								if (!has(kind) && has(kind === 'null' ? 'undefined' : 'null')) {
-									if (emitExpr(valueExpr, ctx, 'void') !== 'void')
-										ctx.emit(I.drop);
+									emitDiscarded(valueExpr, ctx);
 									ctx.emit(I.i32.const(negate ? 1 : 0));
 									return 'i32';
 								}
@@ -7033,101 +6928,76 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					default: {
 						const leftInfo	= operandInfo(left, ctx);
 						const method	= BINARY_OP_NAMES[operator as keyof typeof BINARY_OP_NAMES];
-
-						// With a boxed `any` or a nullable ref on either side, what `===` means is only known at runtime -- and a method dispatch (`String.eq`) would trap on a
-						// null receiver: `x?.type === 'a'`.
-						const isRuntimeEq = (w: W.Type | undefined) => W.isAny(w) || W.isNullable(w);
-						if ((method === 'eq' || method === 'ne') && (isRuntimeEq(leftInfo.wtype) || isRuntimeEq(rightInfo.wtype))) {
-							emitAs(left, ctx, W.REF_ANY_NULLABLE);
-							emitAs(right, ctx, W.REF_ANY_NULLABLE);
-							ctx.emit(I.call(ensureAnyStrictEq().funcIndex));
+						const equality	= method === 'eq' || method === 'ne';
+						const identity	= (w: W.Type, test: () => void): W.Type => {
+							emitAs(left, ctx, w);
+							emitAs(right, ctx, w);
+							test();
 							if (method === 'ne')
 								ctx.emit(I.i32.eqz);
 							return 'i32';
-						}
+						};
 
-						// JS `+` is string CONCATENATION as soon as either operand is a string, whatever the other one is -- compiled as the equivalent template literal so it
-						// goes through exactly the `stringTemplate`/`.toString()` path `${x}` already does, rather than a second stringifier that could disagree with it. Only
-						// when the two sides DISAGREE (`string + string` keeps `String.add`, `number + number` its numeric op). `definitelyString` is deliberately
-						// all-members-of-a-union: a `string | number` operand is decided at runtime, which this cannot model.
-						// `**` has no wasm instruction and no `numericOpInline` case, so a numeric one is `Math.pow` (`lib/number.ts`). An owner with a `pow` of its
-						// own (`BigInt`) dispatches to it below, as every operator does.
+						// A boxed `any` or a nullable ref on either side: `===` is decided at run time, and a method (`String.eq`) would trap on null.
+						const isRuntimeEq = (w: W.Type | undefined) => W.isAny(w) || W.isNullable(w);
+						if (equality && (isRuntimeEq(leftInfo.wtype) || isRuntimeEq(rightInfo.wtype)))
+							return identity(W.REF_ANY_NULLABLE, () => ctx.emit(I.call(ensureAnyStrictEq().funcIndex)));
+
+						// `**` has no instruction, so a numeric one is `Math.pow`; an owner with its own `pow` (`BigInt`) dispatches to it below.
 						if (method === 'pow' && !leftInfo.owner?.methodDecls?.get(method))
 							return emitExpr(JS.Call(JS.Member(Identifier('Math'), 'pow'), [left, right]), ctx, want);
 
+						// `+` concatenates when exactly one side is a string, as the template literal `${a}${b}` does, through its one stringifier.
+						// A `string | number` operand is decided at run time, which this cannot model, so only all-string members count.
 						if (method === 'add') {
 							const definitelyString = (x: Expr) => {
-								const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(x));
-								const ms = T.unionMembers(t, ctx.scope);
+								const ms = T.unionMembers(T.resolve(ctx.scope, ctx.narrowedTypeOf(x)), ctx.scope);
 								return ms.length > 0 && ms.every(m => T.isStringLike(m, ctx.scope));
 							};
-							const ls = definitelyString(left), rs = definitelyString(right);
-							if (ls !== rs)
+							if (definitelyString(left) !== definitelyString(right))
 								return emitExpr(Literal([{ str: '', exp: left }, { str: '', exp: right }]), ctx, want);
 						}
 
-						// Machine-int bigints whose result the checker proved fits one: the native op, with nothing checked at run time.
-						// An operand without a proven range is the magnitude array, and never lands here.
-						const bigintNative = () => {
-							if (method !== 'add' && method !== 'sub' && method !== 'mul')
-								return undefined;
-							const lk = W.scalarKind(leftInfo.wtype), rk = W.scalarKind(rightInfo.wtype);
-							if (!lk || !rk || T.typeofName(ctx.narrowedTypeOf(left), ctx.scope) !== 'bigint')
-								return undefined;
+						// Machine-int bigints whose result the checker proved fits one: the native op at a width holding operands and result, nothing
+						// checked at run time. An operand without a proven range is the magnitude array, and never lands here.
+						const lk = W.scalarKind(leftInfo.wtype), rk = W.scalarKind(rightInfo.wtype);
+						if ((method === 'add' || method === 'sub' || method === 'mul') && lk && rk && T.typeofName(ctx.narrowedTypeOf(left), ctx.scope) === 'bigint') {
 							const result = typeOf(ctx.typeAt(e, false));
-							if (result !== 'i32' && result !== 'i64')
-								return undefined;
-							// The width has to hold every operand as well as the proven result, so a narrowing conversion is never needed.
-							const t = lk === 'i64' || rk === 'i64' || result === 'i64' ? 'i64' : 'i32';
-							emitAs(left, ctx, t);
-							emitAs(right, ctx, t);
-							ctx.emit(I[t][method]);
-							return t;
-						};
-						const nativeBig = bigintNative();
-						if (nativeBig)
-							return nativeBig;
-
-						if (leftInfo.owner) {
-							if (leftInfo.owner.methodDecls?.get(method)) {
-								emitAs(left, ctx, leftInfo.owner.thisWtype!);
-								return emitMethodCall(leftInfo.owner, method, [right], ctx);
-							}
-							if ((method === 'eq' || method === 'ne' || method === 'lt' || method === 'gt' || method === 'le' || method === 'ge') && leftInfo.owner.methodDecls?.get('compare')) {
-								emitAs(left, ctx, leftInfo.owner.thisWtype!);
-								const w = W.notUnsigned(W.scalarKind(emitMethodCall(leftInfo.owner, 'compare', [right], ctx)));
-								if (!w)
-									throw 'result of compare must be a scalar';
-
-								if (w === 'i32' || w === 'i64') {
-									switch (method) {
-										case 'ne':
-											return w;
-										case 'eq':
-											ctx.emit(I[w].eqz);
-											return w;
-									}
-								}
-								ctx.emit(I[w](0));
-								const inline	= numericOpInline(method, w, w, ctx);
-								ctx.emit(...inline.inline);
-								return inline.result;
+							if (result === 'i32' || result === 'i64') {
+								const t = lk === 'i64' || rk === 'i64' || result === 'i64' ? 'i64' : 'i32';
+								emitAs(left, ctx, t);
+								emitAs(right, ctx, t);
+								ctx.emit(I[t][method]);
+								return t;
 							}
 						}
 
-						if (method === 'eq' || method === 'ne') {
-							if (leftInfo.wtype && !W.scalarKind(leftInfo.wtype) && !W.scalarKind(rightInfo.wtype)) {
-								emitAs(left, ctx, leftInfo.wtype);
-								emitAs(right, ctx, leftInfo.wtype);
-								ctx.emit(I.ref.eq);
-								if (method === 'ne')
-									ctx.emit(I.i32.eqz);
-								return 'i32';
-							}
+						const owner = leftInfo.owner;
+						if (owner?.methodDecls?.get(method)) {
+							emitAs(left, ctx, owner.thisWtype!);
+							return emitMethodCall(owner, method, [right], ctx);
 						}
+						if ((equality || method === 'lt' || method === 'gt' || method === 'le' || method === 'ge') && owner?.methodDecls?.get('compare')) {
+							emitAs(left, ctx, owner.thisWtype!);
+							const w = W.notUnsigned(W.scalarKind(emitMethodCall(owner, 'compare', [right], ctx)));
+							if (!w)
+								throw 'result of compare must be a scalar';
+							if ((w === 'i32' || w === 'i64') && equality) {
+								if (method === 'eq')
+									ctx.emit(I[w].eqz);
+								return w;
+							}
+							ctx.emit(I[w](0));
+							const inline = numericOpInline(method, w, w, ctx);
+							ctx.emit(...inline.inline);
+							return inline.result;
+						}
+
+						if (equality && leftInfo.wtype && !lk && !rk)
+							return identity(leftInfo.wtype, () => ctx.emit(I.ref.eq));
 
 						const inline	= numericOpInline(method, leftInfo.wtype, rightInfo.wtype, ctx, typeOf(ctx.typeAt(e, false)));
-						// Only a FLOAT-kinded operand needs the real `ToInt32` sequence; one that is already `i32`/`u32` is exactly its own low 32 bits.
+						// Only a float operand needs the real `ToInt32` sequence; an `i32`/`u32` one is its own low 32 bits.
 						const asInt32	= (x: Expr, w: W.Type | undefined, want: W.Type) =>
 							BITWISE_METHODS.has(method) && want === 'i32' && (W.scalarKind(w) === 'f64' || W.scalarKind(w) === 'f32')
 								? emitToInt32(x, ctx)
@@ -7203,11 +7073,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			wtype: () => result,
 			emit(ctx, argument) {
 				if (result === undefined) {
-					// A concise arrow body compiles as `return <expr>`, and a `void` slot accepts a body that really produces a value -- TS's return-type bivariance
-					// (`forEach(x => out.push(x))`), where JS discards it exactly as an expression statement does; a genuinely `: void`-annotated function returning
-					// a value is the CHECKER's error, raised before codegen.
-					if (argument && emitExpr(argument, ctx, 'void') !== 'void')
-						ctx.emit(I.drop);
+					// A `void` slot accepts a concise body that produces a value (TS's return-type bivariance), and JS discards it.
+					if (argument)
+						emitDiscarded(argument, ctx);
 				} else if (argument) {
 					// A `void` expression returned where a value is declared: real JS gives `undefined`, so it runs for its effects and the declared result's placeholder is pushed;
 					// reached when a `() => void` closure is adapted to an `any`-returning signature -- `Array<T>`'s single physical bucket for every non-scalar element
@@ -7446,8 +7314,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				return;
 
 			case 'expression':
-				if (emitExpr(s.expression, ctx, 'void') !== 'void')
-					ctx.emit(I.drop);
+				emitDiscarded(s.expression, ctx);
 				return;
 
 			case 'if': {
@@ -8479,8 +8346,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							fnCtx.emit(I.local.get(frameLocal.index));
 							emitAs(operand, fnCtx, field.wtype);
 							fnCtx.emit(I.struct.set(frame.typeIndex, field.index));
-						} else if (emitExpr(operand, fnCtx, 'void') !== 'void') {
-							fnCtx.emit(I.drop);
+						} else {
+							emitDiscarded(operand, fnCtx);
 						}
 						setFrame(resumeId);
 						fnCtx.emit(I.br(fnCtx.depth - loopMark));
