@@ -259,8 +259,10 @@ function applyContextualParams(params: JS.Param<Type>[], expected: Type | undefi
 		const contextual = (c: JS.Param<Type> | undefined) => c?.typeAnnotation && (hasMod(c, 'optional') || c.default)
 			? T.combineTypes([c.typeAnnotation, T.UNDEFINED]) : c?.typeAnnotation;
 		params.forEach((p, j) => {
-			if (!p.typeAnnotation)
+			if (!p.typeAnnotation) {
+				written(p, 'typeAnnotation');
 				p.typeAnnotation = contextual(sig.params[j]) ?? restElem;
+			}
 		});
 	}
 	return sig || undefined;
@@ -335,7 +337,12 @@ function narrowMath(func: string, params: TS.Param[], scope: Scope): Type | unde
 // A body check infers what a parameter's own default or pattern says (writing it back onto the DECLARATION), which the fixed
 // signature was copied before: `FixParams` reads the declaration again, so the signature carries the same types.
 function refreshParams(sig: TS.CallSig, decl: JS.CallSig<any>) {
-	T.FixParams(decl).params.forEach((p, i) => sig.params[i] && (sig.params[i].typeAnnotation ??= p.typeAnnotation));
+	T.FixParams(decl).params.forEach((p, i) => {
+		if (sig.params[i] && !sig.params[i].typeAnnotation) {
+			written(sig.params[i], 'typeAnnotation');
+			sig.params[i].typeAnnotation = p.typeAnnotation;
+		}
+	});
 }
 
 function lazyReturnType(sig: TS.CallSig, decl: { returnType?: Type }, scope: Scope, infer: () => void, fold = (t: Type) => t) {
@@ -348,12 +355,15 @@ function lazyReturnType(sig: TS.CallSig, decl: { returnType?: Type }, scope: Sco
 				return undefined;
 			resolving = true;
 			infer();
+			resolving = false;
 			return sig.returnType ?? T.ANY;
 		},
 		// Stamped here, not at the read site, so it happens exactly once whoever triggers inference.
 		set(value: Type | undefined) {
 			if (value)
 				T.stampScope(value = fold(value), scope);
+			written(sig, 'returnType');
+			written(decl, 'returnType');
 			Object.defineProperty(sig, 'returnType', { value, writable: true, configurable: true, enumerable: true });
 			decl.returnType = value;
 		},
@@ -595,6 +605,25 @@ function trial<R>(f: () => R): R {
 		return f();
 	} finally {
 		--trying;
+	}
+}
+// A declaration typed ahead of its statement is walked while earlier ones are still placeholders, so nothing that walk writes onto the
+// AST may stay: each write's prior property is restored after it.
+let aheadLog: (() => void)[] | undefined;
+function written<O extends object>(o: O, key: keyof O & string) {
+	if (!aheadLog)
+		return;
+	const prior = Object.getOwnPropertyDescriptor(o, key);
+	aheadLog.push(() => prior ? Object.defineProperty(o, key, prior) : Reflect.deleteProperty(o, key));
+}
+function ahead<R>(f: () => R): R {
+	const outer = aheadLog;
+	aheadLog = [];
+	try {
+		return trial(f);
+	} finally {
+		aheadLog.reverse().forEach(undo => undo());
+		aheadLog = outer;
 	}
 }
 
@@ -1189,7 +1218,8 @@ function stampFlow(value: Expr | undefined, type: Type | undefined, scope: Scope
 		return;
 	// An object literal's real slot is the union member it discriminates to -- the one it is BUILT as, here and in codegen.
 	const slot = value.type === 'object' ? discriminateContext(type, value, scope) : type;
-	(value as { flowSlot?: FlowSlot }).flowSlot ??= { type: T.stampScope(slot, scope), element };
+	if (!trying)
+		(value as { flowSlot?: FlowSlot }).flowSlot ??= { type: T.stampScope(slot, scope), element };
 }
 
 // A numeric `let`/`var`'s representation must hold everything its binding is given or read as: the hull of those stamps,
@@ -1389,7 +1419,7 @@ function hoist(block: Stmt[], scope: Scope) {
 				else if (stmt.kind !== 'var')
 					for (const d of stmt.declarations) {
 						let bound: Scope | undefined;
-						const declared = () => bound ??= trial(() => {
+						const declared = () => bound ??= ahead(() => {
 							const s = new Scope(scope);
 							hoistVar(s, d, stmt.kind !== 'const');
 							return s;
@@ -2351,7 +2381,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						// determined: the same call is also typed without context, which leaves the signature's own params open.
 						const defaults	= new Map(sig!.typeParams?.filter(p => p.default && !inference?.inferred(p.name)).map(p => [p.name, p.default!] as const));
 						const settled	= contextual && defaults.size ? T.substituteType(contextual, defaults) : contextual;
-						if (!trial && settled && !sig.typeParams?.some(p => T.mentionsTypeParam(settled, p.name)))
+						if (!trial && !trying && settled && !sig.typeParams?.some(p => T.mentionsTypeParam(settled, p.name)))
 							(a as any).contextualType ??= T.stampScope(settled, scope);
 						// The same contextual signature handed to the body too: `xs.map(x => [a, b])` against a `[K, V][]`-shaped
 						// parameter can only produce a TUPLE if the callback's own return position is contextually typed.
@@ -2835,8 +2865,10 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 		const declared	= implied ?? dt;
 		// An IMPLIED type is never written back: `FixParams` derives the same one from the pattern, and a parameter that
 		// carries no written annotation is what tells an IIFE's own rule it is optional (`(({ x = 1 }) => x)()`).
-		if (!anno && !implied && dt)
+		if (!anno && !implied && dt) {
+			written(p, 'typeAnnotation');
 			p.typeAnnotation = typeof p.key === 'string' ? T.widenNullish(dt, inner) : dt;
+		}
 		if (typeof p.key === 'string') {
 			inner.addValue(p.key, anno ? T.optional(anno, hasMod(p, 'optional') && !p.default) : dt ? T.widenNullish(dt, inner) : T.ANY);
 			inner.addDeclarator(p.key, p);
@@ -2933,6 +2965,8 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 			const returnType = retDef.length ? T.widenNullish(T.combineTypes(retDef), inner) : alwaysThrows(body[body.length - 1]) ? T.NEVER : T.VOID;
 
 			if (!declaredReturn) {
+				written(fn, 'inferredReturn');
+				written(fn, 'returnType');
 				fn.inferredReturn = true;
 				fn.returnType = generator
 					? TS.RefType(async ? 'AsyncGenerator' : 'Generator', [yields!.length ? T.combineTypes(yields!) : T.NEVER, returnType, T.ANY])
@@ -2951,6 +2985,8 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 			if (err && !checkFlow(body as Expr, T.unwrapIfAsync(t, inner, async), expected, inner, (body as any).pos, inner, err))
 				err(SEVERITY.ERROR, (body as any).pos)`Type '${show().type(t)}' is not assignable to declared return type '${show().type(expected)}'`;
 		} else if (!isPredicate && !declaredReturn) {
+			written(fn, 'inferredReturn');
+			written(fn, 'returnType');
 			fn.inferredReturn = true;
 			fn.returnType = T.wrapReturnIfAsync(inferredPredicate(body, T.widenNullish(widenForContext(t, inferHint, inner), inner)), inner, async);
 		}

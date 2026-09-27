@@ -100,7 +100,9 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    Survey after `416cc54`: 132 decls REGRESSED, all one cause -- a stamp is taken when a closure is first checked, and a
    `let`/`const` declared LATER in its block was unbound (`any`) there. `2491c21`: `hoist` binds each lazily
    (`Scope.addLazyValue`, typed by `hoistVar` into a throwaway scope on first read); speculative walks (`trying`) stamp no
-   scope either. `134ae8c`: an implementation's type args (a lib.d.ts declaration compiled from lib/*.ts) come from a plain
+   scope, flow slot or callback context either. That walk runs OUT OF ORDER, while earlier declarations are placeholders, so
+   what it writes onto the AST (a callback's fixed parameters, an arrow's inferred return, `lazyReturnType`'s memo) is undone
+   after it (`ahead`/`written`: property descriptors restored) -- else 36 grammar decls (ts-parser/js-parser) regressed. `134ae8c`: an implementation's type args (a lib.d.ts declaration compiled from lib/*.ts) come from a plain
    structural match of declared types, not value inference (which reads `u8` as `number`). Then: an assignment's value is
    contextually typed by the target's DECLARED type (TS never narrows a target); +2 corpus "false positives" are TRUE errors
    tsc reports too -- excessPropertyCheckWithUnions.ts has no `.errors.txt` in the checkout, so the corpus calls it tsc-clean.
