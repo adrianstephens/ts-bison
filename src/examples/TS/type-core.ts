@@ -2781,6 +2781,7 @@ export class Inference {
 	readonly names:				ReadonlyMap<string, TS.TypeParam>;
 	private readonly co			= new Map<string, Type[]>();
 	private readonly contra		= new Map<string, Type[]>();
+	private readonly reversed	= new Map<string, Type[]>();	// TS's HomomorphicMappedType priority: used only where nothing else speaks
 	private readonly fixed		= new Map<string, Type>();
 	private readonly fromReturn	= new Map<string, Type>();
 	private readonly defaulted	= new Set<string>();
@@ -2794,8 +2795,12 @@ export class Inference {
 	has(name: string): boolean	{ return this.fixed.has(name); }
 	// Every candidate comes from the CALLER's side (an argument, the expected result, a callback's annotation) but is substituted into
 	// the callee's own types and resolved there, so it carries the caller's scope (`Fields<S.Pt>`, where the callee has no `S`).
-	add(name: string, t: Type, contra: boolean) {
+	add(name: string, t: Type, contra: boolean, reversed = false) {
 		stampScope(t, this.scope);
+		if (reversed) {
+			this.reversed.set(name, [...this.reversed.get(name) ?? [], t]);
+			return;
+		}
 		// Only a candidate that is itself an object/array literal's type pools (TS's isObjectOrArrayLiteralType), not a primitive inside one.
 		if (this.feedingLiteral && (t.type === 'object' || t.type === 'array' || t.type === 'tuple'))
 			this.literal.add(t);
@@ -2827,6 +2832,9 @@ export class Inference {
 		const fixed = this.fixed.get(name);
 		if (fixed)
 			return fixed;
+		const reversed = this.reversed.get(name);
+		if (reversed && !this.co.has(name) && !this.contra.has(name))
+			return chooseInference(reversed, [], this.scope);
 		const co		= (this.co.get(name) ?? []).map(t => unforced(t, this.scope)), contra = this.contra.get(name) ?? [];
 		const covariant	= co.length ? chooseInference(co, [], this.scope, t => this.literal.has(t)) : undefined;
 		if (!covariant || !contra.length)
@@ -2840,6 +2848,11 @@ export class Inference {
 		return prefer ? covariant : chooseInference([], contra, this.scope);
 	}
 	inferred(name: string): Type | undefined	{ return this.fromCandidates(name) ?? this.fromReturn.get(name); }
+	// TS's getTypeFromInference: every candidate at once, as a reverse mapping reads a property's.
+	union(name: string): Type | undefined {
+		const co = this.co.get(name), contra = this.contra.get(name);
+		return co ? combineTypes(co) : contra && intersectTypes(contra);
+	}
 	returnHint(name: string): Type | undefined	{ return this.fromReturn.get(name); }
 	current(): Map<string, Type> {
 		const map = new Map<string, Type>();
@@ -2878,24 +2891,56 @@ export class Inference {
 // position) is unaffected and keeps today's immediate, first-wins behavior regardless -- omitting
 // `deferred` (every caller except `instantiate()`) reproduces the exact old behavior throughout.
 export interface Deferred { paramT: Type; argT: Type; contra?: boolean }
-export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<string, TS.TypeParam>, out: Map<string, Type> | Inference, scope: Scope, declScope: Scope = scope, deferred?: Deferred[], contraStart = false): void {
+export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<string, TS.TypeParam>, out: Map<string, Type> | Inference, scope: Scope, declScope: Scope = scope, deferred?: Deferred[], contraStart = false, startDepth = 6): void {
 	let pooled: Map<string, Type[]> | undefined;
 	// Flipped at each callback parameter position: what a type parameter learns there is a contravariant candidate.
 	let contra = contraStart;
-	return recurse(paramT, argT, 6);
+	return recurse(paramT, argT, startDepth);
 
-	function found(name: string, t: Type) {
+	function found(name: string, t: Type, reversed = false) {
 		if (pooled)
 			pooled.set(name, [...pooled.get(name) ?? [], t]);
 		else if (out instanceof Inference)
-			out.add(name, t, contra);
-		else
+			out.add(name, t, contra, reversed);
+		else if (!reversed || !out.has(name))
 			out.set(name, t);
 	}
 	function flipped(inner: () => void) {
 		contra = !contra;
 		inner();
 		contra = !contra;
+	}
+
+	// As TS's `inferToMappedType`: `{[K in keyof T]: X}` infers T by reversing X over each of the argument's properties
+	// (`createReverseMappedType`), and `{[K in C]: X}` infers C from the argument's keys and X from its property types.
+	function inferToMapped(m: TS.MappedType, a: Type, depth: number, c = m.constraint): void {
+		if (c.type === 'intersection')
+			return c.types.forEach(t => inferToMapped(m, a, depth, t));
+		const bare		= (t: Type): t is TS.RefType => t.type === 'ref' && !t.typeArgs && tparams.has(t.name);
+		const all		= a.type === 'object' || a.type === 'ref' ? collectMembers(a, scope) : [];
+		const props		= all.filter((p): p is Extract<TS.TypeMember, { type: 'property' | 'method' }> => p.type === 'property' || p.type === 'method');
+		const indexes	= all.filter((p): p is IndexMember => p.type === 'index');
+		const propType	= (p: typeof props[number]) => p.type === 'property' ? p.typeAnnotation : TS.FunctionType({ params: p.params, rest: p.rest, returnType: p.returnType ?? ANY, typeParams: p.typeParams });
+		if (c.type === 'keyof' && bare(c.argument)) {
+			const target	= c.argument.name;
+			const slot		= `${target}[${m.keyName}]`;
+			const template	= walker(undefined, undefined, rewriteOnce((x: Type, process: <T extends Type>(x: T) => T) =>
+				x.type === 'indexed_access' && isRef(x.object, target) && isRef(x.index, m.keyName) ? TS.RefType(slot) : process(x)
+			)).type(m.valueType) ?? m.valueType;
+			const reverse	= (t: Type) => {
+				const out = new Inference([TS.TypeParam(slot)], scope, declScope);
+				inferTypeArgs(template, t, out.names, out, scope, declScope, undefined, false, depth - 1);
+				return out.union(slot) ?? UNKNOWN;
+			};
+			const elem		= arrayLikeElement(a);
+			if (elem)
+				found(target, TS.ArrayType(reverse(elem), a.type === 'array' && a.readonly), true);
+			else if (all.length || a.type === 'object')
+				found(target, TS.ObjectType([...props.map(p => TS.TypeProperty(p.key, reverse(propType(p)), p.modifiers)), ...indexes.map(i => TS.TypeIndex(i.paramName, i.paramType, reverse(i.typeAnnotation), i.modifiers))]), true);
+		} else if (bare(c) && props.length) {
+			found(c.name, resolve(scope, { type: 'keyof', argument: a }), true);
+			recurse(m.valueType, combineTypes(props.map(propType)), depth - 1);
+		}
 	}
 
 	function recurse(paramT: Type, argT: Type, depth: number) {
@@ -3073,6 +3118,8 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 					}
 				}
 			}
+		} else if (paramT.type === 'mapped' && !paramT.nameType) {
+			inferToMapped(paramT, a, depth);
 		} else if (paramT.type === 'predicate') {
 			// Only an argument that's *itself* an inferred/declared predicate carries a usable asserted type (e.g. `.filter`'s `(v) => v is S`
 			// matched against a callback whose own inferred return came out `v is <narrowed>`) -- a plain `boolean` callback leaves `S` uninferred.
