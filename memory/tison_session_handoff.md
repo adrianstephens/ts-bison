@@ -4,13 +4,19 @@ description: LIVE cold-start state for the wasm-backend work — where things st
 metadata:
   node_type: memory
   type: project
-  modified: 2026-09-25
+  modified: 2026-09-27
 ---
 
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest: HEAD `a5043ab`+ (2026-09-26)
+## Latest: HEAD `a47fe3f`+ (2026-09-27)
+
+2026-09-27: tasks A/B/C of the consolidation brief landed (`07c4d12`, `0465a3b`, `e4d9677`, `a47fe3f`), described under
+Queued 2. Survey 312/403 at `a47fe3f`, no REGRESSED (a transient 60-row regression from `07c4d12` was fixed by `e4d9677`); the 60 Generator rows moved to `unknown field 'id'`. Instrument: `assistant/suite-wat-diff.py before.out after.out` names the towasm tests whose
+printed WAT changed (capture `npx ts-node -T tison/test/test-towasm.ts > x.out` on each side).
+
+## Earlier: HEAD `a5043ab`+ (2026-09-26)
 
 The direction since 2026-09-21 (the user's): backend.ts had grown by giving each failing case its own path, because
 it RE-DERIVED types the checker already knew. Now **the checker stamps each expression's type**
@@ -112,9 +118,16 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    layout, which the user deferred. DONE: a namespace qualifying a call builds no object (`395543b`); a union of generic
    instances meets the union it is passed as (`04f1229`, fixed by `f198436`: a value member pairs ONLY with its own
    declaration's instantiation, and a NON-class generic is sketched by `layoutArgs` as `openKey` keys it -- a class keeps its
-   args' layouts, `ensureClass` collapses them only for a method-less class). Those 56 survey rows now stop at a NEW blocker
-   (59 rows): `cannot convert Generator<"f64"|"f32"|...> to Generator<any,...>` in `makeAsm`'s `for (const type of new
-   Set<NumericType>(...))` -- a generic CLASS instance meeting its `any` instantiation; whole-program, not reproducible alone.
+   args' layouts, `ensureClass` collapses them only for a method-less class). The Generator blocker those rows then hit
+   is DONE (`0465a3b`): a node codegen SYNTHESIZES (a for-of's `x[Symbol.iterator]()`, a desugared assignment) was re-typed
+   in `ctx.scope`, which carries no flow narrowing (`sw.arms` inside `if (sw)` read as `any`, so `Set<any>`), while emission
+   read the stamps. Checker `typeOf(..., overStamps)`: a query returns a stamped node's stamp; the backend's `checkerTypeOf`
+   sets it exactly when the queried node is unstamped. **Next blocker on those 60 rows: `unknown field 'id'`** in makeAsm's
+   `parsed.locals.map(l => ({ id: l.id, ... }))`: `WatLocal = Omit<Local,'type'> & {...}` where `Local = bin.ReadType<typeof
+   Local>` (binary-libs); `Omit` over it does not resolve to an object type in the backend's scope (`resolveObjectType`
+   fails, `ownerFor` finds nothing). A plain-interface or plain-intersection `Local` works, also across modules -- it is the
+   cross-package computed `ReadType` under `Omit`. Not started. Also 3 peg.ts rows: `cannot convert Generator<any> to
+   Generator<NonTerminal>` (the reverse direction; not investigated).
    **DONE step 3:** `classifyCall(e, ctx, want)` decides a call's `Callee` once (asm, `.call`, self-recursion, declared function incl.
    import/namespace, construct incl. `C(x)` on a class, `Object` intrinsic, builtin, static, method/super, union, any-dispatch,
    closure, any-callee); `emitCallee` emits it -- `case 'call'` and `case 'new'` are one line. `emitGuardedCall` is the one `?.` guard
@@ -123,15 +136,19 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    backend.ts -52 lines. Not merged, deliberately: the analysis pass's two callee resolvers (`calleeOf` for escaping params,
    `monomorphized` for slots) answer slightly different questions (nested `function_decl`s), so unifying them is a behaviour change.
    DONE `e92fd8e`: `namedCallee` reads the stamp (arrow/function-expression signatures carry an `origin`).
-   Task 4 (consolidate `case 'binary'` and the object literal): compound assignment DONE (`1b96123`: the binary expression
-   over the old value held by name, typed as the assignment -- the checker types `x += a` as the stepped range; `s += 1` on a
-   string and `**=` on any target now work; +0.4% WAT from the held value's set/get). NOT done: the binary case's own ladder
-   (typeof test, &&/||, ??, string concat, bigint native, owner method/`compare`, numeric inline) and the object literal
-   (~265 lines). Found: a small bigint held as a machine int meeting `BigInt.add` fails (`let s = 1n; s = s + 1n`, `cannot convert
-   arr:i32 to i32`). Traced: the stamps are exact (`s + 1n :: 2n`), the local IS an `i32`, but `wtypeOf(s)` answers the limb
-   array -- for an identifier it reads the scope's type, not the local's own wtype -- so `bigintNative` declines. Root: make an
-   identifier's physical type its local's wtype (check what else reads `physicalTypeOf`). Also: a bigint LITERAL type (`2n`)
-   gets no machine representation in `wasmTypeOf`, unlike a number literal and a bigint range.
+   **Task 4 DONE** (`1b96123` compound assignment; `a47fe3f`): `emitShortCircuit` is the one lowering for `&&`/`||`/`??` and
+   `&&=`/`||=`/`??=`; `admitsLiterals` the one literal-discriminant test (three shape matchers); `emitDiscarded`; the binary
+   default arm keeps its decision order with one `identity` emitter. backend.ts -126 lines, suite WAT instruction-identical
+   (local order only). `&&`/`||`'s `anyref` fallback for an unrepresentable result is gone (throws, as `??` did). NOT merged,
+   judged not worth it: the object literal's three spread classifications (Map path, struct path, `emitUnionShapedLiteral`)
+   use different owner resolvers (`ownerOf` / `flattenOwners` / `ownerFor`); unifying them is a behaviour change (the Map
+   path would start handling anonymous-shape spreads). A candidate next step: native bigint comparisons (`s === 2n` on two
+   machine-int bigints still widens both to limbs and calls `BigInt.eq`) and native unary `-`.
+   DONE (`07c4d12`, `e4d9677`): a small bigint in a machine-int local. `scalarBinding`: a name whose binding is a machine
+   scalar reads as it (`wtypeOf`, `operandInfo`); any other binding defers to its type (a boxed union narrowed to `number`
+   must unbox -- letting every binding win regressed 60 survey rows via `negValue`). `wasmTypeOf` gives a bigint literal its
+   machine int; `coerceTop` converts limbs into an `i32` slot (`bigWord`) as into `i64`, so a bigint op with no native form
+   (`v / 2n`, `-t`) can land in a proven-small `let`.
    `assistant/callstamp-probe.ts '<src>'` prints a snippet's stamps (sig, origin, type args).
    **Survey regression from `7589a98` (found 2026-09-26, bisected):** 170 decls stopped compiling. Fixed: `anyVal[i] = v`
    (`541f9c3`, 133 decls); `noteTypes` opened an ARRAY type on differing element SKETCH, now on differing element STORAGE
@@ -224,7 +241,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-HEAD `6de123e`; `src/examples/scad_parser.ts` is the USER's uncommitted edit.
+At 2026-09-27: HEAD `a47fe3f`+handoff, clean tree. Survey 312/403 (see Latest).
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
