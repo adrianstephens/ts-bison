@@ -1987,7 +1987,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// A later property overrides an earlier one with the same key -- real JS object-literal semantics,
 				// and what lets a spread's own members participate (`{...X, key: override}` or `{key, ...X}`).
 				// One shape per ALTERNATIVE: a spread of a union distributes, as TS's `getSpreadType` does.
-				const shape = (members: TS.TypeMember[] = [], byKey = new Map<string, number>()) => ({ members, byKey,
+				// `parts`: what precedes `members` -- object parts and spreads of a type with no enumerable members (a type parameter), intersected.
+				const shape = (members: TS.TypeMember[] = [], byKey = new Map<string, number>(), parts: Type[] = []) => ({ members, byKey, parts,
 					push(m: TS.TypeMember) {
 						const key = 'key' in m ? T.memberKey(m.key) : undefined;
 						if (key !== undefined) {
@@ -2035,12 +2036,22 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 							const t = T.resolveOwn(x, scope);
 							return t.type === 'object' ? t.members : t.type === 'intersection' ? intersectionMembers(t) : undefined;
 						};
-						const parts = T.unionMembers(recurse(p.operand), scope).map(spreadMembers);
-						if (!parts.length || !parts.every((m): m is TS.TypeMember[] => !!m))
-							return T.ANY;	// not a determinable object shape -- shape unknowable here, as before
-						shapes = shapes.flatMap(s => parts.map(members => {
-							const next = shape([...s.members], new Map(s.byKey));
-							members.forEach(m => next.push(m));
+						// As TS's `getSpreadType`: `any` spreads to `any`, and a type with no enumerable members (a type parameter) is intersected in.
+						// A nullish or primitive alternative adds nothing, so the others' members become optional -- one shape, not one per alternative.
+						const operand	= recurse(p.operand);
+						// A type parameter is not its constraint: what it holds may have more members, so it stays whole.
+						const typeParam	= operand.type === 'ref' && !operand.typeArgs && !!scope.type(operand.name)?.isTypeParam;
+						if (!typeParam && T.isAny(T.resolveOwn(operand, scope)))
+							return T.ANY;
+						const members	= typeParam ? [operand] : T.unionMembers(operand, scope);
+						const adds		= members.filter(x => typeParam || !(T.isNullish(x, scope) || T.isPrimitive(T.resolveOwn(x, scope)) || ['literal', 'range'].includes(T.resolveOwn(x, scope).type)));
+						const optional	= (m: TS.TypeMember): TS.TypeMember => adds.length < members.length && m.type === 'property' && !hasMod(m, 'optional') ? { ...m, modifiers: [...m.modifiers ?? [], 'optional'] } : m;
+						const alternatives = adds.map(x => spreadMembers(x)?.map(optional) ?? x);
+						shapes = shapes.flatMap(s => alternatives.map(a => {
+							if (!Array.isArray(a))
+								return shape([], new Map(), [...s.parts, ...s.members.length ? [TS.ObjectType(s.members)] : [], a]);
+							const next = shape([...s.members], new Map(s.byKey), s.parts);
+							a.forEach(m => next.push(m));
 							return next;
 						}));
 					} else {
@@ -2078,7 +2089,10 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						}
 					}
 				}
-				return T.combineTypes(shapes.map(s => TS.ObjectType(s.members)));
+				return T.combineTypes(shapes.map(s => {
+					const all = [...s.parts, ...s.members.length || !s.parts.length ? [TS.ObjectType(s.members)] : []];
+					return all.length === 1 ? all[0] : TS.IntersectionType(all);
+				}));
 			}
 
 			case 'function': {

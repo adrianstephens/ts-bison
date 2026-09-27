@@ -283,6 +283,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['an assignment to a narrowed name is typed against its declaration', 'interface Ty { k: number } declare function trial<R>(f: () => R): R; declare function get(): Ty; declare const m: Map<number, Ty>; function g(i: number): Ty { let t = m.get(i); if (!t) m.set(i, t = trial(() => get())); return t; }', []],
 	['typing a later const early leaves no parameter fixed', 'declare function G<T>(f: () => unknown): T; declare function R<T, U>(xs: T[], f: (x: T) => U): U; const a = G<string[]>(() => b); const b: number = R(a, x => x.toUpperCase());', ["Argument of type '(x: string) => string'"]],
 	['a closure reads a const declared after it', 'declare function mapA<T>(m: (x: T) => T): T; function outer() { const use = () => { const s: string = mapA(later); const n: string = twice(1); }; const later = (m: number) => m; const twice = (x: number) => x * 2; return use; }', [NOT_ASSIGNABLE('number', 'string'), NOT_ASSIGNABLE('number', 'string')]],
+	['a spread of a type parameter or a nullable object keeps its members', 'function f<T>(t: T) { return { ...t, a: 1 }; } const n: number = f({ b: "s" }).b; declare const u: { a: number } | undefined; const m: number = { ...u }.a;', [NOT_ASSIGNABLE('string', 'number'), NOT_ASSIGNABLE('number | undefined', 'number')]],
 ];
 
 (async () => {
