@@ -9088,6 +9088,20 @@ async function main() {
 			}
 		`);
 		check('a union of generic instances passed where its any-instantiation is declared', um.toFunction() * 100 + um.toClosure(), 322);
+
+		const { viaNamespace } = await compileMulti({
+			lib: `
+				export type Get<T> = ((s: string) => T) & ((s: number) => Promise<T>);
+				export interface Reader<T> { get: Get<T> }
+				export const reader: { n: number } & Reader<any> = { n: 1, get: ((s: any) => s) as any };
+				export function twice(n: number): number { return n * 2; }
+			`,
+			main: `
+				import * as L from './lib';
+				export function viaNamespace(): number { const n = L.twice(21); return n; }
+			`,
+		}, 'main');
+		check('a namespace qualifying a call builds nothing for the namespace', viaNamespace(), 42);
 		check('uninitialized let: nullable', u.nullable(1) * 10 + u.nullable(0), 69);
 		check('uninitialized let: non-nullable ref', u.nonNull(1) * 10 + u.nonNull(0), 34);
 		check('uninitialized let: captured and assigned by a closure', u.captured(), 5);

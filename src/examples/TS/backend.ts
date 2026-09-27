@@ -397,9 +397,12 @@ class FunctionContext extends W.FunctionContext {
 		return t ? (widen ? T.widenLiterals(t) : t) : checkerTypeOf(e, this.scope, widen);
 	}
 
-	// A `NS.name` read: qualified by a namespace import rather than by a local binding.
+	// A namespace import naming its members, not a value of its own: there is no object to build for it.
+	isNamespaceQualifier(e: Expr): e is Expr & { type: 'identifier' } {
+		return e.type === 'identifier' && !this.lookup(e.name) && !!this.scope.namespace(e.name);
+	}
 	isNamespaceValue(e: Expr & { type: 'member' }): boolean {
-		return e.object.type === 'identifier' && !this.lookup(e.object.name) && this.scope.namespace(e.object.name)?.decl(e.property)?.type === 'var_decl';
+		return this.isNamespaceQualifier(e.object) && this.scope.namespace(e.object.name)?.decl(e.property)?.type === 'var_decl';
 	}
 
 	withCallContext<R>(callContext: Type | undefined, fn: () => R): R {
@@ -7315,7 +7318,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					// resolution could fail on it. Unset for a real minority of statements -- see the two reasons spelled out at the `narrowedTypeOf` fallback below.
 					const stamped	= (s as any).scope as Scope | undefined;
 					const stmtScope = stamped ?? ctx.scope;
-					const {methodOwner, methodName, calleeOptional} = d.init.type === 'call' && d.init.callee.type === 'member' && !objectIntrinsic(d.init)
+					const {methodOwner, methodName, calleeOptional} = d.init.type === 'call' && d.init.callee.type === 'member' && !objectIntrinsic(d.init) && !ctx.isNamespaceQualifier(d.init.callee.object)
 						? {methodOwner: ownerOf(d.init.callee.object, ctx), methodName: d.init.callee.property, calleeOptional: d.init.callee.optional}
 						: {};
 
