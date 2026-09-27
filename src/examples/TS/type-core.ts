@@ -1653,6 +1653,14 @@ export function tupleReadType(t: Extract<Type, { type: 'tuple' }>, i: number, sc
 	return el.type === 'optional' || (el.type === 'labeled' && el.optional) ? combineTypes([v, UNDEFINED]) : v;
 }
 
+// A tuple's elements with each spread of a tuple spliced in (TS normalizes `[...[A, B], C]` to `[A, B, C]`); a spread of an array stays.
+export function flatTupleElements(t: Extract<Type, { type: 'tuple' }>, scope: Scope, depth = 4): TS.TupleElement[] {
+	return t.elements.flatMap(e => {
+		const r = e.type === 'spread' && depth > 0 ? resolveOwn(e.argument, scope) : undefined;
+		return r?.type === 'tuple' ? flatTupleElements(r, scope, depth - 1) : [e];
+	});
+}
+
 // The declared type of the argument sitting at REST position `k`. Usually just the rest's own element,
 // but a TUPLE rest names each position separately -- and a UNION of the two shapes names a callback in
 // only ONE arm (`Rules<T>(...alts: [(self: () => Rules<T>) => Rules<T>] | Rules<T>)`), so every arm that
@@ -2265,6 +2273,21 @@ function instantiateInContextOf(src: TS.CallSig, typeParams: TS.TypeParam[], dst
 }
 
 export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope = scope, strict = false, depth = 10, precise = false): boolean {
+	// As TS's variadic tuple relation: the target's fixed elements before and after its rest match the source's from each end,
+	// and every source position between them (a source rest included) matches the rest's element.
+	function tupleRelated(src: Extract<Type, { type: 'tuple' }>, dst: Extract<Type, { type: 'tuple' }>, depth: number): boolean {
+		const s = flatTupleElements(src, scope), d = flatTupleElements(dst, dstScope);
+		const isRest	= (e: TS.TupleElement) => e.type === 'spread';
+		const required	= (e: TS.TupleElement) => !(e.type === 'optional' || e.type === 'spread' || (e.type === 'labeled' && e.optional));
+		const typeAt	= (e: TS.TupleElement, sc: Scope) => e.type === 'spread' ? arrayLikeElement(resolve(sc, e.argument)) ?? ANY : tupleElementType(e)!;
+		const sRest = s.findIndex(isRest), dRest = d.findIndex(isRest);
+		if (dRest < 0)
+			return sRest < 0 && s.length <= d.length && s.length >= d.filter(required).length && s.every((e, i) => recurse(typeAt(e, scope), typeAt(d[i], dstScope), depth - 1));
+		const lead = dRest, trail = d.length - dRest - 1;
+		if (sRest < 0 ? s.length < d.filter(required).length : sRest < lead || s.length - sRest - 1 < trail)
+			return false;
+		return s.every((e, i) => recurse(typeAt(e, scope), typeAt(i < lead ? d[i] : i >= s.length - trail ? d[d.length - (s.length - i)] : d[dRest], dstScope), depth - 1));
+	}
 	const recurse = (src: Type, dst: Type, depth: number): boolean => {
 		if (depth < 0) {
 			scope.hitDepthLimit('isAssignable');
@@ -2417,14 +2440,8 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 
 		// `dst`/`src` can no longer be `'array'` here -- `normalizeArray` plus `resolve()` above already expanded that into the real
 		// lib.es5 structural body. Only tuple-vs-tuple is left to handle structurally.
-		if (dst.type === 'tuple') {
-			return src.type === 'tuple'
-				&& src.elements.length >= dst.elements.filter(e => !(e.type === 'optional' || e.type === 'spread' || (e.type === 'labeled' && e.optional))).length
-				&& src.elements.every((e, i) => {
-					const st = tupleElementType(e), dt = dst.type === 'tuple' && dst.elements[i] ? tupleElementType(dst.elements[i]) : undefined;
-					return !st || !dt || recurse(st, dt, depth - 1);
-				});
-		}
+		if (dst.type === 'tuple')
+			return src.type === 'tuple' && tupleRelated(src, dst, depth);
 
 		if (dst.type === 'function' || dst.type === 'constructor') {
 			if (src.type !== dst.type)

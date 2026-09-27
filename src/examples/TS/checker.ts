@@ -137,6 +137,13 @@ const hasMutableArrayLike = (t: Type, scope: Scope) => T.unionMembers(t, scope).
 	const r = T.resolveOwn(m, scope);
 	return (r.type === 'array' || r.type === 'tuple') && !r.readonly || T.isRef(r, 'Array');
 });
+// What a contextual tuple gives an element at position `i` (unknown past a variadic spread) or `fromEnd` from the literal's end:
+// its fixed element there, else what its rest spreads.
+function tupleContextAt(t: Extract<Type, { type: 'tuple' }>, i: number | undefined, fromEnd: number, scope: Scope): Type | undefined {
+	const flat = T.flatTupleElements(t, scope), rest = flat.findIndex(e => e.type === 'spread');
+	const at = i !== undefined && (rest < 0 || i < rest) ? flat[i] : rest >= 0 && fromEnd < flat.length - rest ? flat[flat.length - fromEnd] : flat[rest];
+	return at?.type === 'spread' ? T.arrayLikeElement(T.resolve(scope, at.argument)) : at && T.tupleElementType(at);
+}
 // What an array-like contextual type gives position `i`: a tuple's element there, an array's element type.
 const positionContext = (t: Type, i: number, scope: Scope): Type | undefined => {
 	const parts = T.unionMembers(t, scope).flatMap(m => {
@@ -1932,12 +1939,29 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// array regardless of context (real TS: `[1, 2]` alone is `number[]`; contextually
 				// tuple-typed, it's `[number, number]`), which is wrong both for later assignability
 				// and (via `wasmTypeOf`) for codegen's own physical representation of it.
+				// As a tuple, a spread of a tuple splices its elements and any other spread is a variadic `...T[]`. `i` is the position,
+				// unknown past a variadic spread; `fromEnd` counts from the literal's end, where a context's trailing elements apply.
+				const tupleElements = (context: (el: Expr, i: number | undefined, fromEnd: number) => Type | undefined, each = (t: Type) => t) => {
+					const out: TS.TupleElement[] = [];
+					let i: number | undefined = 0;
+					e.elements.forEach((el, k) => {
+						if (el?.type === 'spread') {
+							const t = recurse(el.operand), r = T.resolveOwn(t, scope);
+							const spliced = r.type === 'tuple' ? T.flatTupleElements(r, scope) : [{ type: 'spread', argument: TS.ArrayType(iterationOrReport(t, scope, pos, err).yield) } as const];
+							out.push(...spliced.map(x => x.type === 'spread' ? x : x.type === 'optional' || x.type === 'labeled' ? { ...x, element: each(x.element) } : each(x)));
+							i = i !== undefined && !spliced.some(x => x.type === 'spread') ? i + spliced.length : undefined;
+						} else {
+							out.push(el ? each(recurse(el, context(el, i, e.elements.length - k))) : T.UNDEFINED);
+							i = i !== undefined ? i + 1 : undefined;
+						}
+					});
+					return out;
+				};
 				// CONST CONTEXT: a READONLY TUPLE whose elements keep their literals and pass the context down. As a plain
 				// array, `Rule<T, const R ...>`'s `ValuesOf<R>` has no positions and every `$[i]` is the union of all of them.
-				if (isConstContext(expected) && e.elements.every(el => el && el.type !== 'spread'))
-				{
+				if (isConstContext(expected)) {
 					const inner = expected.typeArgs?.[0];
-					return { type: 'tuple', readonly: !(inner && hasMutableArrayLike(inner, scope)), elements: e.elements.map((el, i) => T.freeze(recurse(el!, constContextOf(el!, inner && positionContext(inner, i, scope))))) };
+					return { type: 'tuple', readonly: !(inner && hasMutableArrayLike(inner, scope)), elements: tupleElements((el, i) => constContextOf(el, inner && i !== undefined ? positionContext(inner, i, scope) : undefined), T.freeze) };
 				}
 				// A union context contributes its one array-like member (Map's `readonly (readonly [K, V])[] | null`).
 				const contextual		= expected && T.resolveOwn(expected, scope);
@@ -1946,23 +1970,11 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// A context with ANY tuple member makes the literal a tuple, as TS (`TA | TB` both tuples); each position's context
 				// is that position across them.
 				const tuples			= resolvedExpected?.type === 'tuple' ? [resolvedExpected] : arrayLike.filter((m): m is Type & { type: 'tuple' } => m.type === 'tuple');
-				const wantTuple			= tuples.length > 0;
-				const positionExpected	= (i: number) => T.combineTypes(tuples.flatMap(t => { const el = T.tupleElementType(t.elements[i]); return el ? [el] : []; }));
+				if (tuples.length)
+					return { type: 'tuple', elements: tupleElements((_, i, fromEnd) => T.combineTypes(tuples.flatMap(t => { const c = tupleContextAt(t, i, fromEnd, scope); return c ? [c] : []; }))) };
 				// Otherwise an element's context is what the context iterates to (TS): an `Iterable<T>`'s `T` as much as an array's element.
-				const elemExpected		= wantTuple ? undefined : resolvedExpected?.type === 'array' ? resolvedExpected.element : contextual && iteratedContext(contextual, scope);
-				const elems: Type[] = [];
-				let i = 0;
-				for (const el of e.elements) {
-					if (el) {
-						if (el.type === 'spread')
-							elems.push(iterationOrReport(recurse(el.operand), scope, pos, err).yield);
-						else
-							elems.push(recurse(el, wantTuple ? positionExpected(i) : elemExpected));
-					}
-					i++;
-				}
-				if (wantTuple)
-					return { type: 'tuple', elements: elems };
+				const elemExpected		= resolvedExpected?.type === 'array' ? resolvedExpected.element : contextual && iteratedContext(contextual, scope);
+				const elems				= e.elements.flatMap(el => !el ? [] : el.type === 'spread' ? [iterationOrReport(recurse(el.operand), scope, pos, err).yield] : [recurse(el, elemExpected)]);
 				// An EMPTY literal is its context, else TS's `never[]`, which a union (`c ? xs : []`) drops. An `any[]` there
 				// absorbed the union, leaving member lookup nothing to offer and a `.map` callback's parameter no type. Against
 				// several array types it is `never[]` too, which each accepts: `[]` for `number[] | string[]` is no `(number | string)[]`.
