@@ -2332,6 +2332,11 @@ function wasmTypeOf(t: Type, global: Scope): W.Type | undefined {
 	// rangeToType collapses a single-value range to a Literal -- needs the same bounds check or it widens to f64.
 	if (t.type === 'literal' && typeof t.value === 'number')
 		return T.isIntValue(t.value) ? W.intType(t.value, t.value) : 'f64';
+	if (t.type === 'literal' && typeof t.value === 'bigint') {
+		const w = W.bigIntType(t.value, t.value);
+		if (w)
+			return w;
+	}
 	// A type with no inhabitant but null/undefined (`Literal<null>` from a narrowed `e.value === null`) holds only `ref.null`.
 	if (T.isNullish(t, global) && !T.isRef(T.resolveOwn(t, global), 'void'))
 		return W.REF_ANY_NULLABLE;
@@ -3023,18 +3028,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// The `WasmType` a value expression resolves to -- `classOf`/`arrayKindOf` below are thin discriminating views over this checker walk.
 	// `unwrapAs`: see that function's own comment -- the checker's `typeOf` must see the real (post-`as`) expression, not the asserted one.
 	function wtypeOf(e: Expr, ctx: FunctionContext): W.Type | undefined {
-		// `ctx.scope` FIRST: a value's physical type is its slot's, and control-flow narrowing never changes that. Asking
-		// `narrowedTypeOf` outright broke `let p: Point | null = null; p = new Point(...); p === null` -- the narrowed type is
-		// `Point`, so the comparison was rejected as having no nullable operand, even though the slot it lives in is still
-		// nullable. `narrowedTypeOf` only fills in where `ctx.scope` has no answer at all: a read off a receiver narrowed out
-		// of `T | undefined` (`if (!r) return; r.min`) comes back `any` there.
+		// A name reads as what its binding holds, which may be narrower (a small bigint's `i32`) or more concrete (one class behind
+		// an opened `any`) than its type's representation. A boxed `any` binding reads as its type's instead: narrowing proved the cast.
 		const unwrapped	= unwrapAs(e);
+		const binding	= unwrapped.type === 'identifier' ? ctx.resolvedWtype(unwrapped.name) : undefined;
+		if (binding && !W.isAny(binding))
+			return binding;
+		// The slot's type before the narrowed one: narrowing never changes a slot's representation, which may still be nullable.
+		// `narrowedTypeOf` fills in only where the slot has no answer (a read off a receiver narrowed out of `T | undefined`).
 		const base		= ctx.physicalTypeOf(unwrapped);
 		const w			= !T.isAny(base) ? typeOf(base) : undefined;
-		// A local of one concrete class holds that class, though its type reads `any` (an opened type, a dispatcher's arm).
-		const local		= unwrapped.type === 'identifier' && (!w || W.isAny(w)) ? ctx.lookup(unwrapped.name)?.wtype : undefined;
-		if (W.isRef(local) && !W.isAny(local))
-			return local;
 		if (w)
 			return w;
 		// A narrowing to just null/undefined (`a = undefined`) says nothing about the slot, which is still `any`; `void` is not
@@ -3628,7 +3631,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				return { wtype: numericOpInline(BINARY_OP_NAMES[e.operator], l, r, ctx, typeOf(ctx.typeAt(e, false))).result, owner };
 		}
 		// A literal is emitted as a constant of any width, so its own value's range is its representation, not its widened type.
-		return { wtype: typeOf(e.type === 'literal' ? ctx.typeAt(e, false) : t), owner };
+		return { wtype: e.type === 'identifier' ? wtypeOf(e, ctx) : typeOf(e.type === 'literal' ? ctx.typeAt(e, false) : t), owner };
 	}
 
 	// The `ClassInfo` a static `Type` dispatches method calls against -- derived directly from the `Type` itself, never by reverse-decoding an already-collapsed `WasmType`
@@ -4177,7 +4180,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				case 'u32': ctx.emit(I.i64.extend_i32_u); return;
 			}
 		}
-		// A bigint into a 64-bit slot keeps the low 64 bits of its two's complement, as a `BigInt64Array` element does.
+		// A bigint into a machine slot keeps the low bits of its two's complement, as a `BigInt64Array` element does. Only a range
+		// the checker proved fits gives a bigint an `i32` slot.
+		if (want === 'i32' && isBigLimbs(got)) {
+			ctx.emit(I.i32.const(0), I.call(libFuncIndex('bigWord')));
+			return;
+		}
 		if ((want === 'i64' || want === 'u64') && isBigLimbs(got)) {
 			const word	= libFuncIndex('bigWord');
 			const big	= ctx.temp('$big', got);
@@ -7048,13 +7056,11 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 								return emitExpr(Literal([{ str: '', exp: left }, { str: '', exp: right }]), ctx, want);
 						}
 
-						// Two machine-int bigints whose RESULT the checker proved fits one as well: the native op, no limb array and no
-						// `BigInt.add` call. Nothing is checked at run time -- the proof is the operand and result ranges, and any
-						// operand without one is still the magnitude array, which has no narrowing conversion and never lands here.
+						// Machine-int bigints whose result the checker proved fits one: the native op, with nothing checked at run time.
+						// An operand without a proven range is the magnitude array, and never lands here.
 						const bigintNative = () => {
 							if (method !== 'add' && method !== 'sub' && method !== 'mul')
 								return undefined;
-							// A non-scalar operand is the magnitude array, which never narrows.
 							const lk = W.scalarKind(leftInfo.wtype), rk = W.scalarKind(rightInfo.wtype);
 							if (!lk || !rk || T.typeofName(ctx.narrowedTypeOf(left), ctx.scope) !== 'bigint')
 								return undefined;
@@ -7407,9 +7413,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							// names a reference, and no conversion reaches the precise layout; the local keeps what was built, and its reads cast back.
 							const mayKeep	= s.kind === 'const' && !d.typeAnnotation && !ctx.lookup(d.name)?.holderInner && typeof wtype === 'string';
 							const built		= mayKeep ? emitExpr(d.init, ctx, wtype) : emitAs(d.init, ctx, wtype, !ctx.lookup(d.name)?.holderInner);
-							// The initializer may not be able to produce the declared machine int at all -- `1n + 2n` still goes through
-							// `BigInt.add` and hands back the magnitude array, which has no narrowing conversion (nor should it). The
-							// binding then simply keeps the array: its TYPE still says the value fits, only its representation differs.
+							// An initializer may build a wider form than the proven scalar (a bigint op with no native form builds the magnitude
+							// array); a `const` keeps what was built, since its reads can use either.
 							const keep		= mayKeep && (typeof built === 'string' || !W.typeEq(built, wtype));
 							if (mayKeep && !keep)
 								coerceValue(d.init, built, ctx, wtype);

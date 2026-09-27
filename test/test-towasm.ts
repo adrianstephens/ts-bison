@@ -4707,16 +4707,22 @@ async function main() {
 	{
 		// A bigint whose range the checker PROVED fits a machine int is held as one -- no limb array, no `BigInt.add` -- and widens
 		// only at a boundary. Nothing is checked at run time: an unprovable value keeps the array (`bigMachineLet`'s reassignment).
-		const { bigMachine, bigMachineWide, bigMachineLet, bigMachineAny } = await compile(`
+		const { bigMachine, bigMachineWide, bigMachineLet, bigMachineAny, bigMachineStep, bigMachineCompound, bigMachineNoNative } = await compile(`
 			export function bigMachine(): number { const v = 1n + 2n; return Number(v); }
 			export function bigMachineWide(): number { const v = 65536n * 65536n; return Number(v); }
 			export function bigMachineLet(): number { let v = 1n + 2n; v = v * 1000000000000000000000n; return Number(v % 7n); }
 			export function bigMachineAny(): number { const v = 2n + 3n; const a: any = v; return typeof a === 'bigint' ? 1 : 0; }
+			export function bigMachineStep(): number { let s = 1n; s = s + 1n; let t = -3n; t = t - 1n; return (s === 2n ? 1 : 0) + (t === -4n ? 10 : 0); }
+			export function bigMachineCompound(): number { let s = 1n; s += 1n; let t = -3n; t -= 1n; return (s === 2n ? 1 : 0) + (t === -4n ? 10 : 0); }
+			export function bigMachineNoNative(): number { let v = 10n; v = v / 2n; let w = 3n; w = -w; return (v === 5n ? 1 : 0) + (w === -3n ? 10 : 0); }
 		`);
 		check('bigMachine()', bigMachine(), 3);
 		check('bigMachineWide()', bigMachineWide(), 4294967296);
 		check('bigMachineLet()', bigMachineLet(), Number(3000000000000000000000n % 7n));
 		check('a machine-int bigint boxes as a bigint', bigMachineAny(), 1);
+		check('a machine-int bigint local steps natively', bigMachineStep(), 11);
+		check('a machine-int bigint local compound-assigns natively', bigMachineCompound(), 11);
+		check('a bigint op with no native form converts into a machine-int local', bigMachineNoNative(), 11);
 	}
 
 	{
