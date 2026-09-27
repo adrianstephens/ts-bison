@@ -142,6 +142,9 @@ interface IterableIterator<T, R = any, N = any> extends Iterator<T, R, N> {
 	[Symbol.iterator](): IterableIterator<T, R, N>;
 }
 declare function __towasm_indexed<T>(size: () => number, at: (i: number) => T): Generator<T, void, unknown>;
+interface PromiseLike<T> {
+	then<TResult1 = T, TResult2 = never>(onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null, onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null): PromiseLike<TResult1 | TResult2>;
+}
 
 declare type PropertyKey = string | number | symbol;
 
