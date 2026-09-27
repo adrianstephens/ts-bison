@@ -9057,6 +9057,17 @@ async function main() {
 			export function hoisted(): number { const g = gen(); return g.next(0).value * 10 + g.next(0).value; }
 		`);
 		check('uninitialized let: scalar', u.scalar(1) * 10 + u.scalar(0), 12);
+
+		const fr = await compile(`
+			interface CM<T = unknown> { k: T }
+			function mapA<T>(map: (x: T) => T): (xs: T[]) => T[] { return xs => xs.map(x => map(x)); }
+			export function laterConst(): number {
+				const use = () => mapA(later)([{ k: 2 }, { k: 3 }]);
+				const later = (m: CM<number>): CM<number> => ({ k: m.k * 10 });
+				return use().reduce((a, m) => a + m.k, 0);
+			}
+		`);
+		check('a closure calls a generic with a const declared after it', fr.laterConst(), 50);
 		check('uninitialized let: nullable', u.nullable(1) * 10 + u.nullable(0), 69);
 		check('uninitialized let: non-nullable ref', u.nonNull(1) * 10 + u.nonNull(0), 34);
 		check('uninitialized let: captured and assigned by a closure', u.captured(), 5);

@@ -3141,6 +3141,7 @@ export type Declarator = JS.Var<Type> | JS.Param<Type>;
 
 export class Scope {
 	private values		= new Map<string, Type>();
+	private lazyValues?:	Map<string, () => Type>;
 	private types		= new Map<string, TypeEntry>();
 	private narrowings?:	Map<string, Type>;	// control-flow refinements, consulted before declarations
 	private aliases?:		Map<string, Expr>;	// const initializers -- narrowing a const also narrows through its initializer (TS 4.4 aliased conditions)
@@ -3222,10 +3223,10 @@ export class Scope {
 
 	isGenericTemplate(): boolean					{ return !!this.genericTemplate || !!this.parent?.isGenericTemplate(); }
 
-	value(name: string): Type | undefined			{ return this.narrowings?.get(name) ?? this.values.get(name) ?? (this.flowBoundary ? this.parent?.declared(name) : this.parent?.value(name)); }
+	value(name: string): Type | undefined			{ return this.narrowings?.get(name) ?? this.own(name) ?? (this.flowBoundary ? this.parent?.declared(name) : this.parent?.value(name)); }
 	type(name: string): TypeEntry | undefined		{ return this.types.get(name) ?? this.parent?.type(name); }
 	typeDeclaredIn(name: string): Scope | undefined	{ return this.types.has(name) ? this : this.parent?.typeDeclaredIn(name); }
-	declared(name: string): Type | undefined		{ return this.values.get(name) ?? this.parent?.declared(name); }
+	declared(name: string): Type | undefined		{ return this.own(name) ?? this.parent?.declared(name); }
 	alias(name: string): Expr | undefined			{ return this.aliases?.get(name) ?? (this.values.has(name) ? undefined : this.parent?.alias(name)); }
 	source(name: string): Expr | undefined			{ return this.sources?.get(name) ?? (this.values.has(name) ? undefined : this.parent?.source(name)); }
 	hasSources(): boolean							{ return !!this.sources || !!this.parent?.hasSources(); }
@@ -3271,6 +3272,19 @@ export class Scope {
 	}
 
 	addValue(name: string, type: Type)				{ this.values.set(name, type); }
+	// A closure may run after a later declaration in its block, so it sees that name, typed from the declaration when first read.
+	addLazyValue(name: string, type: () => Type)	{ (this.lazyValues ??= new Map()).set(name, type); }
+	private own(name: string): Type | undefined {
+		const lazy = !this.values.has(name) && this.lazyValues?.get(name);
+		if (lazy) {
+			// Its own initializer reads it as though not yet declared.
+			this.lazyValues!.delete(name);
+			const t = lazy();
+			if (!this.values.has(name))
+				this.values.set(name, t);
+		}
+		return this.values.get(name);
+	}
 	// The value counterpart of `mergeType`, and only against a binding in THIS scope (`values`, not the
 	// parent-walking `value()`) -- a class in a user module must never merge with a lib class of the same
 	// name. It exists for the primitive wrappers, which TypeScript itself models as two declarations:

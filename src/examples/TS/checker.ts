@@ -607,7 +607,7 @@ function trial<R>(f: () => R): R {
 // template shared by every instantiation, so a stamp taken while its type params are still opaque would
 // block (`??=` first-wins) the per-instantiation scope codegen actually needs.
 function stampBranch(branch: Expr, branchScope: Scope, scope: Scope) {
-	if (!narrowing && branchScope !== scope && !scope.isGenericTemplate() && !scope.isQuiet())
+	if (!narrowing && !trying && branchScope !== scope && !scope.isGenericTemplate() && !scope.isQuiet())
 		(branch as any).scope ??= branchScope;
 }
 
@@ -1386,6 +1386,16 @@ function hoist(block: Stmt[], scope: Scope) {
 				// observe a temporal dead zone (`checkStmt`'s sequential case catches that). An ambient declaration has no such ordering.
 				if (stmt.ambient)
 					stmt.declarations.forEach(d => hoistVar(scope, d, stmt.kind !== 'const'));
+				else if (stmt.kind !== 'var')
+					for (const d of stmt.declarations) {
+						let bound: Scope | undefined;
+						const declared = () => bound ??= trial(() => {
+							const s = new Scope(scope);
+							hoistVar(s, d, stmt.kind !== 'const');
+							return s;
+						});
+						T.bindingNames(d.name).forEach(n => scope.addLazyValue(n, () => declared().ownValue(n)!));
+					}
 				break;
 		}
 	}
@@ -2773,25 +2783,12 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 	// Every non-arrow function has its own `arguments`; an arrow reads its enclosing one's.
 	if (!('type' in fn && fn.type === 'arrow'))
 		inner.addValue('arguments', TS.RefType('IArguments'));
-	// `noStamp`: true only for the exact case the early-return above used to swallow entirely -- a muted
-	// (no `err`), declared-return-type, first-ever-walked (`fn.scope` unset, or this line wouldn't be
-	// reached at all) method belonging to a generic class's own instance scope
-	// (`scope.isGenericTemplate()`). Everything else -- a constructor (`skipReturn` always forces
-	// `expected` false, so it never qualifies), a real `err`-set check, a non-generic lib method (`String`)
-	// -- stamps exactly as it always has.
-	//
-	// The reason this specific case must NOT stamp: this method body is a shared template, reused across
-	// every concrete instantiation via structural substitution rather than re-checked per instantiation --
-	// a stamp here would freeze the template's own unresolved type param forever (`??=` first-wins),
-	// permanently blocking a later, per-instantiation-correct scope (`ctx.scope` in backend.ts) from ever
-	// being used instead. Leaving it unstamped is safe: every consumer of `fn.scope`/`(stmt as any).scope`
-	// already falls back to something instantiation-correct when unset (see `makeLibScope`'s own comment
-	// in backend.ts). The walk itself still has to run either way, muted or not -- `applyContextualParams`'s
-	// side effect on an unannotated callback param below doesn't depend on the scope stamp at all.
 	// Only where there is nothing declared to check against -- a declared return type is always the
 	// better answer, and `expected` alone must keep driving the diagnostics below.
 	const inferHint = expected ? undefined : contextualReturn;
-	const noStamp = !!expected && !err && scope.isGenericTemplate();
+	// A speculative walk, or a generic class's method template shared by every instantiation, must not stamp: `??=` would freeze an
+	// answer the real walk or the instance needs. Consumers fall back to an instantiation-correct scope when unset.
+	const noStamp = trying > 0 || (!!expected && !err && scope.isGenericTemplate());
 	if (!noStamp)
 		fn.scope ??= inner;
 
@@ -2999,7 +2996,7 @@ function checkClass(c: TS.Class, scope: Scope, err?: Err, stamp = false) {
 // stamping) writes its own and calls `checkStmt` from it -- and since `err` is in scope there, the
 // wrapper re-supplies it on every entry, which is why `err` need not be part of `checkStmt`'s own type.
 export const checkStmt1 = (err?: Err): checkStmt => (s, scope, typeOf, self) => {
-	if (!scope.isQuiet())
+	if (!scope.isQuiet() && !trying)
 		(s as any).scope ??= stampedScope(s, scope);
 	return checkStmt(s, scope, typeOf, self, err);
 };

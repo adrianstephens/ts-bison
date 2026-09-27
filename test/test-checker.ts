@@ -279,6 +279,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	// A NUMBER index signature infers from an array's elements and a primitive's boxed interface (`String`), as tsc does: `Array.from(xs, f)` was `any[]`.
 	['a number index signature infers from an array or a string', 'interface AL<T> { readonly length: number; readonly [n: number]: T } declare function g<T, U>(a: AL<T>, m: (v: T) => U): U[]; const p: boolean = g([1, 2], x => x * 2); const q: boolean = g("abc", c => c);', [NOT_ASSIGNABLE('number[]', 'boolean'), NOT_ASSIGNABLE('string[]', 'boolean')]],
 	['a generic callback argument infers from its constraints','declare function total<T>(map: (x: T) => T | undefined): (x: T) => T; declare function id<T extends string>(t?: T): T | undefined; const q: boolean = total(id);', ['(x: string) => string']],
+	['a closure reads a const declared after it', 'declare function mapA<T>(m: (x: T) => T): T; function outer() { const use = () => { const s: string = mapA(later); const n: string = twice(1); }; const later = (m: number) => m; const twice = (x: number) => x * 2; return use; }', [NOT_ASSIGNABLE('number', 'string'), NOT_ASSIGNABLE('number', 'string')]],
 ];
 
 (async () => {
