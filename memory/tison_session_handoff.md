@@ -122,11 +122,11 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    is DONE (`0465a3b`): a node codegen SYNTHESIZES (a for-of's `x[Symbol.iterator]()`, a desugared assignment) was re-typed
    in `ctx.scope`, which carries no flow narrowing (`sw.arms` inside `if (sw)` read as `any`, so `Set<any>`), while emission
    read the stamps. Checker `typeOf(..., overStamps)`: a query returns a stamped node's stamp; the backend's `checkerTypeOf`
-   sets it exactly when the queried node is unstamped. **Next blocker on those 60 rows: `unknown field 'id'`** in makeAsm's
-   `parsed.locals.map(l => ({ id: l.id, ... }))`: `WatLocal = Omit<Local,'type'> & {...}` where `Local = bin.ReadType<typeof
-   Local>` (binary-libs); `Omit` over it does not resolve to an object type in the backend's scope (`resolveObjectType`
-   fails, `ownerFor` finds nothing). A plain-interface or plain-intersection `Local` works, also across modules -- it is the
-   cross-package computed `ReadType` under `Omit`. Not started. Also 3 peg.ts rows: `cannot convert Generator<any> to
+   sets it exactly when the queried node is unstamped. DONE `8163238`+`9b3ee08`: that was DEPTH exhaustion -- `resolve`'s budget was shared down a
+   chain of named aliases, so `Omit<Local,'type'>` over `ReadType<typeof Local>`, resolved deep in a whole program, came back
+   empty. Each named alias body now resolves with its own budget (`resolveAliasBody`: same-args re-entry is a cycle, a nesting
+   cap reports a GAP). Its cycle guard must be a WeakMap: a Map held every type entry and OOMed the survey's workers.
+   **Next blocker on those 59 rows (survey 312/403 at `9b3ee08`): `'in' is only supported over a dynamic object`.** Also 3 peg.ts rows: `cannot convert Generator<any> to
    Generator<NonTerminal>` (the reverse direction; not investigated).
    **DONE step 3:** `classifyCall(e, ctx, want)` decides a call's `Callee` once (asm, `.call`, self-recursion, declared function incl.
    import/namespace, construct incl. `C(x)` on a class, `Object` intrinsic, builtin, static, method/super, union, any-dispatch,
