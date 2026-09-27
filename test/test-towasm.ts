@@ -9074,6 +9074,20 @@ async function main() {
 			export function optGeneric(): number { return doubled([1, 2, 3]) * 10 + doubled(); }
 		`);
 		check('a?.m() on a generic method', og.optGeneric(), 29);
+
+		const um = await compile(`
+			interface A<T> { kind: 'a'; k: T }
+			interface B<T> { kind: 'b'; ks: T[] }
+			type CM<T = unknown> = A<T> | B<T>;
+			function size(m: CM<any>): number { return m.kind === 'a' ? 1 : m.ks.length; }
+			export function toFunction(): number { const x: CM<number> = { kind: 'b', ks: [4, 5, 6] }; return size(x); }
+			export function toClosure(): number {
+				const scale = (m: CM<any>): CM<any> => m.kind === 'a' ? { kind: 'a', k: m.k * 10 } : m;
+				const xs: CM<number>[] = [{ kind: 'a', k: 2 }, { kind: 'b', ks: [3, 4] }];
+				return xs.map(scale).reduce((n, m) => n + (m.kind === 'a' ? m.k : m.ks.length), 0);
+			}
+		`);
+		check('a union of generic instances passed where its any-instantiation is declared', um.toFunction() * 100 + um.toClosure(), 322);
 		check('uninitialized let: nullable', u.nullable(1) * 10 + u.nullable(0), 69);
 		check('uninitialized let: non-nullable ref', u.nonNull(1) * 10 + u.nonNull(0), 34);
 		check('uninitialized let: captured and assigned by a closure', u.captured(), 5);

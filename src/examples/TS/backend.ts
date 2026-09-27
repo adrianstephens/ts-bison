@@ -1253,6 +1253,9 @@ function collectOpenShapes(
 		if (value.type === 'new' && value.callee.type === 'identifier' && part.type === 'ref' && (READONLY_ALIAS.get(part.name) ?? part.name) === value.callee.name)
 			return;
 		const s = resolvedShape(slot, scope);
+		if ((value.type === 'object' || value.type === 'array') && s.type === 'union')
+			// Built as the member it matches, even as an array element: only what it holds can widen anything.
+			return s.types.filter(m => T.isAssignable(checkerTypeOf(value, scope, false, m), m, scope)).forEach(m => noteSlot(m, value, scope, depth, false, id));
 		if (value.type === 'object' && s.type === 'object') {
 			for (const f of value.properties) {
 				if (f.type === 'field' && typeof f.key === 'string' && f.value)
@@ -1312,6 +1315,14 @@ function collectOpenShapes(
 		if (s.type === 'function' && v.type === 'function') {
 			s.params.forEach((p, i) => noteTypes(v.params[i]?.typeAnnotation, p.typeAnnotation, scope, depth - 1));
 			return noteTypes(s.returnType, v.returnType, scope, depth);
+		}
+		// A value that is one of the union's own members lands there; only another meets the members it is assignable to.
+		if (s.type === 'union') {
+			const key = (t: Type) => T.typeKey(resolvedShape(physical(t), scope));
+			for (const vm of T.unionMembers(v, scope))
+				if (!s.types.some(sm => key(sm) === key(vm)))
+					s.types.filter(sm => T.isAssignable(vm, sm, scope)).forEach(sm => noteTypes(sm, vm, scope, depth - 1));
+			return;
 		}
 		// Two instantiations of one generic class are distinct structs when their arguments' layouts differ, as two shapes are.
 		const instance = s.type === 'ref' && v.type === 'ref' && s.name === v.name && !!s.typeArgs?.length && T.isClassRef(s, scope);
@@ -4694,9 +4705,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				return { ...p, typeAnnotation: OPEN_SLOT };
 			}
 			const got = wtypeOf(arg, ctx);
-			if (!W.isRef(want) || !W.isRef(got)
-				|| want.ref === got.ref || want.ref === 'any' || got.ref === 'any' || isSubclassOf(got.ref, want.ref))
+			if (!W.isRef(want) || !W.isRef(got) || (want.ref === got.ref && want.ref !== 'any') || isSubclassOf(got.ref, want.ref))
 				return p;
+			if (got.ref === 'any' && want.ref !== 'any')
+				return p;
+			// A union parameter is held as `any` whatever its members' structs: those decide, each the argument's must be one of the parameter's.
+			if (want.ref === 'any') {
+				const mine = flattenOwners(p.typeAnnotation, ctx.scope), theirs = flattenOwners(ctx.narrowedTypeOf(arg), ctx.scope);
+				if (!mine || !theirs || theirs.every(o => mine.some(m => m.typeIndex === o.typeIndex || isSubclassOf(o.name, m.name))))
+					return p;
+			}
 			changed = true;
 			return { ...p, typeAnnotation: ctx.narrowedTypeOf(arg) };
 		});
