@@ -2561,7 +2561,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				}
 			}
 			case 'unary_post': {
-				const argT = recurse(e.operand);
+				// As TS's `getContextualType`, a non-null assertion hands its own contextual type to its operand.
+				const argT = recurse(e.operand, e.operator === '!' ? expected : undefined);
 				if (e.operator === '!') {
 					const t = T.resolveOwn(argT, scope);
 					if (t.type === 'union') {

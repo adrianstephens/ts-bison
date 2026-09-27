@@ -285,6 +285,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a closure reads a const declared after it', 'declare function mapA<T>(m: (x: T) => T): T; function outer() { const use = () => { const s: string = mapA(later); const n: string = twice(1); }; const later = (m: number) => m; const twice = (x: number) => x * 2; return use; }', [NOT_ASSIGNABLE('number', 'string'), NOT_ASSIGNABLE('number', 'string')]],
 	['a spread of a type parameter or a nullable object keeps its members', 'function f<T>(t: T) { return { ...t, a: 1 }; } const n: number = f({ b: "s" }).b; declare const u: { a: number } | undefined; const m: number = { ...u }.a;', [NOT_ASSIGNABLE('string', 'number'), NOT_ASSIGNABLE('number | undefined', 'number')]],
 	['infer against a primitive reads its boxed members', "type L<T> = T extends { length: infer N } ? N : 'no'; type X = L<'ab'>; declare const x: X; const q: string = x; type H<T> = T extends { then(): infer R } ? R : 'no'; type Y = H<{ a: 1 }>; const y: Y = 1;", [NOT_ASSIGNABLE('X', 'string'), "is not assignable to type 'Y'"]],
+	['a non-null assertion passes its context on', "declare function q<E extends object = {}>(s: string): E | null; const r: { a: number } = q('x')!;", []],
 ];
 
 (async () => {
