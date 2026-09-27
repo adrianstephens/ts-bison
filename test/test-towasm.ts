@@ -1593,6 +1593,17 @@ async function main() {
 	}
 
 	{
+		// `k in o` with a key known only at run time: whether the object declares a member of that name -- a field, a getter or a method.
+		const { inRuntimeKey, inAnyRuntimeKey } = await compile(`
+			class P { a = 1; b = 'x'; m(): number { return 2; } }
+			export function inRuntimeKey(): number { const p = new P(); let n = 0; for (const k of ['a', 'b', 'm', 'z']) n = n * 10 + (k in p ? 1 : 0); return n; }
+			export function inAnyRuntimeKey(): number { const o: any = new P(); const k = 'b', z = 'zz'; return (k in o ? 1 : 0) + (z in o ? 10 : 0); }
+		`);
+		check("inRuntimeKey() (k in a class instance)", inRuntimeKey(), 1110);
+		check("inAnyRuntimeKey() (k in an any)", inAnyRuntimeKey(), 1);
+	}
+
+	{
 		// A module-level `var`, at any block depth, is a global from the start; each declaration assigns it in source order.
 		const { readG, incr, arrays, count } = await compile(`
 			var g2 = 5;

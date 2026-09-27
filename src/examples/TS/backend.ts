@@ -6917,8 +6917,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						const cls = ownerOf(right, ctx);
 						if (!cls?.methodDecls.get('has')) {
 							// The runtime struct decides, since a value typed as a base may be a subtype declaring the key; a scalar or array receiver is an error.
-							const recvWtype = key === undefined ? undefined : wtypeOf(right, ctx);
-							if (key !== undefined && W.isRef(recvWtype)) {
+							if (W.isRef(wtypeOf(right, ctx))) {
+								if (key === undefined)
+									emitAs(left, ctx, typeOf(T.STRING)!);
 								emitAs(right, ctx, W.REF_ANY_NULLABLE);
 								ctx.emit(I.call(ensureAnyIn(key).funcIndex));
 								return 'i32';
@@ -9635,11 +9636,20 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			emitTestsAny(dctx, recv, [...classes.values()].filter(c => c.typeIndex !== -1 && c.decl.name === cls.decl.name && c.homeModule === cls.homeModule).map(c => c.typeIndex)));
 	}
 
-	// `'k' in x` where `x` is `any`: with no runtime property metadata, "has `k`" is "is an object representation declaring `k`" -- a field, getter or
-	// method, as JS finds prototype members too. A primitive or null fails every test and answers `false` (real JS throws; there is no throwing to do here).
-	function ensureAnyIn(name: string): FuncInfo {
-		return synthesize(`<any in>.${name}`, () => ({ params: [anyParam('recv', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [recv]) =>
-			emitTestsAny(dctx, recv, distinctHeaps(dynamicReceivers(false).filter(({ cls }) => cls.fieldIndex.has(name) || cls.getterNames?.has(name) || cls.methodDecls.has(name))).map(r => r.heap)));
+	// `k in x` on an erased receiver: with no runtime property metadata, "has `k`" is "is an object representation declaring `k`" -- a field, getter
+	// or method, as JS finds prototype members too. A key known only at run time is compared with each representation's names; a primitive or null answers `false`.
+	function ensureAnyIn(name?: string): FuncInfo {
+		const names = (cls: ClassInfo) => [...cls.fieldIndex.keys(), ...cls.getterNames ?? [], ...cls.methodDecls.keys()].filter(n => !n.startsWith('#'));
+		if (name !== undefined)
+			return synthesize(`<any in>.${name}`, () => ({ params: [anyParam('recv', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [recv]) =>
+				emitTestsAny(dctx, recv, distinctHeaps(dynamicReceivers(false).filter(({ cls }) => names(cls).includes(name))).map(r => r.heap)));
+		return synthesize('<any in>', () => ({ params: [{ key: 'key', wtype: typeOf(T.STRING)!, tsType: T.STRING }, anyParam('recv', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [, recv], { result }) => {
+			const keyId: Expr = Identifier('$key');
+			const owners = distinctHeaps(dynamicReceivers(false).filter(({ cls }) => names(cls).length));
+			const declares = (cls: ClassInfo) => names(cls).map((n): Expr => Binary<Expr, '==='>('===', keyId, Literal(n))).reduce((a, b) => Binary<Expr, '||'>('||', a, b));
+			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => { dctx.emit(I.drop); emitAs(declares(cls), dctx, 'i32'); } })),
+				() => dctx.emit(I.i32.const(0)), result);
+		});
 	}
 
 	// `Object.keys/values/entries(x)` where what fields exist is the receiver's RUNTIME type's (no field list, or a class extended somewhere). Deepest
