@@ -8049,6 +8049,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// The type arguments the checker resolved `decl` with, or under which `decl` realizes the signature it resolved (an overload's implementation).
 	// A storage refinement (`i32`) stays, unless the context names its base type: the result is stored as that, so it instantiates there.
 	type Expected = Type | (() => Type);
+	// Declared types matched against declared types: none of inference's policies for an argument's value (a machine type read as `number`).
+	function implementationTypeArgs(decl: JS.CallSig<Type>, inst: TS.CallSig, scope: Scope): Map<string, Type> {
+		const typeParams	= decl.typeParams!;
+		const found			= new Map<string, Type>();
+		const match			= (d: Type | undefined, r: Type | undefined) => d && r && T.inferTypeArgs(d, r, new Map(typeParams.map(p => [p.name, p])), found, scope);
+		decl.params.forEach((p, i) => match(p.typeAnnotation, inst.params[i]?.typeAnnotation));
+		match(decl.rest?.typeAnnotation, inst.rest?.typeAnnotation);
+		match(decl.returnType, inst.returnType);
+		return new Map(typeParams.map(p => [p.name, found.get(p.name) ?? p.default ?? p.constraint ?? T.ANY]));
+	}
 	function callTypeArgs(decl: JS.CallSig<Type>, checked: CheckedCall | undefined, ctx: FunctionContext, explicit: boolean, expected?: Expected): Map<string, Type> {
 		const typeParams	= decl.typeParams!;
 		if (!checked)
@@ -8058,7 +8068,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const inst			= typeArgs ? T.instantiateSig(sig, typeArgs) : sig;
 		const map			= templateOf(sig.origin) === templateOf(decl)
 			? new Map(typeParams.map((p, i) => [p.name, typeArgs!.get(sig.typeParams![i].name)!]))
-			: checkerInferTypeArgMap(decl, inst.params.map(p => p.typeAnnotation), undefined, scope, inst.rest?.typeAnnotation && [{ type: 'spread', argument: inst.rest.typeAnnotation }], inst.returnType);
+			: implementationTypeArgs(decl, inst, scope);
 		const want			= typeof expected === 'function' ? expected() : expected;
 		if (want && decl.returnType && !explicit) {
 			const context = checkerInferTypeArgMap({ params: [], returnType: decl.returnType, typeParams }, [], undefined, scope, undefined, want);
