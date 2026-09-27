@@ -126,7 +126,13 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    chain of named aliases, so `Omit<Local,'type'>` over `ReadType<typeof Local>`, resolved deep in a whole program, came back
    empty. Each named alias body now resolves with its own budget (`resolveAliasBody`: same-args re-entry is a cycle, a nesting
    cap reports a GAP). Its cycle guard must be a WeakMap: a Map held every type entry and OOMed the survey's workers.
-   **Next blocker on those 59 rows (survey 312/403 at `9b3ee08`): `'in' is only supported over a dynamic object`.** Also 3 peg.ts rows: `cannot convert Generator<any> to
+   DONE `0dc7a86`: `k in o` with a runtime key (`ensureAnyIn()` compares it with each representation's member names).
+   **Next blocker on those 59 rows: `closure parameter 'a' needs an explicit ... type`** in makeAsm's `i.arms.find(a => ...)`.
+   Root, pre-existing (same with the alias-budget change reverted): binary-libs' `wasm.Instr = bin.ReadType<typeof Instr>`,
+   where `Instr` is a `bin.Switch(...)` over the whole opcode table (spreads of `mapTable(...)`), does NOT resolve in tison's
+   checker -- a parameter typed `wasm.Instr` gets no representation and no errors, so `WatInstr` cannot narrow on `op` and the
+   callback's `a` gets no contextual type. Next: find which step of typing that `bin.Switch(...)` initializer (or ReadType over
+   it) fails -- a deep type-level computation. Also 3 peg.ts rows: `cannot convert Generator<any> to
    Generator<NonTerminal>` (the reverse direction; not investigated).
    **DONE step 3:** `classifyCall(e, ctx, want)` decides a call's `Callee` once (asm, `.call`, self-recursion, declared function incl.
    import/namespace, construct incl. `C(x)` on a class, `Object` intrinsic, builtin, static, method/super, union, any-dispatch,
