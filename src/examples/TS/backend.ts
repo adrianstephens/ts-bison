@@ -3028,19 +3028,26 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 
-	// The `WasmType` a value expression resolves to -- `classOf`/`arrayKindOf` below are thin discriminating views over this checker walk.
-	// `unwrapAs`: see that function's own comment -- the checker's `typeOf` must see the real (post-`as`) expression, not the asserted one.
+	// A name held in a machine scalar reads as it, though its type's representation is wider (a small bigint's `i32`, not the limb array).
+	function scalarBinding(e: Expr, ctx: FunctionContext): W.Type | undefined {
+		const binding = e.type === 'identifier' ? ctx.resolvedWtype(e.name) : undefined;
+		return W.scalarKind(binding) ? binding : undefined;
+	}
+
+	// The `WasmType` a value expression resolves to; `unwrapAs`, since the checker must see the real (post-`as`) expression.
 	function wtypeOf(e: Expr, ctx: FunctionContext): W.Type | undefined {
-		// A name reads as what its binding holds, which may be narrower (a small bigint's `i32`) or more concrete (one class behind
-		// an opened `any`) than its type's representation. A boxed `any` binding reads as its type's instead: narrowing proved the cast.
 		const unwrapped	= unwrapAs(e);
-		const binding	= unwrapped.type === 'identifier' ? ctx.resolvedWtype(unwrapped.name) : undefined;
-		if (binding && !W.isAny(binding))
-			return binding;
+		const scalar	= scalarBinding(unwrapped, ctx);
+		if (scalar)
+			return scalar;
 		// The slot's type before the narrowed one: narrowing never changes a slot's representation, which may still be nullable.
 		// `narrowedTypeOf` fills in only where the slot has no answer (a read off a receiver narrowed out of `T | undefined`).
 		const base		= ctx.physicalTypeOf(unwrapped);
 		const w			= !T.isAny(base) ? typeOf(base) : undefined;
+		// A local of one concrete class holds that class, though its type reads `any` (an opened type, a dispatcher's arm).
+		const local		= unwrapped.type === 'identifier' && (!w || W.isAny(w)) ? ctx.lookup(unwrapped.name)?.wtype : undefined;
+		if (W.isRef(local) && !W.isAny(local))
+			return local;
 		if (w)
 			return w;
 		// A narrowing to just null/undefined (`a = undefined`) says nothing about the slot, which is still `any`; `void` is not
@@ -3634,7 +3641,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				return { wtype: numericOpInline(BINARY_OP_NAMES[e.operator], l, r, ctx, typeOf(ctx.typeAt(e, false))).result, owner };
 		}
 		// A literal is emitted as a constant of any width, so its own value's range is its representation, not its widened type.
-		return { wtype: e.type === 'identifier' ? wtypeOf(e, ctx) : typeOf(e.type === 'literal' ? ctx.typeAt(e, false) : t), owner };
+		return { wtype: scalarBinding(e, ctx) ?? typeOf(e.type === 'literal' ? ctx.typeAt(e, false) : t), owner };
 	}
 
 	// The `ClassInfo` a static `Type` dispatches method calls against -- derived directly from the `Type` itself, never by reverse-decoding an already-collapsed `WasmType`
