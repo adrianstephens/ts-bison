@@ -1583,6 +1583,16 @@ async function main() {
 	}
 
 	{
+		// A compound assignment is its operator over the old value: `+=` concatenates onto a string, and `**=` works on any target.
+		const { strCompound, powCompound } = await compile(`
+			export function strCompound(): number { let s = 'a'; s += 1; s += 'b'; const o = { t: 'x' }; o.t += 2; return s === 'a1b' && o.t === 'x2' ? 1 : 0; }
+			export function powCompound(): number { const o = { v: 3 }; o.v **= 2; const a = [2]; a[0] **= 3; return o.v * 10 + a[0]; }
+		`);
+		check("strCompound() (+= on a string)", strCompound(), 1);
+		check("powCompound() (**= on a field and an element)", powCompound(), 98);
+	}
+
+	{
 		// A module-level `var`, at any block depth, is a global from the start; each declaration assigns it in source order.
 		const { readG, incr, arrays, count } = await compile(`
 			var g2 = 5;

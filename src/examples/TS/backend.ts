@@ -6739,19 +6739,6 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 			case 'assign': {
 				const { operator, target, value } = e;
-				const rightInfo = operandInfo(value, ctx);
-
-				// `**=` is a real assignment operator the parser accepts but is not in `ASSIGN_OPS`, and there is no wasm instruction or `numericOpInline` case for it,
-				// so it becomes a plain assignment -- `Math.pow` is the real implementation (see the `**` rewrite further down). Only where the target re-emits without
-				// side effects, an identifier or a property chain off one, since it appears on both sides.
-				if (operator === '**') {
-				const reemittable = (x: Expr): boolean => x.type === 'identifier' || x.type === 'this'
-					|| (x.type === 'member' && !x.optional && reemittable(x.object));
-				if (!reemittable(target))
-					throw "'**=' is only supported on a plain name or property chain";
-				return emitExpr(Assign<Expr, JS.assignableOps>(target, Binary('**', target, value)), ctx, want);
-				}
-
 
 				return ctx.inScope((): W.Type => {
 					const slot		= emitAssignTarget(target, ctx, operator ? 'discard' : 'none');
@@ -6797,18 +6784,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						}
 
 						default: {
-							const method	= BINARY_OP_NAMES[operator as keyof typeof BINARY_OP_NAMES];
-							const owner		= ownerOf(target, ctx);
-							if (owner && owner.methodDecls?.get(method)) {
-								emitMethodCall(owner, method, [value], ctx);
-
-							} else {
-								const inline = numericOpInline(method, wtype, rightInfo.wtype, ctx, wtype);
-								coerceTop(wtype, ctx, inline.params[0]);
-								emitAs(value, ctx, inline.params[1]);
-								ctx.emit(...inline.inline);
-								coerceTop(inline.result, ctx, wtype);
-							}
+							// The operator's own decision over the old value held by name, its result typed as the assignment's (a step's range for `+=`).
+							const old = `$compound$${ctx.tempCounter++}`;
+							ctx.emit(I.local.set(ctx.declareValue(old, wtype, ctx.narrowedTypeOf(target)).index));
+							emitAs(Object.assign(Binary(operator, Identifier(old), value), { checkedType: ctx.typeAt(e, false) }), ctx, wtype);
 						}
 					}
 

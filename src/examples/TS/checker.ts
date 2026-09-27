@@ -2579,6 +2579,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				const target = e.target.type === 'identifier' ? scope.declared(e.target.name) ?? lt : lt;
 				const rt = recurse(e.value, e.target.type === 'array' || e.target.type === 'object' ? undefined : T.nonNullable(target, scope));
 				const compound = e.operator && !LOGICAL_OPS.has(e.operator) ? arithmetic(e.operator, before, rt, scope) : undefined;
+				// A compound assignment's value is what its slot then holds: a step's range for `+=`/`-=`, as `x = x + a`'s.
+				let holds: Type | undefined;
 				// Assignments are judged against the declaration-site type, not any active narrowing -- a dotted target goes through
 				// `lookupMember` on the object's own type, not `typeOf` (which would consult the narrowings map instead).
 				// A destructuring target (`e.target.type` 'object'/'array', reusing the literal AST shape) has no dedicated pattern
@@ -2642,10 +2644,11 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						const key = T.pathKey(e.target);
 						if (key && !expando) {
 							const op = e.operator;
-							assignFlow(scope, key, numericFlow(lt, () => {
+							holds = numericFlow(lt, () => {
 								const old = numericSlot(before, scope), by = numericSlot(rt, scope);
 								return op === '+' || op === '-' ? steppedRange(before, op, by, scope) : old && by && T.rangeBinOp(op, old, by);
-							}, scope) ?? T.widenLiterals(compound!), stamp);
+							}, scope) ?? T.widenLiterals(compound!);
+							assignFlow(scope, key, holds, stamp);
 						}
 					} else {
 						const key = T.pathKey(e.target);
@@ -2660,8 +2663,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						}
 					}
 				}
-				// A compound assignment's value is its operator's result, not the right-hand side.
-				return compound ?? rt;
+				return holds ?? compound ?? rt;
 			}
 
 			case 'binary': {
