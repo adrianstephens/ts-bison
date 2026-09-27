@@ -2353,6 +2353,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 	const funcs				= new Map<string, FuncInfo>();
 	const functionDeclByName = new Map<string, FunctionDecl>();
+	// A module-level function by what the checker's call stamps name it (`CallSig.origin`): its declaration, an overload signature, a `const`'s arrow.
+	const moduleFunctions = new Map<unknown, { name: string; home: string }>();
 
 	// Every module reachable from `ast`, entry included under `'.'`; non-entry top-level functions are keyed
 	// `homeKey(canonical, name)`, so a same-named function in two files never collides in the shared caches.
@@ -4732,19 +4734,20 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return { kind: 'asm', asm: callee };
 		if (callee.type === 'member' && callee.property === 'call' && !callee.optional && isFunctionTyped(callee.object, ctx))
 			return { kind: 'callMethod', fn: callee.object };
+		if (callee.type === 'identifier' && ctx.selfCall && ctx.name === callee.name)
+			return { kind: 'self', name: callee.name };
+		// A signature's origin travels with any value holding the function: only a callee that is no value binding is that function.
+		const nsDecl	= callee.type === 'member' && callee.object.type === 'identifier' ? ctx.scope.namespace(callee.object.name)?.decl(callee.property) : undefined;
+		const origin	= callee.type === 'identifier' || nsDecl ? callOf(e, ctx.scope)?.sig.origin : undefined;
+		const direct	= callee.type === 'identifier' ? !ctx.resolvesName(callee.name) && !isModuleValue(callee.name, ctx)
+			: nsDecl?.type === 'function_decl' || (nsDecl?.type === 'var_decl' && nsDecl.declarations.some(d => d.init === origin));
+		const fn		= direct ? moduleFunctions.get(origin) : undefined;
+		if (fn)
+			return { kind: 'function', ...fn };
 		if (callee.type === 'identifier') {
-			if (ctx.selfCall && ctx.name === callee.name)
-				return { kind: 'self', name: callee.name };
 			const named = namedCallee(callee.name, e, ctx);
 			if (named)
 				return named;
-		}
-		if (callee.type === 'member' && callee.object.type === 'identifier') {
-			// `functionDeclByName`, not `resolveDecl`: an unrelated same-named `LIB_DECL_MAP` global must never answer for a namespace member.
-			const nsDecl	= ctx.scope.namespace(callee.object.name)?.decl(callee.property);
-			const home		= nsDecl && stmtHomeModule.get(nsDecl);
-			if (home !== undefined && functionDeclByName.has(homeKey(home, callee.property)))
-				return { kind: 'function', name: callee.property, home };
 		}
 		if (callee.type === 'member' && !ctx.isNamespaceValue(callee)) {
 			const { object: obj, property: name } = callee;
@@ -4791,15 +4794,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		throw 'only direct calls to named functions, methods, or Math intrinsics are supported';
 	}
 
+	// What no module declares -- a builtin, a host import, a class -- is known by name alone.
 	function namedCallee(name: string, e: CallNode, ctx: FunctionContext): Callee | undefined {
 		const home = ctx.homeModule;
-		const declared = functionDeclByName.has(homeKey(home, name)), imported = importedFunction(namedImportsByModule, functionDeclByName, name, home);
-		if (ctx.resolvesName(name) || isModuleValue(name, ctx) || (!declared && !imported && W.isClosure(lazyGlobalFor(name, ctx)?.wrapper.result)))
+		if (ctx.resolvesName(name) || isModuleValue(name, ctx) || W.isClosure(lazyGlobalFor(name, ctx)?.wrapper.result))
 			return undefined;
-		if (builtins.has(name) || moduleAsmBuiltins.has(homeKey(home, name)) || declared || funcs.has(name))
+		if (builtins.has(name) || moduleAsmBuiltins.has(homeKey(home, name)) || funcs.has(name))
 			return { kind: 'function', name, home };
-		if (imported)
-			return { kind: 'function', name: imported.name, home: imported.module };
 		// A class is callable: its constructor is the conversion (`String(x)`).
 		const cls = ensureClass(name, e.typeArgs, ctx.scope);
 		return cls ? { kind: 'construct', cls, label: name, lowered: true } : { kind: 'function', name, home };
@@ -9940,15 +9941,22 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			if (s.type === 'export_decl')
 				s = s.declaration;
 			stmtHomeModule.set(s, moduleId);
-			if (s.type === 'function_decl' && s.body) {
-				functionDeclByName.set(homeKey(moduleId, s.name), s);
+			if (s.type === 'function_decl') {
+				if (s.body)
+					functionDeclByName.set(homeKey(moduleId, s.name), s);
+				moduleFunctions.set(s, { name: s.name, home: moduleId });
 			} else if (s.type === 'var_decl' && s.kind === 'const') {
 				for (const d of s.declarations)
-					if (typeof d.name === 'string' && d.init && !d.typeAnnotation && (d.init.type === 'arrow' || d.init.type === 'function'))
+					if (typeof d.name === 'string' && d.init && !d.typeAnnotation && (d.init.type === 'arrow' || d.init.type === 'function')) {
 						functionDeclByName.set(homeKey(moduleId, d.name), arrowOrFunctionToDecl(d.name, d.init));
+						moduleFunctions.set(d.init, { name: d.name, home: moduleId });
+					}
 			}
 		}
 	}
+	for (const [origin, { name, home }] of moduleFunctions)
+		if (!functionDeclByName.has(homeKey(home, name)))
+			moduleFunctions.delete(origin);
 
 	// Both read the functions just registered: which parameters escape, and where an imported call lands.
 	const { openShapes, openSlots, openReads: opened } = collectOpenShapes(stmtHomeModule, moduleBodies, functionDeclByName, namedImportsByModule);

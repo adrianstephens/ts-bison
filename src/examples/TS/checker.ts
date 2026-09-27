@@ -2080,12 +2080,12 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 			case 'function': {
 				const csig = applyContextualParams(e.params, expected, scope);
 				checkFunctionBody(e, e.body, ownThis(new Scope(scope)), hasMod(e, 'async'), hasMod(e, 'generator'), hasMod(e, 'generator'), err, shapedHint(csig?.returnType, scope), stamp);
-				return TS.FunctionType(T.FixSig(e, T.ANY, e.returnType));
+				return TS.FunctionType({ ...T.FixSig(e, T.ANY, e.returnType), origin: e });
 			}
 			case 'arrow': {
 				const csig = applyContextualParams(e.params, expected, scope);
 				checkFunctionBody(e, e.body, scope, hasMod(e, 'async'), false, false, err, shapedHint(csig?.returnType, scope), stamp);
-				return TS.FunctionType(T.FixSig(e, T.ANY, e.returnType));
+				return TS.FunctionType({ ...T.FixSig(e, T.ANY, e.returnType), origin: e });
 			}
 
 			case 'member': {
@@ -3156,7 +3156,7 @@ export function checkStmt(stmt: Stmt, scope: Scope, typeOf: typeOf, checkStmt: c
 				// A `var` already declared keeps that binding.
 				if (typeof d.name === 'string' && d.init && !stmt.ambient && !(stmt.kind === 'var' && home.ownValue(d.name)))
 					home.addValue(d.name, d.typeAnnotation ? T.resolve(scope, d.typeAnnotation)
-						: d.init.type === 'function' || d.init.type === 'arrow' ? { type: 'function', ...T.FixSig(d.init, T.ANY) } : T.ANY);
+						: d.init.type === 'function' || d.init.type === 'arrow' ? { type: 'function', ...T.FixSig(d.init, T.ANY), origin: d.init } : T.ANY);
 				if (d.typeAnnotation && d.init) {
 					const anno = d.typeAnnotation;
 					// Walked even muted: a callback nested in the initializer takes its contextual parameter types from this walk (an imported module is only ever checked muted).
