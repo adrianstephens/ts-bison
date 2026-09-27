@@ -716,6 +716,9 @@ const UNARY_OP_NAMES = {
 	'++':	'inc',
 	'--':	'dec',
 } as const;
+const BIG_ARITHMETIC = new Set(['add', 'sub', 'mul', 'neg']);
+const isNativeBigMethod = (m: string): m is 'add' | 'sub' | 'mul' | 'neg' | 'eq' | 'ne' | 'lt' | 'gt' | 'le' | 'ge' =>
+	BIG_ARITHMETIC.has(m) || m === 'eq' || m === 'ne' || m === 'lt' || m === 'gt' || m === 'le' || m === 'ge';
 const BINARY_OP_NAMES = {
 	'+':	'add',
 	'-':	'sub',
@@ -3595,6 +3598,37 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	}
 
 	// The `WasmType`/`ClassInfo` a builtin-operator operand resolves to -- `wtypeOf`/`ownerOf` alone can't see an indexed read's element kind, so `numericPairWtype`/etc would silently fall back to `f64`.
+	// The width a bigint op on machine-int operands runs at natively, nothing checked at run time; undefined leaves it to the magnitude
+	// array. Arithmetic needs its result proven to fit a machine int, a comparison does not; a `u64` compares only with another.
+	function nativeBigint(method: string | undefined, operands: { expr: Expr; wtype: W.Type | undefined }[], e: Expr, ctx: FunctionContext) {
+		const kinds = operands.map(o => W.scalarKind(o.wtype));
+		if (!method || !isNativeBigMethod(method) || kinds.some(k => !k) || operands.some(o => T.typeofName(ctx.narrowedTypeOf(o.expr), ctx.scope) !== 'bigint'))
+			return undefined;
+		const compare	= !BIG_ARITHMETIC.has(method);
+		const unsigned	= kinds.some(k => k === 'u64');
+		if (unsigned && (!compare || !kinds.every(k => k === 'u64')))
+			return undefined;
+		const result = compare ? 'i32' : typeOf(ctx.typeAt(e, false));
+		if (result !== 'i32' && result !== 'i64')
+			return undefined;
+		const t = unsigned || (!compare && result === 'i64') || kinds.includes('i64') ? 'i64' : 'i32';
+		return { method, t, unsigned, result: compare ? result : t } as const;
+	}
+
+	function emitNativeBigint(method: string | undefined, operands: { expr: Expr; wtype: W.Type | undefined }[], e: Expr, ctx: FunctionContext): W.Type | undefined {
+		const n = nativeBigint(method, operands, e, ctx);
+		if (!n)
+			return undefined;
+		const m = n.method;
+		if (m === 'neg')
+			ctx.emit(I[n.t](0));
+		operands.forEach(o => emitAs(o.expr, ctx, n.unsigned ? 'u64' : n.t));
+		ctx.emit(m === 'neg' ? I[n.t].sub
+			: m === 'lt' || m === 'gt' || m === 'le' || m === 'ge' ? I[n.t][`${m}_${n.unsigned ? 'u' : 's'}`]
+			: I[n.t][m]);
+		return n.result;
+	}
+
 	function operandInfo(e: Expr, ctx: FunctionContext): OperandInfo {
 		if (e.type === 'index') {
 			// `owner` (for owner-based operator dispatch -- '+' on a string/bigint element, etc) is a TS-level identity
@@ -3619,8 +3653,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		const t		= ctx.narrowedTypeOf(e);
 		const owner	= ownerFor(t);
+		const [method, parts] = e.type === 'binary' ? [BINARY_OP_NAMES[e.operator as keyof typeof BINARY_OP_NAMES], [e.left, e.right]]
+			: e.type === 'unary' && e.operator === '-' ? ['neg', [e.operand]] : [undefined, []];
+		const operands	= method ? parts.map(x => ({ expr: x, wtype: operandInfo(x, ctx).wtype })) : [];
+		const big		= nativeBigint(method, operands, e, ctx);
+		if (big)
+			return { wtype: big.result, owner };
 		if (e.type === 'binary' && (e.operator === '+' || e.operator === '-' || e.operator === '*')) {
-			const l = operandInfo(e.left, ctx).wtype, r = operandInfo(e.right, ctx).wtype;
+			const [l, r] = operands.map(o => o.wtype);
 			// 32-bit arithmetic is what its own op emits: the width the checker proved, as `numericOpInline` picks it.
 			if (isInt32(l) && isInt32(r))
 				return { wtype: numericOpInline(BINARY_OP_NAMES[e.operator], l, r, ctx, typeOf(ctx.typeAt(e, false))).result, owner };
@@ -6654,6 +6694,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				}
 
 				const info = operandInfo(e.operand, ctx);
+				const nativeBig = emitNativeBigint(e.operator === '-' ? 'neg' : undefined, [{ expr: e.operand, wtype: info.wtype }], e, ctx);
+				if (nativeBig)
+					return nativeBig;
 				if (info.owner) {
 					const method = UNARY_OP_NAMES[e.operator as keyof typeof UNARY_OP_NAMES];
 					if (method && info.owner.methodDecls?.get(method)) {
@@ -6958,19 +7001,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 								return emitExpr(Literal([{ str: '', exp: left }, { str: '', exp: right }]), ctx, want);
 						}
 
-						// Machine-int bigints whose result the checker proved fits one: the native op at a width holding operands and result, nothing
-						// checked at run time. An operand without a proven range is the magnitude array, and never lands here.
+						const nativeBig = emitNativeBigint(method, [{ expr: left, wtype: leftInfo.wtype }, { expr: right, wtype: rightInfo.wtype }], e, ctx);
+						if (nativeBig)
+							return nativeBig;
 						const lk = W.scalarKind(leftInfo.wtype), rk = W.scalarKind(rightInfo.wtype);
-						if ((method === 'add' || method === 'sub' || method === 'mul') && lk && rk && T.typeofName(ctx.narrowedTypeOf(left), ctx.scope) === 'bigint') {
-							const result = typeOf(ctx.typeAt(e, false));
-							if (result === 'i32' || result === 'i64') {
-								const t = lk === 'i64' || rk === 'i64' || result === 'i64' ? 'i64' : 'i32';
-								emitAs(left, ctx, t);
-								emitAs(right, ctx, t);
-								ctx.emit(I[t][method]);
-								return t;
-							}
-						}
 
 						const owner = leftInfo.owner;
 						if (owner?.methodDecls?.get(method)) {
