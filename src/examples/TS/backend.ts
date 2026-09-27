@@ -5,7 +5,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import * as W from '../wasm-codegen';
 import { Literal, Identifier, Binary, Assign, Conditional, Member, hasMod, Module as CModule } from '../common';
-import { checkHoisted, checkImported, typeOf as checkerTypeOf, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, isConstContext, flowSlotOf, checkedTypeOf, checkedCallOf, type CheckedCall, isPurePath, assignsToThis, collectHoistedLocals } from './checker';
+import { checkHoisted, checkImported, typeOf as checkerQuery, isOptionalChainLink, narrow, inferTypeArgMap as checkerInferTypeArgMap, isConstContext, flowSlotOf, checkedTypeOf, checkedCallOf, type CheckedCall, isPurePath, assignsToThis, collectHoistedLocals } from './checker';
 import { Walker, walker, walkerB } from './walker';
 import { makeAsm as makeAsm0 } from '../wasm-codegen';
 import { foldConstants, BuildStateMachine, StateMachine, SuspendBoundary } from './transform';
@@ -150,6 +150,9 @@ const I				= wasm.I;
 // (`rawElemKind`); neither belongs in a language-neutral module. `T.isNullLiteral`/`T.LITERAL_PRIMITIVES`/`READONLY_ALIAS` are those spelling rules.
 // `FuncSig` extends `WT.ClosureSig` with the binding data only argument-binding reads (`defaults`/`resolvedParams`/`restElem`), which is what lets `WT.Type` name no language type at all.
 // That binding data is kept BESIDE each closure payload (`closureWtype`), not in it.
+
+// A node codegen synthesized has no stamp of its own, and is typed over its parts' stamps.
+const checkerTypeOf = (e: Expr, scope: Scope, widen = true, expected?: Type) => checkerQuery(e, scope, widen, expected, undefined, undefined, false, !checkedTypeOf(e));
 
 // The element kind of a `RawArray<T>`: a typed-array tag names its own PACKED kind directly, since
 // resolving it as a type would widen `u8` to `u32` and silently give byte storage an i32 element.

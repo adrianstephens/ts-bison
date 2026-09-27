@@ -1829,7 +1829,8 @@ export function typeOf1(err?: Err, stamp = true): typeOf {
 // `expected`: the contextual type this expression is checked against, when known -- lets a generic call whose type params aren't
 // determined by its arguments (`new Promise<T>(...)`) infer them from where the result is going, like TS's own contextual typing.
 // `stamp`: this is the check pass (`typeOf1`), not a trial or a later query, so each node it types records that type (`checkedTypeOf`).
-export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yieldCollector?: Type[], err?: Err, stamp = false): Type {
+// `overStamps`: a later query reads each stamped node's type, typed in its own flow scope, which `scope` may not narrow.
+export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yieldCollector?: Type[], err?: Err, stamp = false, overStamps = false): Type {
 	// `recurse` always computes `e`'s *precise* type -- widening is never threaded through the walk, only applied once,
 	// at the very bottom, to whatever this whole call ultimately produces -- only the single bootstrap call at the bottom passes the real one through.
 
@@ -1878,6 +1879,9 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 	}
 
 	function recurse(e: Expr, expected?: Type): Type {
+		const stamped = overStamps ? checkedTypeOf(e) : undefined;
+		if (stamped)
+			return stamped;
 		let byExpected = recurseCache.get(e);
 		const cached = byExpected?.get(expected);
 		if (cached !== undefined)
@@ -2065,8 +2069,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 								// A literal stays literal where its context expects one (TS's isLiteralOfContextualType): `{ kind: "mod" }` as a `Mod`.
 								// A value `as const` reaches is itself in the const context, and does not widen.
 								const valueConst = isConstContext(expected) ? constContextOf(p.value!, expected.typeArgs?.[0] && key !== undefined ? contextualMember(expected.typeArgs[0], key, scope) : undefined) : undefined;
-								const _t = isConstContext(expected) && valueConst ? typeOf(p.value!, scope, false, valueConst, yieldCollector, err, stamp)
-									: widenForContext(typeOf(p.value!, scope, false, expectedMember, yieldCollector, err, stamp), expectedMember, scope);
+								const _t = isConstContext(expected) && valueConst ? typeOf(p.value!, scope, false, valueConst, yieldCollector, err, stamp, overStamps)
+									: widenForContext(typeOf(p.value!, scope, false, expectedMember, yieldCollector, err, stamp, overStamps), expectedMember, scope);
 								if (key !== undefined)
 									push(TS.TypeProperty(p.key, _t));
 								break;
@@ -2683,7 +2687,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					const rightExpected = e.operator === '??' ? T.nonNullable(lt, scope) : undefined;
 					const rightScope	= e.operator === '&&' ? narrow(e.left, scope, true) : e.operator === '||' ? narrow(e.left, scope, false) : scope;
 					stampBranch(e.right, rightScope, scope);
-					const rt	= typeOf(e.right, rightScope, false, rightExpected, yieldCollector, err, stamp);
+					const rt	= typeOf(e.right, rightScope, false, rightExpected, yieldCollector, err, stamp, overStamps);
 					return T.combineTypes([T.logicalLeftPart(lt, e.operator, scope), rt]);
 				}
 				const rt = recurse(e.right);
@@ -2708,8 +2712,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// Precise per branch (`widen: false`) -- `typeOf`'s own final wrap widens the combined result once, if
 				// the caller wants that, same reasoning as the logical-operator case above.
 				return T.combineTypes([
-					typeOf(e.consequent, thenScope, false, expected, yieldCollector, err, stamp),
-					typeOf(e.alternate, elseScope, false, expected, yieldCollector, err, stamp)
+					typeOf(e.consequent, thenScope, false, expected, yieldCollector, err, stamp, overStamps),
+					typeOf(e.alternate, elseScope, false, expected, yieldCollector, err, stamp, overStamps)
 				]);
 			}
 

@@ -2777,6 +2777,24 @@ async function main() {
 	}
 
 	{
+		// A loop codegen writes out is typed from its parts' stamps: `b` is narrowed only in the checker's flow scope.
+		const { narrowedIterable } = await compile(`
+			interface Box { items: string[] }
+			function pick(n: number): Box | undefined { return n > 0 ? { items: ['a', 'bb', 'a'] } : undefined; }
+			export function narrowedIterable(): number {
+				const b = pick(1);
+				let n = 0;
+				if (b) {
+					for (const t of new Set(b.items.map(a => a)))
+						n += t.length;
+				}
+				return n;
+			}
+		`);
+		check('for-of over an iterable built from a narrowed receiver', narrowedIterable(), 3);
+	}
+
+	{
 		// `Iterable<T>`: a parameter is specialized per argument; a slot receiving several layouts (a local, a field, a closure's
 		// parameter) is an open shape, iterated through `[Symbol.iterator]`/`next` dispatched at run time.
 		const { iterParam, iterSlots, iterCtors, twoClasses } = await compile(`
