@@ -3071,14 +3071,14 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 				recurse(t, argT, depth - 1);
 			const bare = paramT.types.filter(isBare);
 			if (bare.length) {
-				// A bare alternative stands for what the CONCRETE ones do not already account for:
-				// `T | undefined` against `number | undefined` infers `T = number`, not the whole union.
-				// Real TS does exactly this; without it `unbox<T>(b: {value: T | undefined}): T` came back
-				// as `number | undefined` and every use of its result was then rejected.
-				const keys		= new Set(concrete.map(c => typeKey(resolveOwn(c, scope))));
+				// As TS's `inferFromMatchingTypes`, a bare alternative stands for what the concrete ones do not already account for,
+				// identically or by a literal's base: `T | Primitive` against `NC | 13 | '12'` infers `T = NC`.
+				const keys		= new Set(concrete.flatMap(c => unionMembers(c, scope)).map(c => typeKey(resolveOwn(c, scope))));
+				const matched	= (m: Type) => keys.has(typeKey(resolveOwn(m, scope))) || keys.has(typeKey(resolveOwn(widenLiterals(m, false, true, true), scope)));
 				if (a.type === 'union') {
-					const rest		= a.types.filter(m => !keys.has(typeKey(resolveOwn(m, scope))));
-					const narrowed	= rest.length && rest.length < a.types.length ? (rest.length === 1 ? rest[0] : TS.UnionType(rest)) : argT;
+					const members	= unionMembers(a, scope);
+					const rest		= members.filter(m => !matched(m));
+					const narrowed	= rest.length && rest.length < members.length ? (rest.length === 1 ? rest[0] : TS.UnionType(rest)) : argT;
 					for (const t of bare)
 						recurse(t, narrowed, depth - 1);
 				} else {
