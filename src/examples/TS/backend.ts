@@ -1319,12 +1319,10 @@ function collectOpenShapes(
 			s.params.forEach((p, i) => noteTypes(v.params[i]?.typeAnnotation, p.typeAnnotation, scope, depth - 1));
 			return noteTypes(s.returnType, v.returnType, scope, depth);
 		}
-		// A value that is one of the union's own members lands there; only another meets the members it is assignable to.
+		// A value member meets the slot member it is another instantiation of (`A<number>` in `A<any>`'s place), never every member it happens to fit.
 		if (s.type === 'union') {
-			const key = (t: Type) => T.typeKey(resolvedShape(physical(t), scope));
 			for (const vm of T.unionMembers(v, scope))
-				if (!s.types.some(sm => key(sm) === key(vm)))
-					s.types.filter(sm => T.isAssignable(vm, sm, scope)).forEach(sm => noteTypes(sm, vm, scope, depth - 1));
+				s.types.filter(sm => sm.type === 'ref' && vm.type === 'ref' && sm.name === vm.name && T.typeKey(sm) !== T.typeKey(vm)).forEach(sm => noteTypes(sm, vm, scope, depth - 1));
 			return;
 		}
 		// Two instantiations of one generic class are distinct structs when their arguments' layouts differ, as two shapes are.
@@ -2146,6 +2144,14 @@ function resolveParts(t: Type, scope: Scope, depth = 3): Type {
 		:	r;
 }
 
+// A non-class generic's layout is the instantiation `layoutArgs` makes of it, as `openKey` keys it: `Spread<Type>` and `Spread<any>` are
+// one struct. A class keeps its own arguments' layouts, since `ensureClass` collapses them only for a method-less class.
+function genericSketch(t: Type & { type: 'ref' }, scope: Scope): string {
+	const typeParams = t.typeArgs?.length && !T.isClassRef(t, scope) ? T.ownScope(t, scope).lookupType(t.name)?.typeParams : undefined;
+	return typeParams ? layoutKey(t.name, layoutArgs(typeParams, t.typeArgs, scope), scope)
+		: `${t.name}<${(t.typeArgs ?? []).map(a => ownsLayout(a, scope) ? layoutArgKey(a, scope) : 'ref').join(',')}>`;
+}
+
 // Would these two types occupy the same wasm slot? Answered WITHOUT building a shape -- this runs before codegen -- by the same collapse `ensureClass`
 // applies: a reference type argument erases, so `TemplatePart<unknown>` and `TemplatePart<Type>` are one layout (widening one would leave it unbuilt, with nothing for a dynamic read to find).
 function layoutSketch(t: Type | undefined, scope: Scope, depth = 3): string {
@@ -2154,7 +2160,7 @@ function layoutSketch(t: Type | undefined, scope: Scope, depth = 3): string {
 	// A GENERIC's reference is sketched unresolved: `ensureClass` collapses reference type arguments, so
 	// `TemplatePart<unknown>` and `TemplatePart<Type>` are one instantiation, which substituting them apart would hide.
 	if (t.type === 'ref' && t.typeArgs?.length && !scope.type(t.name)?.isTypeParam)
-		return `${t.name}<${t.typeArgs.map(a => ownsLayout(a, scope) ? layoutArgKey(a, scope) : 'ref').join(',')}>`;
+		return genericSketch(t, scope);
 	const machine = T.machineOf(t, scope);
 	if (machine)
 		return machine;
@@ -2169,7 +2175,7 @@ function layoutSketch(t: Type | undefined, scope: Scope, depth = 3): string {
 		if (T.isAny(r) || r.name === 'unknown' || r.name === 'object')
 			return 'any';
 		const scalar = typeOfScalar(r, scope);
-		return scalar ?? `${r.name}<${(r.typeArgs ?? []).map(a => ownsLayout(a, scope) ? layoutArgKey(a, scope) : 'ref').join(',')}>`;
+		return scalar ?? genericSketch(r, scope);
 	}
 	if (r.type === 'array' || r.type === 'tuple') {
 		// A tuple is an `Array` of its combined element type, which is a reference whenever the positions differ.
