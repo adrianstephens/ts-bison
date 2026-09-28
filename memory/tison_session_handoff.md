@@ -133,8 +133,11 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    checker -- a parameter typed `wasm.Instr` gets no representation and no errors, so `WatInstr` cannot narrow on `op` and the
    callback's `a` gets no contextual type. DONE `18bc93b`..`cc1e63e` (9 checker commits): generic spread, `infer` vs primitives/
    methods, PromiseLike, `!` context, union base-matching, variadic tuples, reverse mapped inference, type-param context,
-   constraint-checked inference -- makeInstr/Switch/NoPromise now type. **Next:** the full `Instr` evaluation RUNS AWAY
-   (45 CPU min, killed) -- profile with macOS `sample <pid>` on a probe of `ReadType<typeof Instr>` in `assistant/rt/`. Also 3 peg.ts rows: `cannot convert Generator<any> to
+   constraint-checked inference -- makeInstr/Switch/NoPromise now type. DONE `00c43ec`: the Instr runaway was resolve's depth
+   BAIL (a conditional's taken branch spent depth; a bail uncaches every enclosing level) -- Instr now resolves and narrows
+   in ~10 s. Survey after it: still 312/403, but the 55-row blocker moved on to `unresolved identifier 'Uint8Array'`
+   (backend.ts, wasm-codegen.ts); next is `EnumValue<EnumType>` has no representation (7, wasm.ts). Then `a085b42`..`a7f6a56`
+   fixed the false positives that exposed (predicate filter/find, keyof computed keys, per-key mapped index, flat). Also 3 peg.ts rows: `cannot convert Generator<any> to
    Generator<NonTerminal>` (the reverse direction; not investigated).
    **DONE step 3:** `classifyCall(e, ctx, want)` decides a call's `Callee` once (asm, `.call`, self-recursion, declared function incl.
    import/namespace, construct incl. `C(x)` on a class, `Object` intrinsic, builtin, static, method/super, union, any-dispatch,
@@ -213,6 +216,14 @@ Run from the workspace root with the ABSOLUTE script path (a relative one failed
 
 ## Open, NOT fixed
 
+- **An inline conditional over a bare type parameter does not distribute** (only an alias body does). Marking the node at
+  substitution (`distribute(member)` closure) was correct on probes but OOMed the wasm-codegen.ts survey probe (a 4M-node
+  type in one substituteType walk); reverted, `flat()` uses a distributive lib alias instead.
+- **Codegen cannot narrow an `Array<any>` instance's result** to the array the checker types (`mixed.flat()`, a predicate
+  `filter` over `(number|string)[]`): `cannot convert Array<any> to Array<number>`.
+- Narrowing `g.t === 'MC'` does not drop an arm whose `t?: never`, and that fallback widens `{a: 1}` to `{a: number}`.
+- wasm-codegen.ts (snapshot) still has 2 checker errors: 605 (callback return vs `ReadType<...>`) and 802
+  (`{ref: 'any'}` vs `wasm.ParamType[]`); not investigated.
 - **Diagnostic positions are the NEXT token's** (the LALR reduce stamps `actionTok.pos`), so an error can sit lines below
   its node; corpus A/B then shows a real tsc error on a different line. Fix: record each frame's first-token pos.
 - A non-bare `declare const x: typeof f` annotation resolves eagerly at hoist time (probe with a type alias instead).

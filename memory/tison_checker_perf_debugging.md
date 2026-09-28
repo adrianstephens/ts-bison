@@ -56,6 +56,16 @@ relationship to what was in it) turned out to be a real, separate module-loader 
 contention from another concurrently-running corpus-test process on the same machine. `ps aux | grep
 node` before trusting an anomalous timing result is cheap and would have saved real time here.
 
+**Update 2026-09-27: `sample` can come back with every JS frame `???` (no JIT symbols) -- then use
+`assistant/inspect-profile.mjs`.** Start the probe with `node --inspect=PORT -r ts-node/register/transpile-only ...`,
+then `node assistant/inspect-profile.mjs PORT 30 6`: a CPU profile (self + inclusive per function) plus
+`Debugger.pause` stack samples of the live, busy process. It found the ReadType runaway (`00c43ec`) in one run.
+
+**Check `resolve`'s depth BAILS first.** A bail (`depthBails`) leaves every enclosing resolution uncached,
+so a budget exhausted deep inside turns bounded work into millions of repeats. Symptom: alias-body resolutions
+in the millions over a few hundred distinct (alias, args) pairs, with fresh objects each time. Count bails per
+site before designing a cache; the fix was a budget rule (a conditional's taken branch is a tail step).
+
 Related: [[tison_towasm_self_hosting_plan]] (the actual bug and fix this technique found),
 [[tison_debugging_technique]] (the parser/grammar-side sibling catalog this borrows its empirical-first
 philosophy from), [[feedback_verify_refactor_wins]] (the same "count actual deltas, don't assume"
