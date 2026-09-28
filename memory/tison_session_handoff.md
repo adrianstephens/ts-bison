@@ -10,7 +10,17 @@ metadata:
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest: HEAD `a47fe3f`+ (2026-09-27)
+## Latest: HEAD `ed4944c` (2026-09-27, late)
+
+Survey at `bc160d4` (clean baseline): 312/403, top row `closure parameter 'a'` (59, backend.ts + wasm-codegen.ts).
+That was a REGRESSION from `f2b24e9`, bisected: the lib lacked `ArrayBufferLike`, `isAbstract` reads an undeclared
+name as an unbound type param, and the now-uncapped `mentionsAbstract` reached it inside `wasm.Instr`, so
+`ReadType<T[keyof T]>` never distributed and `Instr['op']` was `any`. `ed4944c` declares it; those decls are back at
+**`unresolved identifier 'Uint8Array'` -- the next blocker** (probe `makeAsm` in wasm-codegen.ts). Trap: an undeclared
+TYPE name is silently "abstract" (no TS2304 for types) -- suspect a missing lib name whenever a conditional over
+concrete-looking types stays deferred. Probe with snapshot paths: the live `binary/src` has the user's uncommitted edits.
+
+## Before: HEAD `a47fe3f`+ (2026-09-27)
 
 2026-09-27: tasks A/B/C of the consolidation brief landed (`07c4d12`, `0465a3b`, `e4d9677`, `a47fe3f`), described under
 Queued 2. Survey 312/403 at `a47fe3f`, no REGRESSED (a transient 60-row regression from `07c4d12` was fixed by `e4d9677`); the 60 Generator rows moved to `unknown field 'id'`. Instrument: `assistant/suite-wat-diff.py before.out after.out` names the towasm tests whose
@@ -264,7 +274,7 @@ green.
 ## Tree state
 
 **Never trust this line -- re-check `git status`; the user edits and commits concurrently.** At 2026-09-25:
-At 2026-09-27: HEAD `a47fe3f`+handoff, clean tree. Survey 312/403 (see Latest).
+At 2026-09-27 late: HEAD `ed4944c`; the user's uncommitted `src/examples/scad_parser.ts` (it trips the survey's NOT A BASELINE check). Survey 312/403 at `bc160d4`.
 
 Related: [[feedback-session-boundaries]], [[feedback-two-tier-gates]], [[tison-towasm]],
 [[tison-checker-type-stamps]], [[tison-representation-table]].
