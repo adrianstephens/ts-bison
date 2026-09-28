@@ -1349,8 +1349,11 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 				for (let i = 0; i < depth && peeled.type === 'ref' && !INTRINSIC_TYPES.has(peeled.name); i++)
 					peeled = expandRefOnce(scope, peeled);
 
-				if (peeled.type === 'mapped')
-					return resolve(scope, substituteType(peeled.valueType, new Map([[peeled.keyName, t.index]])), depth - 1, stopAtRef);
+				// A concrete union index instantiates the value once per key, as TS does: `{[T in K]: S<T, E[T]>}[K]` keeps each `T` with its `E[T]`.
+				if (peeled.type === 'mapped') {
+					const mapped = peeled, keys = mentionsAbstract(t.index, scope) ? [t.index] : unionMembers(t.index, scope);
+					return resolve(scope, combineTypes(keys.map(k => substituteType(mapped.valueType, new Map([[mapped.keyName, k]])))), depth - 1, stopAtRef);
+				}
 
 				const object	= resolve(scope, t.object, depth - 1);
 				const indexKeys	= (index.type === 'union' ? index.types : [index]).map(m => literalString(m));
