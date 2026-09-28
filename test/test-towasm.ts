@@ -1271,7 +1271,7 @@ async function main() {
 		// substituted for `i8` like its other methods -- not a hand-built allocation in backend.ts (see
 		// `ensureBuiltinCtor`); the array-literal form stays a small special case in `emitExpr`'s `'new'`
 		// case, since a single-signature ctor can't express "length or array literal" without overloading.
-		const { bytesSum, zeroFilledLength, zeroFilledContent } = await compile(`
+		const { bytesSum, zeroFilledLength, zeroFilledContent, inClosure } = await compile(`
 			export function bytesSum(): number {
 				const bytes = new Uint8Array([1, 2, 3, 250]);
 				bytes[0] = 100;
@@ -1288,10 +1288,15 @@ async function main() {
 				const bytes = new Uint8Array(5);
 				return bytes[0] + bytes[4];
 			}
+			export function inClosure(): number {
+				const make = (n: number) => new Uint8Array(n);
+				return make(4).length;
+			}
 		`);
 		check('bytesSum() (Uint8Array literal + index read/write + for...of)', bytesSum(), 355);
 		check('zeroFilledLength() (new Uint8Array(n) via real constructor)', zeroFilledLength(), 5);
 		check('zeroFilledContent() (new Uint8Array(n) zero-initializes)', zeroFilledContent(), 0);
+		check('inClosure() (a declare-global lib value is no capture)', inClosure(), 4);
 	}
 
 	{

@@ -210,9 +210,11 @@ const LIB_TYPES		= new T.Scope(T.TS_SEMANTICS);
 for (const n of LIB_AST)
 	if (n.type === 'type_alias_decl')
 		LIB_TYPES.addType(n.name, n.value, n.typeParams);
+// A `declare global` block's declarations are the lib's own globals, as the checker binds them.
+const LIB_STMTS		= [...LIB_EXPORTS, ...LIB_AST.flatMap(n => n.type === 'module_decl' && n.name === 'global' ? n.body.map(d => d.type === 'var_decl' ? { ...d, ambient: true } : d) : [n])];
 const LIB_DECLS		= [
-	...[...LIB_EXPORTS, ...LIB_AST].filter(n => n.type === 'function_decl' || n.type === 'class_decl'),
-	...[...LIB_EXPORTS, ...LIB_AST].filter(n => n.type === 'var_decl').flatMap(d => d.declarations.map(decl => ({type: 'var_decl', ambient: d.ambient, kind: d.kind, ...decl} as const)))
+	...LIB_STMTS.filter(n => n.type === 'function_decl' || n.type === 'class_decl'),
+	...LIB_STMTS.filter(n => n.type === 'var_decl').flatMap(d => d.declarations.map(decl => ({type: 'var_decl', ambient: d.ambient, kind: d.kind, ...decl} as const)))
 ];
 
 // An ambient `declare class`/`declare function` stub (`.ambient === true`, no body) exists only for the checker -- codegen must prefer a real same-named implementation.
