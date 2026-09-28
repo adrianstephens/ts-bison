@@ -137,7 +137,9 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    BAIL (a conditional's taken branch spent depth; a bail uncaches every enclosing level) -- Instr now resolves and narrows
    in ~10 s. Survey after it: still 312/403, but the 55-row blocker moved on to `unresolved identifier 'Uint8Array'`
    (backend.ts, wasm-codegen.ts); next is `EnumValue<EnumType>` has no representation (7, wasm.ts). Then `a085b42`..`a7f6a56`
-   fixed the false positives that exposed (predicate filter/find, keyof computed keys, per-key mapped index, flat). Also 3 peg.ts rows: `cannot convert Generator<any> to
+   fixed the false positives that exposed (predicate filter/find, keyof computed keys, per-key mapped index, flat). `f2b24e9`:
+   conditionals distribute at their own node; the OOM that first blocked it was `mentionsAbstract` missing indexed/keyof/
+   mapped/conditional kinds, so FlattenOps<S> over an abstract S looked concrete and unrolled. Also 3 peg.ts rows: `cannot convert Generator<any> to
    Generator<NonTerminal>` (the reverse direction; not investigated).
    **DONE step 3:** `classifyCall(e, ctx, want)` decides a call's `Callee` once (asm, `.call`, self-recursion, declared function incl.
    import/namespace, construct incl. `C(x)` on a class, `Object` intrinsic, builtin, static, method/super, union, any-dispatch,
@@ -216,9 +218,6 @@ Run from the workspace root with the ABSOLUTE script path (a relative one failed
 
 ## Open, NOT fixed
 
-- **An inline conditional over a bare type parameter does not distribute** (only an alias body does). Marking the node at
-  substitution (`distribute(member)` closure) was correct on probes but OOMed the wasm-codegen.ts survey probe (a 4M-node
-  type in one substituteType walk); reverted, `flat()` uses a distributive lib alias instead.
 - **Codegen cannot narrow an `Array<any>` instance's result** to the array the checker types (`mixed.flat()`, a predicate
   `filter` over `(number|string)[]`): `cannot convert Array<any> to Array<number>`.
 - Narrowing `g.t === 'MC'` does not drop an arm whose `t?: never`, and that fallback widens `{a: 1}` to `{a: number}`.
