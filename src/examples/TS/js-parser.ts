@@ -526,12 +526,12 @@ const array_literal = Rules(
 // (`lalr: false`) would need `property_assignment` to go back to its own direct STRING/NUMBER matches.
 const property_name_quoted = Rules(
 	Rule([STR], $ => unquoteString($[0])),
-	Rule([NUM]),
+	Rule([NUM], $ => numberKey($[0])),
 );
 export const property_name = Rules(
 	Rule([IDENT]),
 	Rule([STR], $ => unquoteString($[0])),
-	Rule([NUM]),
+	Rule([NUM], $ => numberKey($[0])),
 );
 // Like `property_name`, but also allows a computed key (`[expr]`).
 export const property_name_computed = Rules<string | { computed: Expr<any> }>(
@@ -633,16 +633,16 @@ const template_literal_part = Rules<TemplatePart<Expr>>(
 );
 const template_literal_parts = List(template_literal_part);
 
-function parseNumber(text: string): Literal<number|bigint> {
+// A numeric key names the property its value prints as: `0x20` is "32".
+export const numberKey = (text: string) => String(numberValue(text));
+export function numberValue(text: string): number | bigint {
 	if (text.endsWith('n'))
-		return Literal(BigInt(text.slice(0, -1).replace(/_/g, '')));
+		return BigInt(text.slice(0, -1).replace(/_/g, ''));
 	const clean = text.replace(/_/g, '');
-	return Literal(
-			/^0[xX]/.test(clean) ? parseInt(clean, 16)
+	return /^0[xX]/.test(clean) ? parseInt(clean, 16)
 		:	/^0[oO]/.test(clean) ? parseInt(clean.slice(2), 8)
 		:	/^0[bB]/.test(clean) ? parseInt(clean.slice(2), 2)
-		:	parseFloat(clean)
-	);
+		:	parseFloat(clean);
 }
 
 // Shared by `primary_expression` and its NoBrace mirror below; only the `{`-led object-literal alternative
@@ -651,7 +651,7 @@ const primaryRules = (objectLiteral?: Rules<Expr>): Rules<Expr> => [
 	Rule(['this'], 								_ => ({ type: 'this' } as const)),
 	Rule(['super'], 							_ => ({ type: 'super' } as const)),
 	Rule([IDENT],								$ => Identifier($[0])),
-	Rule([NUM], 								$ => parseNumber($[0])),
+	Rule([NUM], 								$ => Literal(numberValue($[0]))),
 	Rule([STR], 								$ => Literal(unquoteString($[0]))),
 	Rule([REGEX_LITERAL],						$ => { const m = /^\/(.*)\/([a-zA-Z]*)$/.exec($[0])!; return Literal(new RegExp(m[1], m[2])); }),
 	Rule(['true'], 								_ => Literal(true)),

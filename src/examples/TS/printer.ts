@@ -364,7 +364,7 @@ export function printer(opts1: Options = {}) {
 				return 'keyof ' + type(t.argument, 4);
 
 			case 'typeof':
-				return 'typeof ' + t.name;
+				return 'typeof ' + (t.source ? 'import(' + quoteString(t.source) + ')' + maybe(t.name, name => '.' + name) : t.name) + typeArgs(t.typeArgs);
 
 			case 'indexed_access':
 				return type(t.object, 4) + '[' + type(t.index) + ']';

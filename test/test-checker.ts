@@ -321,6 +321,24 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 			build(): T { return this.root; }
 		}
 		const OP = new TableBuilder({}).flatten(0x00, { NONE: { '0x00': 'unreachable', '0x01': 'nop' }, MEM: { '0x28': 'i32.load' } }).build();`, []],
+	['a numeric key names the property its value prints as', `
+		const t = { 0x20: 'a', 1_0: 'b', 0b11: 'c' } as const;
+		const a: 'a' = t[32], b: 'b' = t[10], c: 'c' = t[3];
+		interface I { 0x10: number }
+		declare const i: I;
+		const d: number = i[16];
+		const h: 0x10 = 16;
+		const wrong: 'b' = t[0x20];`, ["not assignable to type '\"b\"'"]],
+	['an exact bigint context keeps a bigint literal', `
+		declare function take(o: { a: 10n }): void;
+		take({ a: 10n });
+		take({ a: 11n });`, ["not assignable to parameter"]],
+	['two instantiations of one generic function type are distinct', `
+		declare function make<T extends string>(op: T): { op: T };
+		type Table<T extends Record<number, string>> = { [K in keyof T]: ReturnType<typeof make<T[K] & string>> };
+		declare const v: Table<{ 1: 'a'; 2: 'b' }>[1 | 2];
+		const w: { op: 'a' } | { op: 'b' } = v;
+		const u: { op: 'a' } = v;`, ["not assignable to type"]],
 ];
 
 (async () => {

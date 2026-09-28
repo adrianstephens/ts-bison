@@ -2,7 +2,7 @@ import * as path from 'path';
 import { Rules, Forward, Maybe, List, MaybeList, OneOf, terminal, ForceFork } from '../../tison';
 import { makeCachedParser, siblingSource } from '../../tableCache';
 import * as JS from './js-parser';
-import { IDENT, NUM, STR, EXPORT_KW, unquoteString, Rule } from './js-parser';
+import { IDENT, NUM, STR, EXPORT_KW, unquoteString, numberValue, numberKey, Rule } from './js-parser';
 import * as Common from '../common';
 
 // ===================================================================
@@ -46,7 +46,7 @@ export function  FunctionType(...args: JS.CallSigParams<Type>): FunctionType { r
 export interface ConstructorType extends CallSig { type: 'constructor'; abstract?: boolean }
 
 // A control-flow-narrowed `number`/`bigint`: bounds are inclusive, `undefined` on either side means unbounded there.
-// Not writable in source syntax -- only ever produced internally by narrowing (see `type-utils.ts`'s `toRange`/`rangeToType`).
+// Written in source only as a bigint literal type (`10n`); otherwise produced by narrowing (`toRange`/`rangeToType`).
 // A `bigint` has no `Literal` node of its own (see `Type` below), so an exact bigint value is represented as a
 // degenerate range (`min === max`); `tocode.ts` prints that case back out as a real bigint literal (e.g. `10n`).
 // `frozen`: see `common.ts`'s `Literal.frozen` -- same purpose, for a `bigint`'s degenerate-range literal form.
@@ -312,7 +312,7 @@ const dotted_path = Rules<string>(self => [
 const type_member_id = Rules<Key>(
 	Rule([IDENT]),
 	Rule([STR],								$ => unquoteString($[0])),
-	Rule([NUM]),
+	Rule([NUM],								$ => numberKey($[0])),
 	// A real expression, not just a dotted name -- `["" + ""]()` etc. are syntactically valid computed
 	// interface/type-member keys even though TSC's type checker rejects any that aren't literal/`unique
 	// symbol`-typed; that's a semantic check, not a parse-time restriction.
@@ -436,9 +436,8 @@ const mapped_type = Rules<Type>(
 
 // --- Type expression precedence chain: primary -> postfix array -> keyof -> intersection -> union -> conditional ---
 
-function parseTypeNumber(text: string): number {
-	return parseFloat(text.replace(/_/g, ''));
-}
+// An exact bigint type is a degenerate range (`RangeType`'s comment says why).
+const numericLiteralType = (v: number | bigint): Type => typeof v === 'bigint' ? RangeType('bigint', v, v, true) : Common.Literal(v);
 const type_arguments = Rules(
 	Rule([],							() => undefined),
 	Rule(['<', type_list, '>' ],		$ => $[1]),
@@ -458,9 +457,9 @@ const primary_type = Rules<Type>(
 	Rule(['true'],										_ => Common.Literal(true)),
 	Rule(['false'],										_ => Common.Literal(false)),
 	Rule([STR],											$ => Common.Literal(unquoteString($[0]))),
-	Rule([NUM],											$ => Common.Literal(parseTypeNumber($[0]))),
+	Rule([NUM],											$ => numericLiteralType(numberValue($[0]))),
 	// Negative numeric literal type (`-1`) -- the only place TypeScript allows a unary-minus type at all, so it's a `primary_type` alternative, not a general unary operator.
-	Rule(['-', NUM],									$ => Common.Literal(-parseTypeNumber($[1]))),
+	Rule(['-', NUM],									$ => numericLiteralType(-numberValue($[1]))),
 	Rule(['`', List(type_template_literal_part), '`'],	$ => Common.Literal($[1])),//({ type: 'template_literal', parts: $[1] } as const)),
 	Rule(['typeof', dotted_path, type_arguments],		$ => ({ type: 'typeof', name: $[1], typeArgs: $[2] } as const)),
 	Rule(['typeof', 'import', '(', STR, ')'],			$ => ({ type: 'typeof', name: '', source: unquoteString($[3]) } as const)),

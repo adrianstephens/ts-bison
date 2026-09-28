@@ -1599,7 +1599,10 @@ function contextualMember(t: Type, key: string, scope: Scope): Type | undefined 
 // Whether a contextual type asks for literals: one of its members is a literal (an enum member, a literal union), so a fresh
 // literal checked against it keeps its literal type instead of widening.
 function contextKeepsLiteral(t: Type, scope: Scope): boolean {
-	return T.unionMembers(t, scope).some(m => T.resolveOwn(m, scope).type === 'literal');
+	return T.unionMembers(t, scope).some(m => {
+		const r = T.resolveOwn(m, scope);
+		return r.type === 'literal' || (r.type === 'range' && r.min !== undefined && r.min === r.max);
+	});
 }
 
 // A fresh value's type widened as TS widens one: fully with no context; with one, its parts were already typed against their own

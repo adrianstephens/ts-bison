@@ -160,6 +160,13 @@ export function literalString(t: Type|Expr): string | undefined {
 	return text;
 }
 
+// The property a literal key type names: a number names the key it prints as (`T[1]` is `T["1"]`).
+export function literalKey(t: Type): string | undefined {
+	return t.type === 'literal' && typeof t.value === 'number' ? String(t.value)
+		: t.type === 'range' && t.base === 'number' && t.min !== undefined && t.min === t.max ? String(t.min)
+		: literalString(t);
+}
+
 // The possible values of a pure literal or union of literals (a real discriminant, e.g. `type: 'method'|'get'|'set'`);
 // `undefined` for anything wider, meaning "no signal".
 export function literalValues(t: Type): unknown[] | undefined {
@@ -1395,7 +1402,7 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 				}
 
 				const object	= resolve(scope, t.object, depth - 1);
-				const indexKeys	= (index.type === 'union' ? index.types : [index]).map(m => literalString(m));
+				const indexKeys	= (index.type === 'union' ? index.types : [index]).map(literalKey);
 				const keys		= indexKeys.every(k => k !== undefined) ? indexKeys as string[] : undefined;
 				if (keys) {
 					// An OPTIONAL property's own `T['k']` includes `undefined`, as TS gives it -- `lookupMember` answers with the
