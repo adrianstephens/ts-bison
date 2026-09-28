@@ -3,7 +3,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import { Module, Location, Identifier, Literal, Binary, Conditional, Assign, Await, Member, ExprStmt, hasMod, dropMod, If, While } from '../common';
 import { walker, walkerB, calcUnary, calcBinary } from './walker';
-import { SEVERITY, Err, checkBlock, checkStmt1, exportScope, markAbsenceTests, unknownTypeNames, typeOf, typeOf1, inferReturn } from './checker';
+import { SEVERITY, Err, checkBlock, checkStmt1, exportScope, markAbsenceTests, literalSpecifier, unknownTypeNames, typeOf, typeOf1, inferReturn } from './checker';
 import { LoadedModule, ModuleLoader } from './module-loader';
 
 type Expr			= JS.Expr;
@@ -633,6 +633,8 @@ export function TStypeCheck(ast: Module<Stmt>, global: Scope): Diagnostic[] {
 }
 
 function checkEntry(ast: Module<Stmt>, scope: Scope, global: Scope, diagnostics: Diagnostic[]) {
+	// A SCRIPT (no top-level import/export) declares into the global space -- see `Scope.globalSpace`.
+	scope.globalSpace = !ast.body.some(s => s.type === 'import' || s.type === 'export' || s.type === 'export_decl' || s.type === 'export_assignment');
 	const depthExhaustion = new Map<string, number>();
 	global.hitDepthLimit = fn => depthExhaustion.set(fn, (depthExhaustion.get(fn) ?? 0) + 1);
 	// The expressions a statement holds report through the same `err` as the statement itself, top level included.
@@ -712,6 +714,24 @@ export async function loadLib(loader: ModuleLoader, libs: string[]): Promise<T.S
 export async function TStypeCheckAsync(program: Module<Stmt>, loader: ModuleLoader, global: Scope) {
 	const diagnostics: Diagnostic[] = [];
 
+	// A module's shape; on a genuine cycle, its own declarations so far (tainted), if it has any yet.
+	const shapeOf = async (waiter: LoadedModule, src: LoadedModule): Promise<ModuleShape | undefined> => {
+		const resolved	= await safely(waiter, src, () => makeScope(src));
+		const own		= resolved ? undefined : memoOf(src).own;
+		return resolved ?? (own && { scope: own.scope, value: own.alias ?? own.scope.toObject(), tainted: true });
+	};
+
+	// A literal `import('...')` resolves as a static import does, onto the call, which the checker types `Promise<namespace>`.
+	const resolveDynamicImports = async (waiter: LoadedModule, body: readonly Stmt[], from: string) => {
+		const calls: JS.ImportCall[] = [];
+		walkerB(undefined, (e, process) => (e.type === 'import_call' && calls.push(e), process(e))).statements(body);
+		for (const call of calls) {
+			const spec	= literalSpecifier(call);
+			const src	= spec === undefined ? undefined : await loader.get(spec, from);
+			call.module	= src && (await shapeOf(waiter, src))?.value;
+		}
+	};
+
 	// Resolves one `import` into `importScope` (shared by `makeScope` and the entry program); return value feeds
 	// `makeScope`'s own `tainted` verdict (false = cycle truncation).
 	const resolveImport = async (waiter: LoadedModule, importScope: Scope, imp: JS.Import, from: string): Promise<boolean> => {
@@ -720,13 +740,9 @@ export async function TStypeCheckAsync(program: Module<Stmt>, loader: ModuleLoad
 			diagnostics.push({ severity: 1, pos: (imp as any).pos, message: `Could not resolve import '${imp.source}'` });
 			return true;	// unresolvable specifier, not a cycle -- nothing for `makeScope` to retry later
 		}
-		let resolved = await safely(waiter, impSrc, () => makeScope(impSrc));
-		if (!resolved) {
-			const own = memoOf(impSrc).own;
-			if (!own)
-				return false;	// genuine import cycle -- contribute nothing further rather than deadlock
-			resolved = { scope: own.scope, value: own.alias ?? own.scope.toObject(), tainted: true };
-		}
+		const resolved = await shapeOf(waiter, impSrc);
+		if (!resolved)
+			return false;	// genuine import cycle -- contribute nothing further rather than deadlock
 
 		const { scope: impScope, value } = resolved;
 
@@ -766,6 +782,7 @@ export async function TStypeCheckAsync(program: Module<Stmt>, loader: ModuleLoad
 		const importScope = new Scope(global);
 		const cached = resolveImports(src, importScope, src.program.body, src.canonical).then(async imports => {
 			let tainted = imports.some(clean => !clean);
+			await resolveDynamicImports(src, src.program.body, src.canonical);
 			markAbsenceTests(src.program.body);
 			const { scope, inner, alias } = exportScope(src.program.body, importScope, src.program.filename);
 			// The module RECORD carries its full internal scope -- towasm resolves names declared in the
@@ -815,9 +832,9 @@ export async function TStypeCheckAsync(program: Module<Stmt>, loader: ModuleLoad
 
 	// The entry program never goes through `makeScope` (nothing imports it) -- just its own stable identity for `wouldDeadlock`'s bookkeeping.
 	const entryScope = new Scope(global);
-	// A SCRIPT (no top-level import/export) declares into the global space -- see `Scope.globalSpace`.
-	entryScope.globalSpace = !program.body.some(s => s.type === 'import' || s.type === 'export' || s.type === 'export_decl' || s.type === 'export_assignment');
-	await resolveImports({ program, canonical: '.' }, entryScope, program.body, '.');
+	const entry = { program, canonical: '.' };
+	await resolveImports(entry, entryScope, program.body, '.');
+	await resolveDynamicImports(entry, program.body, '.');
 
 	checkEntry(program, entryScope, global, diagnostics);
 	return diagnostics;

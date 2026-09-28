@@ -20,8 +20,13 @@ Forced on for the corpus it adds +693 on tsc-clean files: multi-file/import isol
 resolves; the fix is a real type node, not skipping the name. Probe: `assistant/unknown-names-probe.ts '<src>'`.
 VALUES: `case 'identifier'` reports when `scope.value` misses and the flag is on. A named function expression's own
 name is now bound (lazily) in its body. Forced on for the corpus (REBUILD `dist/` on both sides of the toggle -- the
-harness runs `dist/`), types+values are +1246 on tsc-clean files; `import` (219) and `globalThis` (13) lead the value
-side and still wait on the user. The 2026-09-26 cause list below is otherwise still the map.
+harness runs `dist/`), types+values are +1246 on tsc-clean files; `import` (219) and `globalThis` (13) led the value side.
+BOTH FIXED 2026-09-28: `import(...)` is an `import_call` node (`arguments` as written; TS1325/TS1450 for spread/arity), typed
+`Promise<namespace>` from a module the async check resolves onto it (`resolveDynamicImports`, literal specifiers only;
+otherwise `Promise<any>`, as TS); `import.meta` is `import_meta`, typed `ImportMeta` (lib.d.ts: Node's url/dirname/filename).
+`globalThis` is bound lazily in each global space (`globalObject`: `var`s, functions, namespaces as `typeof` members, plus
+an `any` index -- TS7017 needs noImplicitAny, which this checker does not track). A sync-checked script is now a global space
+too (`checkEntry` sets `globalSpace`). The 2026-09-26 cause list below is otherwise still the map.
 
 ## Value names: the 2026-09-26 analysis (flag did not exist yet)
 

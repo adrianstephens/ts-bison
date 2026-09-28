@@ -1334,11 +1334,32 @@ function checkExcessProps(lit: Expr, target: Type, pos: Location, targetScope: S
 
 // ---- declaration hoisting / namespace resolution ------------------------------------------
 
+// `globalThis` of a global declaration space: the outer space's, plus this one's `var`s (at any block depth outside a function),
+// functions and namespaces, each a `typeof` query resolved when read. Any other key is `any`: TS7017 needs noImplicitAny, untracked here.
+function globalObject(stmts: Stmt[], scope: Scope): Type {
+	const names = new Set(['globalThis']);
+	walkerB(
+		(st, process) => {
+			if (st.type === 'var_decl' && st.kind === 'var')
+				st.declarations.forEach(d => T.bindingNames(d.name).forEach(n => names.add(n)));
+			else if (st.type === 'function_decl' || st.type === 'namespace_decl')
+				names.add(st.name);
+			return st.type === 'var_decl' || st.type === 'function_decl' || st.type === 'namespace_decl' || st.type === 'class_decl' ? false : process(st);
+		},
+		() => false,
+	).statements(stmts);
+	const own	= TS.ObjectType([...[...names].map(name => TS.TypeProperty(name, T.stampScope({ type: 'typeof', name }, scope))), TS.TypeIndex('key', T.STRING, T.ANY)]);
+	const outer	= scope.parent?.value('globalThis');
+	return outer ? TS.IntersectionType([outer, own]) : own;
+}
+
 function hoist(block: Stmt[], scope: Scope) {
 	const fnGroups = new Map<string, JS.FunctionDecl<any>[]>();
 	// `declare global` in a block that is already global (the lib's root, a script) declares here; a module's is not merged yet.
 	const inGlobal	= !scope.parent || scope.globalSpace;
 	const stmts		= block.flatMap(s => inGlobal && s.type === 'module_decl' && s.name === 'global' ? (s.body as Stmt[]).map(d => d.type === 'var_decl' ? { ...d, ambient: true } : d) : [s]);
+	if (inGlobal)
+		scope.addLazyValue('globalThis', () => globalObject(stmts, scope));
 
 	// `interface`/`type` declarations get their own pass first: a `declare var X: Y` resolves `Y` eagerly below, so every
 	// cross-file augmentation of `Y` (lib.d.ts splits interfaces across multiple files) must already be merged by then.
@@ -2776,6 +2797,20 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				const strings = at({ type: 'as', expression: at({ type: 'array', elements: [] }), typeAnnotation: TS.RefType('TemplateStringsArray') } as Expr);
 				return recurse(at({ type: 'call', callee: e.tag, arguments: [strings, ...e.quasi.flatMap(p => p.exp ? [p.exp] : [])] } as Expr), expected);
 			}
+			case 'import_call': {
+				// A specifier that is not a string literal is `Promise<any>`, as in TS.
+				e.arguments.forEach(a => recurse(a));
+				const spec = literalSpecifier(e);
+				if (err && e.arguments.some(a => a.type === 'spread'))
+					err(SEVERITY.ERROR, pos)`Argument of dynamic import cannot be spread element.`;
+				else if (err && (e.arguments.length < 1 || e.arguments.length > 2))
+					err(SEVERITY.ERROR, pos)`Dynamic imports can only accept a module specifier and an optional set of attributes as arguments`;
+				else if (!e.module && err && scope.reportsUnknownNames() && spec !== undefined)
+					err(SEVERITY.ERROR, pos)`Cannot find module '${spec}'`;
+				return TS.RefType('Promise', [e.module ?? T.ANY]);
+			}
+			case 'import_meta':
+				return TS.RefType('ImportMeta');
 			case 'yield': {
 				// A declared generator's Y is a plain `yield`'s context, and what is yielded must fit it.
 				const fnKind	= scope.enclosingFunction();
@@ -3178,6 +3213,12 @@ export function unknownTypeNames(stmts: Stmt[]): (err: Err) => void {
 			if (ref.declScope instanceof T.Scope && !ref.declScope.lookupType(ref.name))
 				err(SEVERITY.ERROR, at)`Cannot find name '${ref.name}'`;
 	};
+}
+
+// A dynamic import's specifier when it is a string literal: the only form resolved before checking.
+export function literalSpecifier(e: JS.ImportCall): string | undefined {
+	const s = e.arguments[0];
+	return s?.type === 'literal' && typeof s.value === 'string' ? s.value : undefined;
 }
 
 // A body: its scope is where its `var`s bind.

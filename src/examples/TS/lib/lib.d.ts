@@ -454,6 +454,13 @@ interface ReadonlySet<T> {
 }
 
 
+// `import.meta`: TS's own is empty; these are Node's, as `__dirname`/`__filename` are.
+interface ImportMeta {
+	url:		string;
+	dirname:	string;
+	filename:	string;
+}
+
 //-----------------------------------------------------------------------------
 //	TypedArray
 //-----------------------------------------------------------------------------

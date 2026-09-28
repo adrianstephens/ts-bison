@@ -70,3 +70,12 @@ Related: [[tison_towasm_self_hosting_plan]] (the actual bug and fix this techniq
 [[tison_debugging_technique]] (the parser/grammar-side sibling catalog this borrows its empirical-first
 philosophy from), [[feedback_verify_refactor_wins]] (the same "count actual deltas, don't assume"
 discipline applied here to diagnostic counts).
+
+**isAssignable's depth budget (2026-09-28).** The relation is coinductive for ref pairs (`inProgress`, keyed by
+`relationKey`: names with fresh `'N` suffixes stripped + identity; NEVER `typeKey`, which printed a resolved lib type past
+V8's string limit). Making union-member steps free (so only structural descent spends depth) looked principled but blew
+APISample_jsdoc.ts from 15 s to >180 s -- union-vs-union search is exponential without TS's relation cache. Reverted. Open:
+`Promise<number>.then(async z => 2)` still exhausts the budget of 10 without any cycle (a legit ~12-step comparison).
+Instruments: `assistant/corpus-timing.ts [file...]` (per-file ms), `assistant/corpus-one-diags.ts <file...>` (all
+diagnostics as the harness checks), `assistant/corpus-warn-dump.sh` (every corpus WARNING, for diffing two builds).
+

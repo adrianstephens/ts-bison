@@ -1959,6 +1959,31 @@ async function main() {
 			typeErrors(`const f = function fact(n: number): number { return n <= 1 ? 1 : n * fact(n - 1); };`).length, 0);
 		check('unknown names are not reported unless asked',
 			TStypeCheck(parser.parse(`declare const d: Missing; const e = missing;`), new T.Scope(libScope)).filter(d => d.severity === SEVERITY.ERROR).length, 0);
+		check('import.meta is an ImportMeta', typeErrors(`const u: string = import.meta.url; const n: number = import.meta.dirname;`).some(x => /'string' is not assignable to type 'number'/.test(x)), true);
+		check('import() of a computed specifier is a Promise<any>, of an unresolvable one reported',
+			typeErrors(`declare const spec: string; const p: Promise<number> = import(spec); const q = import('./nowhere');`).map(x => x.replace(/^.* - /, '')).join('|'),
+			"ERR: Cannot find module './nowhere'");
+		check('import() takes a specifier and optional attributes, not spread',
+			typeErrors(`declare const a: string[]; const p = import(...a); const q = import(); const r = import('./x', {}, {});`).map(x => x.replace(/^.* - /, '')).join('|'),
+			'ERR: Argument of dynamic import cannot be spread element.|ERR: Dynamic imports can only accept a module specifier and an optional set of attributes as arguments|ERR: Dynamic imports can only accept a module specifier and an optional set of attributes as arguments');
+		{
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'towasm-dynimport-'));
+			await fs.writeFile(path.join(dir, 'lazy.ts'), `export const answer = 42;`);
+			const diags = await TStypeCheckAsync(parser.parse(`async function f() { const m = await import('./lazy'); const n: number = m.answer; const s: string = m.answer; }`), new ModuleLoader(dir, {}), programScope());
+			await fs.rm(dir, { recursive: true });
+			check("import() of a module is a Promise of its namespace",
+				diags.filter(d => d.severity === SEVERITY.ERROR).map(d => String(d.message)).join('|').match(/not assignable/g)?.length, 1);
+		}
+		// `Promise`/`PromiseLike`'s shape: each level renames `map`'s `U` afresh, so only a relation keyed up to that renaming terminates.
+		check('a recursive generic pair relates without exhausting depth',
+			TStypeCheck(parser.parse(`interface Box<T> { map<U>(f: (v: T) => U | BoxLike<U>): Box<U> }
+				interface BoxLike<T> { map<U>(f: (v: T) => U | BoxLike<U>): BoxLike<U> }
+				declare const b: Box<number>; const l: number | BoxLike<number> = b; const m: BoxLike<number> = b;`), programScope()).length, 0);
+		// Any other key is `any`, as TS without noImplicitAny: a `let` is not a member, so `globalThis.b` is one of those.
+		check('globalThis holds the script\'s vars and functions and the lib\'s globals, typed',
+			typeErrors(`const x: number = globalThis.a + globalThis.f() + globalThis.Math.PI + globalThis.later; var a = 1; function f() { return 2; }
+				if (a) { var later = 3; } let b = 4; const y = globalThis.b; const bad: string = globalThis.a;`).map(x => x.replace(/^.* - /, '')).join('|'),
+			"ERR: Type 'typeof a' is not assignable to type 'string' in declaration of 'bad'");
 		// `typeof`-narrowing a path containing a LITERAL index. `pathKey` stopped at the first `index`
 		// node and returned undefined, so `a[0].k` had no narrowing key at all and the guard did nothing.
 		check('narrowing reaches a literal-indexed path',

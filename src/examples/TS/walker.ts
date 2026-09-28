@@ -305,6 +305,7 @@ export function walker(
 				tag: 			mapExpressionA,
 				quasi: 			mapArray(p => p.exp ? mapObject(p, {exp: mapExpression}) : p)
 			});
+			case 'import_call':	return mapObject(expr, {arguments: mapArrayA(mapExpressionA)});
 			case 'arrow':		return mapObject(expr, {...mapSigU,
 				body: (body: any) => Array.isArray(body) ? mapArrayA(mapStatementC)(body) : mapExpressionA(body),
 			});
@@ -338,6 +339,7 @@ export function walker(
 			case 'this':
 			case 'super':
 			case 'identifier':
+			case 'import_meta':
 				return expr;
 		}
 	};
@@ -567,6 +569,7 @@ export function walkerB(
 			case 'conditional':			return walkExpression(e.test) || walkExpression(e.consequent) || walkExpression(e.alternate);
 			case 'sequence':			return e.expressions.some(walkExpression);
 			case 'tagged_template':		return walkExpression(e.tag) || e.quasi.some(p => walkExpression(p.exp));
+			case 'import_call':			return e.arguments.some(walkExpression);
 			case 'arrow':				return walkSig(e as TS.CallSig) || (Array.isArray(e.body) ? e.body.some(walkStatement) : walkExpression(e.body));
 			case 'assign':				return walkExpression(e.target) || walkExpression(e.value);
 			case 'await':
@@ -578,7 +581,8 @@ export function walkerB(
 			case 'jsx':					return e.attributes.some(p => walkExpression(p.value)) || e.children.some(walkExpression);
 			case 'this':
 			case 'super':
-			case 'identifier':			return false;
+			case 'identifier':
+			case 'import_meta':			return false;
 		}
 	};
 

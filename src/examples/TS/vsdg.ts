@@ -542,6 +542,10 @@ export class TSBuilder extends VSDGBuilder<Expr, Stmt, Type> implements SwitchSy
 				return false;
 			}
 
+			case 'import_meta':
+				this.makeExprNode(s);
+				return false;
+
 			case 'identifier':
 				return false;
 
@@ -700,6 +704,14 @@ export class TSBuilder extends VSDGBuilder<Expr, Stmt, Type> implements SwitchSy
 					if (part.exp)
 						connectValue(this.getExprNode(part.exp), 0, node, index + 1);
 				});
+				return false;
+			}
+			case 'import_call': {
+				// Loads a module: an effect, like an impure call.
+				process(s);
+				const node = this.makeExprNode(s, 'effect');
+				this.connectEnd(node);
+				s.arguments.forEach((arg, i) => connectValue(this.getExprNode(arg), 0, node, i + 1));
 				return false;
 			}
 			case 'class': {
@@ -1063,6 +1075,7 @@ export class TSEmitter extends Emitter<Expr, Stmt, Type> {
 	rebuildFloating(node: N, expr: Expr): Expr {
 		switch (expr.type) {
 			case 'literal':
+			case 'import_meta':
 			case 'this':
 			case 'super':		return expr;
 			case 'unary':		return { ...expr, operand: this.resolveOperand(node.id, 0) };
@@ -1110,6 +1123,8 @@ export class TSEmitter extends Emitter<Expr, Stmt, Type> {
 				return { ...value, operand: value.operand ? this.resolveOperand(node.id, 1) : undefined };
 			case 'tagged_template':
 				return { ...value, quasi: value.quasi.map((part, i) => part.exp ? { ...part, exp: this.resolveOperand(node.id, i + 1) } : part) };
+			case 'import_call':
+				return { ...value, arguments: value.arguments.map((_, i) => this.resolveOperand(node.id, i + 1)) };
 			case 'class':
 				return node.classInfo ? this.rebuildClass(value, node.classInfo) : value;
 			case 'jsx': {

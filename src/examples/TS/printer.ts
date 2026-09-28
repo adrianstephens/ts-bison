@@ -743,6 +743,12 @@ export function printer(opts1: Options = {}) {
 			case 'tagged_template':
 				return expression(expr.tag, 18) + templateParts(expr.quasi);
 
+			case 'import_call':
+				return 'import' + withParens(expr.arguments.map((a: Expr) => expression(a, 2)).join(comma));
+
+			case 'import_meta':
+				return 'import.meta';
+
 			case 'arrow': {
 				return aSync(hasMod(expr, 'async'))
 					+ typeParams(expr.typeParams as TS.TypeParam[])

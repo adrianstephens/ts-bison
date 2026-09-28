@@ -697,6 +697,16 @@ function rewriteOnce<X extends object, P, R>(on: (x: X, process: P, recurse: R) 
 // A synthetic type-parameter name: the apostrophe can never appear in a real identifier, so it collides with nothing in scope.
 let freshTypeParamId = 0;
 export function freshTypeParamName(base: string) { return `${base}'${freshTypeParamId++}`; }
+// A relation key that expands nothing: a ref by name (a fresh parameter under the name it was copied from) and arguments, a
+// union by its members, anything else by identity. Printing instead (`typeKey`) can build strings too long for V8.
+const nodeIds	= new WeakMap<Type, number>();
+let nextNodeId	= 0;
+const nodeId	= (t: Type) => nodeIds.get(t) ?? (nodeIds.set(t, ++nextNodeId), nextNodeId);
+function relationKey(t: Type): string {
+	return t.type === 'ref' ? t.name.replace(/'\d+$/, '') + (t.typeArgs ? `<${t.typeArgs.map(relationKey).join(',')}>` : '')
+		: t.type === 'union' ? t.types.map(relationKey).join('|')
+		: `#${nodeId(t)}`;
+}
 
 // `sig` with every type in it -- parameters, rest, return, its own type parameters' bounds -- mapped through `f`.
 function mapSigTypes<S extends TS.CallSig>(sig: S, f: (t: Type) => Type): S {
@@ -2309,7 +2319,21 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 			return false;
 		return s.every((e, i) => recurse(typeAt(e, scope), typeAt(i < lead ? d[i] : i >= s.length - trail ? d[d.length - (s.length - i)] : d[dRest], dstScope), depth - 1));
 	}
+	// Coinductive, as TS's maybe-related stack: a named pair already being related further up (up to the renaming of a generic
+	// signature's parameters) is assumed to hold, so `Promise<T>` to `PromiseLike<T>` through `then` terminates.
+	const inProgress = new Set<string>();
 	const recurse = (src: Type, dst: Type, depth: number): boolean => {
+		const key = src.type === 'ref' && dst.type === 'ref' ? `${relationKey(src)} -> ${relationKey(dst)}` : undefined;
+		if (!key)
+			return related(src, dst, depth);
+		if (inProgress.has(key))
+			return true;
+		inProgress.add(key);
+		const r = related(src, dst, depth);
+		inProgress.delete(key);
+		return r;
+	};
+	const related = (src: Type, dst: Type, depth: number): boolean => {
 		if (depth < 0) {
 			scope.hitDepthLimit('isAssignable');
 			return true;

@@ -127,6 +127,8 @@ export type Expr<T = any> =
 	| { type: 'new';	callee: Expr<T>; arguments: Expr<T>[]; typeArgs?: T[] }
 	| { type: 'sequence'; expressions: Expr<T>[] }
 	| { type: 'tagged_template'; tag: Expr<T>; quasi: TemplatePart<Expr<T>>[] }
+	| ImportCall<T>
+	| { type: 'import_meta' }
 	| Common.Assign<Expr<T>, assignableOps>
 	| Common.Await<Expr<T>>
 	| Common.Yield<Expr<T>> & { delegate?: boolean }
@@ -137,6 +139,11 @@ export type Expr<T = any> =
 	| { type: 'instantiation';	expression: Expr<T>; typeArgs: T[] }
 	// for JSX
 	| Element<T>
+
+// `arguments` as written (a specifier and optional attributes; the checker reports other shapes). `module`: the namespace type of a
+// literal specifier's module, stamped by the async check once the loader resolves it.
+export interface ImportCall<T = any> { type: 'import_call'; arguments: Expr<T>[]; module?: T }
+const ImportCall = (args: Expr[]): ImportCall => ({ type: 'import_call', arguments: args });
 
 // Rebuilds the flattened `"Symbol.iterator"`-style string back into a real `Expr` for a computed member name -- a general expression isn't an option,
 // since real TypeScript restricts a computed interface/type-literal key to a `unique symbol` reference anyway.
@@ -678,11 +685,9 @@ export const member_expression = Rules<Expr>(self => [
 	Rule([self, '.', PRIVATE_NAME], 							$ => Member($[0], $[2])),
 	Rule([self, '[', expression, ']'], 							$ => Index($[0], $[2])),
 	Rule(['new', self, ()=>arguments_], 						$ => ({ type: 'new', callee: $[1], arguments: $[2] } as const)),
-	// Dynamic `import(...)`/`import.meta` -- `import` on its own is never a valid expression (only ever followed by `(` or `.meta`),
-	// so these are direct alternatives here rather than going through `primary_expression`.
-	// Reuses the ordinary `Call`/`Member` shapes (with a synthetic `import` identifier as callee/object) instead of a dedicated AST node, so no downstream consumer needs a new case to avoid crashing on it
-	Rule(['import', ()=>arguments_], 							$ => Call(Common.stampPos(Identifier('import'), $), $[1])),
-	Rule(['import', '.', 'meta'], 								$ => Member(Common.stampPos(Identifier('import'), $), 'meta')),
+	// Dynamic `import(...)`/`import.meta`: `import` alone is never an expression, so these are direct alternatives, not a primary.
+	Rule(['import', ()=>arguments_], 							$ => Common.stampPos(ImportCall($[1]), $)),
+	Rule(['import', '.', 'meta'], 								$ => Common.stampPos({ type: 'import_meta' } as const, $)),
 ]);
 const new_expression = Rules<Expr>(self => [
 	member_expression,
@@ -1130,7 +1135,7 @@ export const module_item = Rules(
 	// A bare `import(...)` *statement* (no assignment/await/chaining) specifically at module top level -- a real LALR "missing transition" not a resolvable conflict.
 	// `import(...)` already works everywhere else -- this state alone, sharing its position with this array's own direct `'import' import_declaration` rule above, doesn't merge in those items.
 	// Narrow fix, narrow gap: no further chaining support for a *bare* top-level `import(...)` statement specifically (real code overwhelmingly assigns/awaits/chains it, all of which already work).
-	Rule(['import', ()=>arguments_, ';'],			$ => ({ type: 'expression', expression: Call(Common.stampPos(Identifier('import'), $), $[1]) } as const)),
+	Rule(['import', ()=>arguments_, ';'],			$ => ({ type: 'expression', expression: Common.stampPos(ImportCall($[1]), $) } as const)),
 	Rule([decorator_list, EXPORT_KW, export_declaration], $ => {
 		const decl = $[2];
 		return	decl.type === 'export_decl' && decl.declaration.type === 'class_decl' ? { ...decl, declaration: { ...decl.declaration, decorators: $[0] } }
