@@ -188,7 +188,7 @@ async function compile(filein: string, fileout: string, wat = false) {
 	const program		= parser.parse(src);
 	// This module's own `__filename`/`__dirname` -- CommonJS derives them per module from exactly this.
 	program.filename = path.resolve(filein);
-	const diagnostics	= await TStypeCheckAsync(program, loader, new T.Scope(libScope));
+	const diagnostics	= await TStypeCheckAsync(program, loader, Object.assign(new T.Scope(libScope), { unknownTypes: true }));
 	const errors		= diagnostics.filter(d => d.severity === SEVERITY.ERROR);
 	if (errors.length)
 //		throw new Error('type errors:\n' + errors.map(d => `  ${d.pos.line}:${d.pos.col} - ${d.message}`).join('\n'));

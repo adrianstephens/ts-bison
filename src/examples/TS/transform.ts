@@ -3,7 +3,7 @@ import * as JS from './js-parser';
 import * as T from './type-utils';
 import { Module, Location, Identifier, Literal, Binary, Conditional, Assign, Await, Member, ExprStmt, hasMod, dropMod, If, While } from '../common';
 import { walker, walkerB, calcUnary, calcBinary } from './walker';
-import { SEVERITY, Err, checkBlock, checkStmt1, exportScope, markAbsenceTests, typeOf, typeOf1, inferReturn } from './checker';
+import { SEVERITY, Err, checkBlock, checkStmt1, exportScope, markAbsenceTests, unknownTypeNames, typeOf, typeOf1, inferReturn } from './checker';
 import { LoadedModule, ModuleLoader } from './module-loader';
 
 type Expr			= JS.Expr;
@@ -627,17 +627,22 @@ function pushDepthExhaustionGap(depthHits: Map<string, number>, diagnostics: Dia
 // a scope its own code actually reaches. Optional and defaults to a bare `T.makeGlobal()`, unchanged
 // from before, for callers with no such consumer (e.g. `TStoDecl`-only or checker-only use).
 export function TStypeCheck(ast: Module<Stmt>, global: Scope): Diagnostic[] {
+	const diagnostics: Diagnostic[] = [];
+	checkEntry(ast, global, global, diagnostics);
+	return diagnostics;
+}
+
+function checkEntry(ast: Module<Stmt>, scope: Scope, global: Scope, diagnostics: Diagnostic[]) {
 	const depthExhaustion = new Map<string, number>();
 	global.hitDepthLimit = fn => depthExhaustion.set(fn, (depthExhaustion.get(fn) ?? 0) + 1);
-
-	const diagnostics: Diagnostic[] = [];
 	// The expressions a statement holds report through the same `err` as the statement itself, top level included.
 	const err = makeDiagnostic(d => diagnostics.push(d));
 	markAbsenceTests(ast.body);
-	checkBlock(ast.body, global, typeOf1(err), checkStmt1(err));
+	const unknownTypes = scope.reportsUnknownTypes() ? unknownTypeNames(ast.body) : undefined;
+	checkBlock(ast.body, scope, typeOf1(err), checkStmt1(err));
+	unknownTypes?.(err);
 	pushDepthExhaustionGap(depthExhaustion, diagnostics);
-	ast.scope = global;
-	return diagnostics;
+	ast.scope = scope;
 }
 
 // `tainted`: this build (or one it awaited) had to skip something to avoid deadlocking on a genuine import cycle -- real and usable, just incomplete.
@@ -814,13 +819,7 @@ export async function TStypeCheckAsync(program: Module<Stmt>, loader: ModuleLoad
 	entryScope.globalSpace = !program.body.some(s => s.type === 'import' || s.type === 'export' || s.type === 'export_decl' || s.type === 'export_assignment');
 	await resolveImports({ program, canonical: '.' }, entryScope, program.body, '.');
 
-	const depthExhaustion = new Map<string, number>();
-	global.hitDepthLimit = fn => depthExhaustion.set(fn, (depthExhaustion.get(fn) ?? 0) + 1);
-	const err = makeDiagnostic(d => diagnostics.push(d));
-	markAbsenceTests(program.body);
-	checkBlock(program.body, entryScope, typeOf1(err), checkStmt1(err));
-	pushDepthExhaustionGap(depthExhaustion, diagnostics);
-	program.scope = entryScope;
+	checkEntry(program, entryScope, global, diagnostics);
 	return diagnostics;
 }
 

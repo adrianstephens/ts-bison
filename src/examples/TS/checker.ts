@@ -3136,6 +3136,40 @@ export function markAbsenceTests(stmts: Stmt[]): void {
 			(read as { testedForAbsence?: boolean }).testedForAbsence = true;
 }
 
+// TS2304 for a type: a ref naming nothing in the scope it was written in. Collected BEFORE checking, which writes contextual
+// types onto the AST; judged after, once every scope is complete. Names a type binds itself are in no scope.
+export function unknownTypeNames(stmts: Stmt[]): (err: Err) => void {
+	const refs: { ref: TS.RefType; at: Location }[] = [];
+	let bound	= new Set<string>();
+	let at:		Location | undefined;
+	const binding = <N extends object>(x: N, names: string[], process: (x: N) => boolean) => {
+		const outer = bound, outerAt = at;
+		bound	= names.length ? new Set([...bound, ...names]) : bound;
+		at		= getPos(x) ?? at;
+		const r	= process(x);
+		bound	= outer;
+		at		= outerAt;
+		return r;
+	};
+	const typeParams = (x: object) => (x as { typeParams?: TS.TypeParam[] }).typeParams?.map(p => p.name) ?? [];
+	walkerB(
+		(st, process) => binding(st, typeParams(st), process),
+		(e, process) => binding(e, typeParams(e), process),
+		(t, process) => {
+			if (t.type === 'ref' && !bound.has(t.name.split('.')[0]))
+				refs.push({ ref: t, at: getPos(t) ?? at! });
+			return binding(t, [...typeParams(t), ...t.type === 'mapped' ? [t.keyName] : t.type === 'conditional' ? T.inferNames(t.extendsType) : []], process);
+		},
+		(m, process) => binding(m, typeParams(m), process),
+	).statements(stmts);
+	// A ref the checker never stamped (unreachable, or never read) has no scope to ask.
+	return err => {
+		for (const { ref, at } of refs)
+			if (ref.declScope instanceof T.Scope && !ref.declScope.lookupType(ref.name))
+				err(SEVERITY.ERROR, at)`Cannot find name '${ref.name}'`;
+	};
+}
+
 // A body: its scope is where its `var`s bind.
 export function checkBlock(stmts: Stmt[], scope: Scope, typeOf = typeOf1(MUTED), checkStmt: checkStmt = checkStmt1(MUTED)): Scope | undefined {
 	scope.varBoundary = true;

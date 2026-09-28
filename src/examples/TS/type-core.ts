@@ -862,7 +862,7 @@ function containsKind(t: Type, kind: Type['type']): boolean {
 }
 
 // The names an `extends` clause binds with `infer`, which its true branch reads.
-function inferNames(t: Type): string[] {
+export function inferNames(t: Type): string[] {
 	const names: string[] = [];
 	walkerB(undefined, undefined, searchOnce((x: Type, process: (x: Type) => boolean) => (x.type === 'infer' && names.push(x.name), process(x)))).type(t);
 	return names;
@@ -3296,6 +3296,9 @@ export class Scope {
 
 	// `false` on a program's scope: `strictNullChecks` off, so `null`/`undefined` belong to every type. Unset inherits; the root is strict.
 	nullChecks?: boolean;
+	// `true` reports a type name that names nothing (TS2304). Off by default: a file checked without its imports loaded names
+	// types it cannot see. Unset inherits.
+	unknownTypes?: boolean;
 
 	// Where TS's control-flow container stops (a function declaration, a class declaration's members): the enclosing flow's narrowings don't reach in.
 	flowBoundary = false;
@@ -3318,6 +3321,7 @@ export class Scope {
 	enclosingFunction(): Scope['functionKind']		{ return this.functionKind ?? this.parent?.enclosingFunction(); }
 	varScope(): Scope								{ return this.varBoundary || !this.parent ? this : this.parent.varScope(); }
 	strictNullChecks(): boolean						{ return this.nullChecks ?? this.parent?.strictNullChecks() ?? true; }
+	reportsUnknownTypes(): boolean					{ return this.unknownTypes ?? this.parent?.reportsUnknownTypes() ?? false; }
 
 	hitDepthLimit(fn: string): void					{ this.parent?.hitDepthLimit(fn); }
 	isQuiet(): boolean								{ return this.quiet || !!this.parent?.isQuiet(); }

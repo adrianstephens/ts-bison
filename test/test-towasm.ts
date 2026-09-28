@@ -19,6 +19,8 @@ v8.setFlagsFromString('--experimental-wasm-exnref');
 const parser = TS.make();
 // Built once, reused across every `compile()` call below -- same lib declarations either way.
 const libScope = makeLibScope(LIB_AST);
+// Every snippet is a whole program, so a type name it cannot see is its own mistake.
+const programScope = () => Object.assign(new T.Scope(libScope), { unknownTypes: true });
 
 const b = new Uint8Array(1024);
 const f = new Float32Array(b.buffer);
@@ -39,13 +41,13 @@ for (let i = 0; i < f.length; i++) {
 // accepts/rejects a program, independent of whatever backend.ts backend gaps its shape might otherwise hit.
 function typeErrors(src: string): string[] {
 	const program		= parser.parse(src);
-	const diagnostics	= TStypeCheck(program, new T.Scope(libScope));
+	const diagnostics	= TStypeCheck(program, programScope());
 	return diagnostics.filter(d => d.severity === SEVERITY.ERROR).map(d => `  ${d.pos.line}:${d.pos.col} - ${d.message}`);
 }
 
 async function compile(src: string) {
 	const program		= parser.parse(src);
-	const diagnostics	= TStypeCheck(program, new T.Scope(libScope));
+	const diagnostics	= TStypeCheck(program, programScope());
 	const errors		= diagnostics.filter(d => d.severity === SEVERITY.ERROR);
 	if (errors.length)
 		throw new Error('type errors:\n' + errors.map(d => `  ${d.pos.line}:${d.pos.col} - ${d.message}`).join('\n'));
@@ -71,7 +73,7 @@ async function compileMulti(files: Record<string, string>, entry: string) {
 		const loader		= new ModuleLoader(dir, {});
 		const entrySrc		= await fs.readFile(path.join(dir, entry + '.ts'), 'utf8');
 		const program		= parser.parse(entrySrc);
-		const diagnostics	= await TStypeCheckAsync(program, loader, new T.Scope(libScope));
+		const diagnostics	= await TStypeCheckAsync(program, loader, programScope());
 		const errors		= diagnostics.filter(d => d.severity === SEVERITY.ERROR);
 		if (errors.length)
 			throw new Error('type errors:\n' + errors.map(d => `  ${d.pos.line}:${d.pos.col} - ${d.message}`).join('\n'));
@@ -1941,6 +1943,17 @@ async function main() {
 				declare const m: Mod;
 				const bad: number = m.name;`)
 				.some(x => /not assignable to type 'number'/.test(x)), true);
+		check('an unknown type name is reported', typeErrors(`declare const d: { x: Missing<number> };`).some(x => /Cannot find name 'Missing'/.test(x)), true);
+		check('an unknown name behind a namespace is reported', typeErrors(`namespace NS { export type A = number; } declare const b: NS.B;`).some(x => /Cannot find name 'NS.B'/.test(x)), true);
+		check('names a type binds itself are not unknown',
+			typeErrors(`class C<T> { m<U>(t: T, u: U): [T, U] { return [t, u]; } }
+				type F = <V>(v: V) => V;
+				type K<O> = { [P in keyof O]: O[P] };
+				type E<X> = X extends (infer I)[] ? I : never;
+				interface G { <W>(w: W): W; h<Y>(y: Y): Y }
+				const id = <Z,>(z: Z): Z => z;`).length, 0);
+		check('unknown type names are not reported unless asked',
+			TStypeCheck(parser.parse(`declare const d: Missing;`), new T.Scope(libScope)).filter(d => d.severity === SEVERITY.ERROR).length, 0);
 		// `typeof`-narrowing a path containing a LITERAL index. `pathKey` stopped at the first `index`
 		// node and returned undefined, so `a[0].k` had no narrowing key at all and the guard did nothing.
 		check('narrowing reaches a literal-indexed path',
@@ -3351,9 +3364,9 @@ async function main() {
 		export function f(): void { return 5; }
 	`), /void/);
 
-	await checkThrows('an unresolvable explicit return type still throws (not silently void)', () => compile(`
+	await checkThrows('an unresolvable explicit return type is reported (not silently void)', () => compile(`
 		export function f(): NotARealType { return 1; }
-	`), /tsw/);
+	`), /Cannot find name 'NotARealType'/);
 
 	{
 		// a genuine TS type error should be caught by `TStypeCheck` up front, before `TStoWasm` ever runs
@@ -4989,11 +5002,11 @@ async function main() {
 			main: `
 				import * as JS from './jsp';
 				import * as Common from './common';
-				function prop(m: Common.Member<JS.Expr<Node>>): number { return m.property.length; }
-				function mk(object: JS.Expr<Node>, property: string, optional?: boolean): JS.Member<Node> { return { type: 'member', object, property, optional }; }
+				function prop(m: Common.Member<JS.Expr<number>>): number { return m.property.length; }
+				function mk(object: JS.Expr<number>, property: string, optional?: boolean): JS.Member<number> { return { type: 'member', object, property, optional }; }
 				export function sameNameShapes(): number {
 					const lit: JS.Lit = { type: 'literal', value: 7 };
-					const c: Common.Member<JS.Expr<Node>> = { type: 'member', object: lit, property: 'abc' };
+					const c: Common.Member<JS.Expr<number>> = { type: 'member', object: lit, property: 'abc' };
 					const first = prop(c);
 					const m = mk(lit, 'pq', true);
 					return first + prop(m) * 10 + (m.optional ? 100 : 0);
@@ -6359,7 +6372,7 @@ async function main() {
 				for (const [name, src] of Object.entries(files))
 					await fs.writeFile(path.join(dir, name + '.ts'), src);
 				const program = parser.parse(files.main);
-				await TStypeCheckAsync(program, new SlowLoader(dir, {}), new T.Scope(libScope));
+				await TStypeCheckAsync(program, new SlowLoader(dir, {}), programScope());
 				const x = (program.body[2] as any).declaration.declarations[0].init.params[0].typeAnnotation;
 				check('an export * inside an import cycle binds whatever order its modules load in', x && T.typeKey(x), 'number');
 			} finally {
@@ -8302,7 +8315,7 @@ async function main() {
 				return g(p.x);
 			}
 		`);
-		const diagnostics = TStypeCheck(program, new T.Scope(libScope));
+		const diagnostics = TStypeCheck(program, programScope());
 		assert(!diagnostics.some(d => d.severity === SEVERITY.ERROR), 'unexpected type errors');
 		const mod = TStoWasm(program);
 		const { types, groupSizes } = mod.types!;

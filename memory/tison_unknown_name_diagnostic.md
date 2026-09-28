@@ -1,10 +1,25 @@
 ---
 name: tison-unknown-name-diagnostic
-description: TS2304 "Cannot find name" is NOT reported by the checker (an unbound read is silently `any`); what reporting it exposed in the corpus, by cause, and what is already fixed
+description: TS2304 "Cannot find name" -- VALUE names are NOT reported (silently `any`); TYPE names are, behind the `Scope.unknownTypes` option (on in tsw and test-towasm, off in the corpus); what each exposed
 metadata:
   type: project
-  modified: 2026-09-26
+  modified: 2026-09-27
 ---
+
+## Type names: optional, landed 2026-09-27
+
+`Scope.unknownTypes = true` (inherited, like `nullChecks`; root default off) reports a type ref naming nothing where it
+was written. `unknownTypeNames` (checker.ts) COLLECTS the entry program's refs before checking -- checking writes
+contextual param types and inferred returns onto the AST, whose refs (a lib signature's `U`) are not source -- and
+judges them after, against each ref's `declScope`. Names a type binds itself (type params, mapped key, `infer`) are
+tracked during the walk. Only the ENTRY program is judged, not imported modules. On in `tsw.ts` and test-towasm's
+`programScope()`; off for the corpus harness, which checks each `@filename` part in isolation.
+Forced on for the corpus it adds +693 on tsc-clean files: multi-file/import isolation (`JSX.*`, `React.*`,
+`im_private_*`, `create<T>()` over an import), mislabelled tests (errorsInGenericTypeReference.ts), and
+**`unique symbol` (26): the checker has no model of it** -- the parser emits a ref named `unique symbol` that nothing
+resolves; the fix is a real type node, not skipping the name. Probe: `assistant/unknown-types-probe.ts '<src>'`.
+
+## Value names (below): still not reported
 
 The checker's `case 'identifier'` returns `scope.value(name) ?? T.ANY` and reports nothing, so every unbound name is a
 silent `any`. That hid the `var` block-scoping bug (`c7f9f2e`). Reporting it is a few lines in that case:
