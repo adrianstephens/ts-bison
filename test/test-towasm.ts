@@ -1935,6 +1935,12 @@ async function main() {
 				declare const m: Mod;
 				const bad: number = m.name;`)
 				.some(x => /not assignable to type 'number'/.test(x)), true);
+		// An undeclared name anywhere in the check type reads as an unbound parameter and defers it: the lib lacked `ArrayBufferLike`.
+		check('Extract distributes over a member typed by a lib alias',
+			typeErrors(`type Mod = Extract<{ kind: "mod"; name: string; data: ArrayBufferLike } | { kind: "other"; n: number }, { kind: "mod" }>;
+				declare const m: Mod;
+				const bad: number = m.name;`)
+				.some(x => /not assignable to type 'number'/.test(x)), true);
 		// `typeof`-narrowing a path containing a LITERAL index. `pathKey` stopped at the first `index`
 		// node and returned undefined, so `a[0].k` had no narrowing key at all and the guard did nothing.
 		check('narrowing reaches a literal-indexed path',

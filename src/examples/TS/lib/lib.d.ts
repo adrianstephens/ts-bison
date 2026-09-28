@@ -460,6 +460,8 @@ interface ReadonlySet<T> {
 interface ArrayBuffer {
 //	byteLength: number;
 }
+// TS's is `ArrayBuffer | SharedArrayBuffer`; this lib has no SharedArrayBuffer.
+declare type ArrayBufferLike = ArrayBuffer;
 
 interface TypedArray<T extends number | bigint> {
 	readonly BYTES_PER_ELEMENT: number;
