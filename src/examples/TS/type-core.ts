@@ -847,12 +847,19 @@ export function constraintMap(typeParams: readonly TS.TypeParam[], unconstrained
 
 // TS's instantiation expression (`typeof C<A>`): every call/construct signature taking as many type parameters as `typeArgs` supplies,
 // instantiated with them; the rest of the value (its statics) unchanged.
+// TS's hasCorrectTypeArgumentArity: a generic signature taking `count` explicit type arguments, a defaulted parameter optional.
+export function typeArgArityFits(sig: TS.CallSig, count: number): boolean {
+	const params = sig.typeParams ?? [];
+	return params.length > 0 && count <= params.length && count >= params.filter(p => !p.default).length;
+}
+
+// TS's getInstantiatedSignatures: only the signatures the type arguments fit remain, each instantiated (a missing one at its default).
 function instantiateExpression(v: Type, typeArgs: Type[], scope: Scope): Type {
-	const inst = <S extends TS.CallSig>(sig: S): S => sig.typeParams?.length === typeArgs.length ? instantiateSig(sig, new Map(sig.typeParams.map((p, i) => [p.name, typeArgs[i]]))) : sig;
+	const inst = <S extends TS.CallSig>(sig: S): S => instantiateSig(sig, new Map(sig.typeParams!.map((p, i) => [p.name, typeArgs[i] ?? p.default!])));
 	const r = resolveOwn(v, scope);
 	return r.type === 'intersection' ? TS.IntersectionType(r.types.map(p => instantiateExpression(p, typeArgs, scope)))
-		: r.type === 'function' || r.type === 'constructor' ? inst(r)
-		: r.type === 'object' ? TS.ObjectType(r.members.map(m => m.type === 'call' || m.type === 'construct' ? inst(m) : m))
+		: r.type === 'function' || r.type === 'constructor' ? typeArgArityFits(r, typeArgs.length) ? inst(r) : r
+		: r.type === 'object' ? TS.ObjectType(r.members.flatMap<TS.TypeMember>(m => m.type !== 'call' && m.type !== 'construct' ? [m] : typeArgArityFits(m, typeArgs.length) ? [inst(m)] : []))
 		: r;
 }
 
@@ -2303,6 +2310,19 @@ function instantiateInContextOf(src: TS.CallSig, typeParams: TS.TypeParam[], dst
 		rest: src.rest && { ...src.rest, typeAnnotation: sub(src.rest.typeAnnotation) }, returnType: sub(src.returnType) };
 }
 
+
+// Two parameter types that are both a callback -- one non-generic call signature with no type predicate -- and equally nullable:
+// their signatures, which relate by TS's callback rule instead of the parameter's bivariance.
+function callbackPair(s: Type, d: Type, scope: Scope, dstScope: Scope): [TS.FunctionType, TS.FunctionType] | undefined {
+	const callback = (t: Type, sc: Scope) => {
+		const f = resolve(sc, nonNullable(t, sc));
+		return f.type === 'function' && !f.typeParams?.length && f.returnType?.type !== 'predicate' ? f : undefined;
+	};
+	const nullable = (t: Type, sc: Scope) => nonNullable(t, sc) !== t;
+	const sf = callback(s, scope), df = callback(d, dstScope);
+	return sf && df && nullable(s, scope) === nullable(d, dstScope) ? [sf, df] : undefined;
+}
+
 export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope = scope, strict = false, depth = 10, precise = false): boolean {
 	// As TS's variadic tuple relation: the target's fixed elements before and after its rest match the source's from each end,
 	// and every source position between them (a source rest included) matches the rest's element.
@@ -2332,6 +2352,14 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 		const r = related(src, dst, depth);
 		inProgress.delete(key);
 		return r;
+	};
+	// TS's callback mode: a source parameter's callback `s` accepts the target's `d` if each of `s`'s parameters is one of `d`'s
+	// (one way, not bivariantly) and `d` returns what `s` does.
+	const callbackRelated = (s: TS.FunctionType, d: TS.FunctionType, depth: number): boolean => {
+		const own = (f: TS.CallSig) => f.params.filter(p => p.key !== 'this');
+		const sp = own(s), dp = own(d);
+		return sp.every((p, i) => !p.typeAnnotation || !dp[i]?.typeAnnotation || recurse(p.typeAnnotation, dp[i].typeAnnotation!, depth - 1))
+			&& (!s.returnType || !d.returnType || isRef(s.returnType, 'void') || recurse(d.returnType, s.returnType, depth - 1));
 	};
 	const related = (src: Type, dst: Type, depth: number): boolean => {
 		if (depth < 0) {
@@ -2499,11 +2527,14 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 			const fn = src.typeParams?.length ? instantiateInContextOf(src, src.typeParams, dst, scope, dstScope) : src;
 			// Parameters are BIVARIANT, TS's method-parameter rule and its weakest: each pair need only relate one way,
 			// but a `(h: Handler) => ...` is no `(value: number) => ...` callback either way.
+			// A CALLBACK pair relates one way only, the target's callback to the source's (TS's strict callback rule), which is what
+			// makes `then(onfulfilled: (value: T) => ...)` covariant in `T`.
 			const own = (f: TS.CallSig) => f.params.filter(p => p.key !== 'this');
 			const srcParams = own(fn), dstParams = own(dst);
 			if (srcParams.some((p, i) => {
 				const s = p.typeAnnotation, d = dstParams[i]?.typeAnnotation;
-				return s && d && !recurse(s, d, depth - 1) && !recurse(d, s, depth - 1);
+				const callbacks = s && d && callbackPair(s, d, scope, dstScope);
+				return s && d && (callbacks ? !callbackRelated(...callbacks, depth - 1) : !recurse(s, d, depth - 1) && !recurse(d, s, depth - 1));
 			}))
 				return false;
 			if (!dst.returnType || !fn.returnType)
@@ -2938,9 +2969,12 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 	let pooled: Map<string, Type[]> | undefined;
 	// Flipped at each callback parameter position: what a type parameter learns there is a contravariant candidate.
 	let contra = contraStart;
+	// Bindings made so far: whether an alternative drew an inference from the argument (see the union case).
+	let inferences = 0;
 	return recurse(paramT, argT, startDepth);
 
 	function found(name: string, t: Type, reversed = false) {
+		inferences++;
 		if (pooled)
 			pooled.set(name, [...pooled.get(name) ?? [], t]);
 		else if (out instanceof Inference)
@@ -3174,10 +3208,13 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 			// drill into K's position instead -- so non-bare alternatives are tried first; bare ones only fill in what's still unbound.
 			const isBare = (t: Type) => t.type === 'ref' && !t.typeArgs && tparams.has(t.name);
 			const concrete = paramT.types.filter(t => !isBare(t));
+			const before = inferences;
 			for (const t of concrete)
 				recurse(t, argT, depth - 1);
 			const bare = paramT.types.filter(isBare);
-			if (bare.length) {
+			// TS's inferToMultipleTypes: an argument a concrete alternative drew an inference from is not the bare one's too --
+			// `Promise<void>` against `TResult1 | PromiseLike<TResult1>` is `TResult1 = void`, not also `Promise<void>`.
+			if (bare.length && (a.type === 'union' || inferences === before)) {
 				// As TS's `inferFromMatchingTypes`, a bare alternative stands for what the concrete ones do not already account for,
 				// identically or by a literal's base: `T | Primitive` against `NC | 13 | '12'` infers `T = NC`.
 				const keys		= new Set(concrete.flatMap(c => unionMembers(c, scope)).map(c => typeKey(resolveOwn(c, scope))));

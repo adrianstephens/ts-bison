@@ -14,8 +14,13 @@ history of a specific row). This file is live state: **rewrite it wholesale, do 
 
 Commits `51684da`..: TS2304 behind `Scope.unknownNames` (on in tsw/test-towasm), `import()`/`import.meta`/`globalThis` modelled,
 isAssignable coinductive for ref pairs, TS inference priority (above, Queued 2). Survey 312/403, top row still `Uint8Array` (55).
-**Open:** (1) generic VARIANCE -- `Promise<string | number>` is assignable to `Promise<string>` (same-name args fail, then the
-structural check passes through bivariant method params); TS measures each type parameter's variance with marker types. (2)
+DONE (2026-09-28): `Promise<string | number>` no longer passes as `Promise<string>` -- the root was TS's STRICT CALLBACK rule
+missing (`callbackPair`/`callbackRelated`: a callback parameter relates one way, its own parameters contravariantly), not
+variance. Variance MEASUREMENT (marker types) was built and dropped: 900+ depth exhaustions per measurement and `Map`'s `V`
+measured invariant. Exposed and fixed with it: union-target inference (a single source a concrete alternative drew an
+inference from does not reach the bare one, so `.then(() => step())` is `TResult1 = void`) and explicit type arguments
+filtering overloads / instantiation-expression signatures by arity (`typeArgArityFits`).
+**Open:** (2)
 `test-ts-parser` DIES on `dwg/src/readers.ts` ("Invalid string length" from `typeKey` in `resolveAliasBody`, escaping the
 per-file catch) -- pre-existing at `bc160d4`; every run checks only the first ~98 files. (3) tison's runtime `Promise` is no
 `PromiseLike` (no chaining). (4) `Promise<number>.then(async z => 2)` exhausts isAssignable's depth budget without a cycle.

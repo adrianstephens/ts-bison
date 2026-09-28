@@ -2360,7 +2360,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					if (calls.length === 1) {
 						sig = calls[0];
 					} else if (calls.length > 1) {
-						overloads = calls;		// resolved below, once argument types are known
+						// Resolved below, once argument types are known; explicit type arguments first rule out the arities they do not fit.
+						overloads = typeArgs ? calls.filter(c => T.typeArgArityFits(c, typeArgs.length)) : calls;
 					} else if (!construct && (constructs.length > 0 || parts.some(p => p.type === 'constructor'))) {
 						if (err)
 							err(SEVERITY.ERROR, pos)`Type '${show().type(calleeT)}' is not callable without 'new' in '${show().expression(e)}'`;
@@ -2562,7 +2563,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				if (fnPart)
 					return { type: fnPart.type, ...instantiate(fnPart, [], typeArgs, scope, pos, undefined, undefined, err) };
 				if (calleeT.type === 'object') {
-					const calls = calleeT.members.filter(m => m.type === 'call' || m.type === 'construct');
+					// Only the signatures the type arguments fit (TS's getInstantiatedSignatures).
+					const calls = calleeT.members.filter(m => m.type === 'call' || m.type === 'construct').filter(m => T.typeArgArityFits(m, typeArgs.length));
 					if (calls.length)
 						return TS.ObjectType(calls.map(m => TS.TypeMember(m.type, instantiate(m, [], typeArgs, scope, pos, undefined, undefined, err))));
 				}
