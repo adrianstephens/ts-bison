@@ -9242,6 +9242,11 @@ async function main() {
 		check('flatMap: an empty source gives an empty result', r.emptySource(), 0);
 	}
 
+	// `flat()`'s element distributes over a union element, as TS's `FlatArray` does: `(number | number[])[]` flattens to `number[]`.
+	check('flat: a union element flattens to its members',
+		typeErrors(`declare const xs: (number | number[])[]; const f: number[] = xs.flat(); const g: string[] = xs.flat();`).map(e => /to type '(\w+)\[\]'/.exec(e)?.[1]).join(),
+		'string');
+
 	{
 		// `'k' in u` on a UNION is a TYPE test, not a property lookup -- it is how TypeScript narrows a
 		// union whose members carry no literal discriminant, and each member is its own nominal struct, so

@@ -81,11 +81,6 @@ function arrayMethod(elem: Type, prop: string): Type | undefined {
 		);
 	}
 
-	// Real `.flat()` is a recursive conditional type keyed off an explicit depth argument; only the common argument-less (depth-1) case is
-	// modeled -- unwrap one level of nesting when `elem` is itself an array. An unmodeled explicit depth falls back to the methods below.
-	if (prop === 'flat' && elem.type === 'array')
-		return { type: 'function', params: [], rest: { key: 'args', typeAnnotation: { type: 'array', element: NUMBER } }, returnType: { type: 'array', element: elem.element } };
-
 	// TS's own three overloads, exactly: no seed (the accumulator is the element type), a seed of the element type, a seed of U.
 	// Freshly-named per call, same reasoning as `map`'s own `U` above.
 	if (prop === 'reduce' || prop === 'reduceRight') {
@@ -138,7 +133,7 @@ function arrayMethodReturn(elem: Type, prop: string): Type | undefined {
 			:	prop === 'indexOf' || prop === 'lastIndexOf' || prop === 'findIndex' ? TS.RangeType('number', -1, 0x7fffffff, true)
 			:	prop === 'includes' || prop === 'some' ? BOOLEAN
 			:	prop === 'join' ? STRING
-			:	prop === 'slice' || prop === 'concat' || prop === 'reverse' || prop === 'flat' ? { type: 'array', element: elem } as Type
+			:	prop === 'slice' || prop === 'concat' || prop === 'reverse' ? { type: 'array', element: elem } as Type
 			:	undefined;
 }
 
