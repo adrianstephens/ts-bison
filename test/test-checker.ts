@@ -295,6 +295,27 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a return hint its constraint rejects leaves a predicate to infer', "interface Sig { params: number[] } type M = ({ type: 'call' } & Sig) | { type: 'prop'; key: string }; declare const ms: M[]; const c: Sig[] = ms.filter((m): m is Extract<M, { type: 'call' }> => m.type === 'call'); const f: Sig | undefined = ms.find((m): m is Extract<M, { type: 'call' }> => m.type === 'call');", []],
 	['keyof includes a computed enum key', "enum G { A = 0, H = 10 } interface P { [G.H]: { b: 1 }; x: 2 } declare const k: keyof P; const x: 'x' = k; const y: G.H | 'x' = k;", ["is not assignable to type '\"x\"'"]],
 	['a mapped type indexed by a union of keys instantiates per key', "interface EV { MC: { a: 1 }; MU: { a: 2 } } interface S<T, D> { d: D; t?: T } type U = { [T in keyof EV]: S<T, EV[T]> }[keyof EV]; declare const g: U; if (g.t === 'MC') { const d: { a: 1 } = g.d; }", []],
+	['an inline conditional over a type parameter distributes', "interface B<T> { g(): T extends string ? 's' : 'n'; } declare const b: B<string | number>; const f: 's' | 'n' = b.g(); const g: 's' = b.g();", ["is not assignable to type '\"s\"'"]],
+	// A recursive alias over an abstract parameter must stay deferred: taken as concrete, it unrolled until memory ran out.
+	['a recursive conditional over an abstract parameter stays deferred', `
+		type UnionToIntersection<U> = (U extends any ? (x: U) => void : never) extends (x: infer I) => void ? I : never;
+		type Invert<T> = { [K in keyof T as T[K] & PropertyKey]: K };
+		type OPTABLE = { [k: string]: string | OPTABLE };
+		type FlattenOps<T> = T[keyof T] extends string ? Invert<T> : UnionToIntersection<{ [K in keyof T]: FlattenOps<T[K]> }[keyof T]>;
+		class TableBuilder<T extends object> {
+			constructor(private root: T) {}
+			flatten<S extends OPTABLE>(page: number, obj: S): TableBuilder<T & FlattenOps<S>> {
+				for (const [byte, mnemonic] of Object.entries(obj)) {
+					if (typeof mnemonic !== 'string')
+						this.flatten(page, mnemonic);
+					else
+						(this.root as any)[mnemonic] = (page << 8) + Number(byte);
+				}
+				return this as never;
+			}
+			build(): T { return this.root; }
+		}
+		const OP = new TableBuilder({}).flatten(0x00, { NONE: { '0x00': 'unreachable', '0x01': 'nop' }, MEM: { '0x28': 'i32.load' } }).build();`, []],
 ];
 
 (async () => {

@@ -117,7 +117,7 @@ export type Type =
 	| { type: 'keyof'; argument: Type }
 	| { type: 'typeof'; name: string; source?: string; typeArgs?: Type[]; declScope?: unknown }
 	| { type: 'indexed_access'; object: Type; index: Type }
-	| { type: 'conditional'; checkType: Type; extendsType: Type; trueType: Type; falseType: Type }
+	| { type: 'conditional'; checkType: Type; extendsType: Type; trueType: Type; falseType: Type; distribute?: (member: Type) => Type }	// `distribute`: this node with one member of its instantiated union check type
 	| { type: 'infer'; name: string; constraint?: Type }
 	| { type: 'predicate'; paramName: string; assertedType?: Type; asserts?: boolean }
 	| { type: 'import'; source: string; name?: string; typeArgs?: Type[] };

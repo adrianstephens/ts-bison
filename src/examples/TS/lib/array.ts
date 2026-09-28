@@ -35,9 +35,6 @@ export class ArrayBase {
 	constructor() {}
 }
 
-// One level of TS's `FlatArray`. An alias, so it distributes over a union element (`(A | A[])[]` flattens to `A[]`).
-export type FlatElement<T> = T extends readonly (infer U)[] ? U : T;
-
 export class Array<T> extends ArrayBase {
 	[i: number]: T;
 
@@ -299,8 +296,8 @@ export class Array<T> extends ArrayBase {
 	}
 	// One level, TS's default depth: an element that is itself an array contributes its elements. The element type is
 	// what TS's `FlatArray<T[], 1>` reduces to. `flat(depth)` beyond 1 is not declared, so the checker rejects it.
-	flat(): FlatElement<T>[] {
-		const out: FlatElement<T>[] = [];
+	flat(): (T extends readonly (infer U)[] ? U : T)[] {
+		const out: (T extends readonly (infer U)[] ? U : T)[] = [];
 		for (let i = 0; i < this.length; i++) {
 			const el: T = this[i];
 			if (Array.isArray(el)) {

@@ -798,6 +798,15 @@ export function substituteType(t: Type, map: Map<string, Type>): Type {
 				}
 				// A rebuilt union or intersection is reduced as TS reduces an instantiated one: `T & U` at `{}` and `any` is `any`.
 				const r = process(x);
+				// A conditional over a naked type parameter DISTRIBUTES over the union it is instantiated with, each arm seeing its
+				// member in the branches too -- only the pre-substitution node can produce that, so it is kept for `resolve`.
+				if (x.type === 'conditional' && r.type === 'conditional') {
+					const orig = x, check = x.checkType;
+					const arm = check.type === 'ref' && !check.typeArgs && map.has(check.name) ? (m: Type) => substituteType(orig, new Map([...map, [check.name, m]]))
+						: orig.distribute ? (m: Type) => substituteType(orig.distribute!(m), map)
+						: undefined;
+					return arm ? { ...r, distribute: arm } : r;
+				}
 				return r.type === 'union' || r.type === 'intersection' ? reduceInstantiated(r) : r;
 			}),
 			// An interface/class method's own generic signature (`Array<T>.map<U>`) is a `TypeMember` node
@@ -850,6 +859,13 @@ export function baseSignature<S extends TS.CallSig>(sig: S, unconstrained: Type 
 // Whether a node of `kind` occurs anywhere in `t`.
 function containsKind(t: Type, kind: Type['type']): boolean {
 	return walkerB(undefined, undefined, searchOnce((x: Type, process: (x: Type) => boolean) => x.type === kind || process(x))).type(t);
+}
+
+// The names an `extends` clause binds with `infer`, which its true branch reads.
+function inferNames(t: Type): string[] {
+	const names: string[] = [];
+	walkerB(undefined, undefined, searchOnce((x: Type, process: (x: Type) => boolean) => (x.type === 'infer' && names.push(x.name), process(x)))).type(t);
+	return names;
 }
 
 // Replaces a `this` type node with `thisType`, the concrete class ref codegen needs up front. A walk rebuilds every node, so a type
@@ -945,18 +961,24 @@ function isAbstract(t: Type, scope: Scope): boolean {
 // ref; a conditional's decidability also depends on one buried in an object member or a type argument
 // (`{type: T}`, `Node<T>`). Exported for `instantiate`, which uses it to tell a real inference result
 // from one that is still carrying an OUTER call's unsolved parameters.
-export function mentionsAbstract(t: Type, scope: Scope, depth = 4): boolean {
-	if (depth < 0)
-		return false;
-	if (isAbstract(t, scope))
-		return true;
+export function mentionsAbstract(t: Type, scope: Scope, bound: ReadonlySet<string> = new Set()): boolean {
+	const within	= (x: Type, names: readonly string[]) => mentionsAbstract(x, scope, names.length ? new Set([...bound, ...names]) : bound);
+	const any		= (xs: (Type | undefined)[], names: readonly string[] = []) => xs.some(x => !!x && within(x, names));
+	const sig		= (s: TS.CallSig) => any([...s.params.map(p => p.typeAnnotation), s.rest?.typeAnnotation, s.returnType], s.typeParams?.map(p => p.name) ?? []);
 	switch (t.type) {
-		case 'union': case 'intersection':	return t.types.some(m => mentionsAbstract(m, scope, depth - 1));
-		case 'array':						return mentionsAbstract(t.element, scope, depth - 1);
-		case 'tuple':						return t.elements.some(e => { const el = tupleElementType(e); return !!el && mentionsAbstract(el, scope, depth - 1); });
-		case 'ref':							return (t.typeArgs ?? []).some(a => mentionsAbstract(a, scope, depth - 1));
-		case 'object':						return t.members.some(m => (m.type === 'property' || m.type === 'index') && mentionsAbstract(m.typeAnnotation, scope, depth - 1));
-		default:							return false;
+		case 'ref':				return !t.typeArgs && bound.has(t.name) ? false : isAbstract(t, scope) || any(t.typeArgs ?? []);
+		case 'union':
+		case 'intersection':	return any(t.types);
+		case 'array':			return any([t.element]);
+		case 'tuple':			return any(t.elements.map(e => e.type === 'spread' ? e.argument : tupleElementType(e)));
+		case 'indexed_access':	return any([t.object, t.index]);
+		case 'keyof':			return any([t.argument]);
+		case 'mapped':			return any([t.constraint]) || any([t.nameType, t.valueType], [t.keyName]);
+		case 'conditional':		return any([t.checkType, t.extendsType]) || any([t.trueType, t.falseType], inferNames(t.extendsType));
+		case 'function':
+		case 'constructor':		return sig(t);
+		case 'object':			return t.members.some(m => m.type === 'property' || m.type === 'index' ? within(m.typeAnnotation, []) : sig(m));
+		default:				return false;
 	}
 }
 
@@ -1427,6 +1449,13 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 			case 'conditional': {
 				// Only once `checkType` is concrete -- real TS also defers a conditional type until its naked check type is instantiated.
 				const check = resolve(scope, t.checkType, depth - 1);
+				// Distributed only once concrete: over an unbound parameter TS defers, and deciding per member against an abstract
+				// `extends` (`Extract<INode, {type: T}>`) would match everything.
+				if (t.distribute && !isAny(check) && !mentionsAbstract(t.checkType, scope) && !mentionsAbstract(t.extendsType, scope)) {
+					const members = unionMembers(check, scope);
+					if (members.length !== 1)
+						return members.length ? combineTypes(members.map(m => resolve(scope, t.distribute!(m), depth - 1, stopAtRef))) : NEVER;
+				}
 				// An INDEXED ACCESS carries no identity worth keeping raw, and raw it matches nothing: a mapped type over a
 				// tuple instantiates `ElemValue<[Box<number>, ':'][0]>`, which must see `Box<number>`.
 				const checkType = oneStepIndexed(t.checkType, scope);
@@ -1496,30 +1525,8 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 							return resolveAliasBody(ns, entry, [], () => entry.type, stopAtRef, t);
 						if (!t.typeArgs)
 							return resolveAliasBody(ns, entry, [], () => entry.defaultSubstitution ??= substituteType(entry.type, typeArgMap(tparams, undefined)), stopAtRef, t);
-						const args		= [...typeArgMap(tparams, t.typeArgs).values()];
-						const subst		= (as: Type[]) => resolveAliasBody(ns, entry, as, () => substituteType(entry.type, new Map(tparams.map((p, i) => [p.name, as[i]]))), stopAtRef, t);
-						// A conditional alias whose CHECK TYPE is a naked type parameter DISTRIBUTES over a
-						// union argument: `Extract<A | B, U>` is `(A extends U ? A : never) | (B extends U ?
-						// B : never)`. Tested as a whole instead, the union isn't assignable to the `extends`
-						// operand at all, so `Extract`/`Exclude` silently collapsed -- and a member read off
-						// one came back `any`. Distributing HERE, not at the conditional itself, because each
-						// arm must see the MEMBER substituted for `T` in its branches too, and by the time a
-						// conditional node exists that substitution has already happened.
-						const check = entry.type.type === 'conditional' ? entry.type.checkType : undefined;
-						const naked = check?.type === 'ref' && !check.typeArgs ? tparams.findIndex(p => p.name === check.name) : -1;
-						// ...but only once every argument is CONCRETE. An unbound type parameter anywhere
-						// leaves the conditional undecidable, and real TS defers it rather than guessing:
-						// distributing `realRoot<T>` over `T`'s own constraint invents a union the call site
-						// never had, and deciding `Extract<INode, {type: T}>` per member against an abstract
-						// `T` matches everything. Both were real false positives.
-						if (naked >= 0 && !args.some(a => mentionsAbstract(a, ns))) {
-							const members = unionMembers(args[naked], ns);
-							if (!members.length)
-								return NEVER;	// `Extract<never, X>` is `never`
-							if (members.length > 1)
-								return combineTypes(members.map(m => subst(args.map((a, i) => i === naked ? m : a))));
-						}
-						return subst(args);
+						const args = [...typeArgMap(tparams, t.typeArgs).values()];
+						return resolveAliasBody(ns, entry, args, () => substituteType(entry.type, new Map(tparams.map((p, i) => [p.name, args[i]]))), stopAtRef, t);
 					}
 				}
 				break;
