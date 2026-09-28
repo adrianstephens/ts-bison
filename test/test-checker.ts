@@ -291,6 +291,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a homomorphic mapped parameter infers by reversing it', "declare function s<T>(i: { [K in keyof T]: () => T[K] }): T; const r: string = s({ c: () => 1 }); declare function k<C extends string>(i: { [K in C]: number }): C; const q: number = k({ c: 1, d: 2 }); declare function f<T>(o: T, p: Partial<T>): T; const o = { a: 5, b: 7 }; const w: string = f(o, { b: 9 });", ["is not assignable to type 'string'", NOT_ASSIGNABLE('"c" | "d"', 'number'), "is not assignable to type 'string'"]],
 	['a type-parameter parameter gives its constraint as context', "interface AF<A> { o?: A } declare function mk<A extends string>(): AF<A>; declare function cm<const C extends { e?: AF<'k'> }>(c: C): C; cm({ e: mk() }); declare function cn<C extends { e?: AF<'k'> }>(c: C): C; cn({ e: mk() });", []],
 	['an inference its constraint does not admit fails the argument', 'declare function g<T extends { a: string }>(t: T): T; g({ a: 1 });', ["Argument of type '{"]],
+	['a long conditional chain resolves past the depth budget', "type D<T> = T extends 0 ? 'a' : T extends 1 ? 'b' : T extends 2 ? 'c' : T extends 3 ? 'd' : T extends 4 ? 'e' : T extends 5 ? 'f' : T extends 6 ? 'g' : T extends 7 ? 'h' : T extends 8 ? 'i' : T extends 9 ? 'j' : T extends 10 ? 'k' : T extends 11 ? 'l' : never; declare const x: D<11>; const y: 1 = x; const z: 'l' = x;", [NOT_ASSIGNABLE('"l"', '1')]],
 ];
 
 (async () => {

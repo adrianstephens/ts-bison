@@ -1424,8 +1424,10 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 						// Not the already-resolved `check` -- resolving would eagerly expand a named type, losing the identity
 						// `matchInfer`'s `ref`-typeArgs case needs to match `Promise<infer R>`. Gets its own fresh budget, not `resolve`'s `depth`.
 						const r = matchInfer(t.extendsType, checkType, scope, bindings);
+						// A taken branch IS the conditional's result, so it spends no depth: a long `A ? X : B ? Y : ...` chain bailed to
+						// `any`, and a bail leaves every enclosing resolution uncached, so each repeat re-evaluated it (ReadType ran for hours).
 						if (r !== undefined)
-							return resolve(scope, r ? substituteType(t.trueType, bindings) : t.falseType, depth - 1, stopAtRef);
+							return resolve(scope, r ? substituteType(t.trueType, bindings) : t.falseType, depth, stopAtRef);
 					} else {
 						// Stricter than `isAssignable`: real TS's `extends` says a bare `number` does NOT extend a narrower literal union, unlike ordinary assignability.
 						// `undefined` propagates `isLiteralOnly`'s "can't safely decide" -- caller must stay opaque, not guess.
@@ -1434,7 +1436,7 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 						// `t.checkType`, not the already-resolved `check` -- same reasoning as the `infer` branch above: eagerly resolving loses
 						// the ref identity `isAssignable`'s same-name fast path needs to confirm "does this class extend itself" cheaply.
 						if (lit !== undefined)
-							return resolve(scope, lit || !isAssignable(checkType, extendsType, scope) ? t.falseType : t.trueType, depth - 1, stopAtRef);
+							return resolve(scope, lit || !isAssignable(checkType, extendsType, scope) ? t.falseType : t.trueType, depth, stopAtRef);
 					}
 				} else if (!containsKind(t.extendsType, 'infer')) {
 					// `checkType` is a genuinely abstract, unbound type param -- any real instantiation picks exactly one branch, never a
