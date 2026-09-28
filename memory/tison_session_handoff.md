@@ -10,7 +10,17 @@ metadata:
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest: HEAD `ed4944c` (2026-09-27, late)
+## Latest (2026-09-28)
+
+Commits `51684da`..: TS2304 behind `Scope.unknownNames` (on in tsw/test-towasm), `import()`/`import.meta`/`globalThis` modelled,
+isAssignable coinductive for ref pairs, TS inference priority (above, Queued 2). Survey 312/403, top row still `Uint8Array` (55).
+**Open:** (1) generic VARIANCE -- `Promise<string | number>` is assignable to `Promise<string>` (same-name args fail, then the
+structural check passes through bivariant method params); TS measures each type parameter's variance with marker types. (2)
+`test-ts-parser` DIES on `dwg/src/readers.ts` ("Invalid string length" from `typeKey` in `resolveAliasBody`, escaping the
+per-file catch) -- pre-existing at `bc160d4`; every run checks only the first ~98 files. (3) tison's runtime `Promise` is no
+`PromiseLike` (no chaining). (4) `Promise<number>.then(async z => 2)` exhausts isAssignable's depth budget without a cycle.
+
+## Before: HEAD `ed4944c` (2026-09-27, late)
 
 Survey at `bc160d4` (clean baseline): 312/403, top row `closure parameter 'a'` (59, backend.ts + wasm-codegen.ts).
 That was a REGRESSION from `f2b24e9`, bisected: the lib lacked `ArrayBufferLike`, `isAbstract` reads an undeclared
@@ -122,10 +132,12 @@ automatically, and SATURATING (`trunc_sat`) is fine (user, 2026-09-25: the point
    structural match of declared types, not value inference (which reads `u8` as `number`). Then: an assignment's value is
    contextually typed by the target's DECLARED type (TS never narrows a target); +2 corpus "false positives" are TRUE errors
    tsc reports too -- excessPropertyCheckWithUnions.ts has no `.errors.txt` in the checkout, so the corpus calls it tsc-clean.
-   **Open, the user's call:** TS's inference PRIORITY (a callback's return outranks the destination) needs `settleFromReturn`
-   deleted, which breaks the towasm test "an arrow's inferred return yields to its caller's context": codegen builds
-   `rule(x => ({ type: 'h', s }))` as the shape the checker infers, not the `F | H` its caller reads -- flow-directed literal
-   layout, which the user deferred. DONE: a namespace qualifying a call builds no object (`395543b`); a union of generic
+   **DONE 2026-09-28 (user chose it): TS's inference PRIORITY.** `settleFromReturn` is deleted: a callback's return outranks
+   the destination, which only fills a parameter nothing else spoke for (`Inference.inferred`'s fallback). Codegen keeps the
+   caller's layout by FLOW instead: `callTypeArgs` instantiates a generic call with the destination's type argument where the
+   checker's is an ANONYMOUS object shape, the destination is struct shapes (`isStructShapes`: no `any`/index signature/
+   scalar -- widening into a `Record` made `stampPos<T>` a `Map` and regressed 135 survey decls), and every argument still
+   fits (`argsFit`). Tried and dropped as unneeded: building the literal from a stamped flow slot (`flowOwner`). DONE: a namespace qualifying a call builds no object (`395543b`); a union of generic
    instances meets the union it is passed as (`04f1229`, fixed by `f198436`: a value member pairs ONLY with its own
    declaration's instantiation, and a NON-class generic is sketched by `layoutArgs` as `openKey` keys it -- a class keeps its
    args' layouts, `ensureClass` collapses them only for a method-less class). The Generator blocker those rows then hit

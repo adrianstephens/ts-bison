@@ -7946,7 +7946,21 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		match(decl.returnType, inst.returnType);
 		return new Map(typeParams.map(p => [p.name, found.get(p.name) ?? p.default ?? p.constraint ?? T.ANY]));
 	}
-	function callTypeArgs(decl: JS.CallSig<Type>, checked: CheckedCall | undefined, ctx: FunctionContext, explicit: boolean, expected?: Expected): Map<string, Type> {
+	// Every non-nullish member an object shape with no index signature: a type held as structs (not `any`, a `Map`, a scalar).
+	function isStructShapes(t: Type, scope: Scope): boolean {
+		const n = T.nonNullable(t, scope);
+		const shapes = T.objectShapes(n, scope);
+		return shapes.length > 0 && shapes.length === T.unionMembers(n, scope).length && shapes.every(s => !indexSignatureValueType(s.objT));
+	}
+	// Whether each argument still fits its parameter under `map`: what lets codegen instantiate a call with other type arguments than the checker's.
+	function argsFit(decl: JS.CallSig<Type>, map: Map<string, Type>, args: Expr[], scope: Scope): boolean {
+		const restEl = decl.rest?.typeAnnotation && T.arrayLikeElement(T.resolve(scope, T.substituteType(decl.rest.typeAnnotation, map)));
+		return args.every((a, i) => {
+			const param = i < decl.params.length ? decl.params[i].typeAnnotation && T.substituteType(decl.params[i].typeAnnotation!, map) : restEl;
+			return a.type === 'spread' || !param || T.isAssignable(checkerTypeOf(a, scope), param, scope);
+		});
+	}
+	function callTypeArgs(decl: JS.CallSig<Type>, checked: CheckedCall | undefined, ctx: FunctionContext, explicit: boolean, args: Expr[], expected?: Expected): Map<string, Type> {
 		const typeParams	= decl.typeParams!;
 		if (!checked)
 			throw `internal: a call of a generic has no resolution`;
@@ -7962,6 +7976,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			for (const [name, t] of map) {
 				const wanted = context.get(name);
 				if (wanted && (T.isRef(wanted, 'number') || T.isRef(wanted, 'bigint')) && T.machineOf(t, scope) && T.isAssignable(t, wanted, scope))
+					map.set(name, wanted);
+				// An anonymous shape inferred from a literal has no layout worth keeping: the call builds its result as the struct shapes it lands in.
+				else if (wanted && T.nonNullable(t, scope).type === 'object' && isStructShapes(wanted, scope) && T.isAssignable(t, wanted, scope) && argsFit(decl, new Map([...map, [name, wanted]]), args, scope))
 					map.set(name, wanted);
 			}
 		}
@@ -7986,7 +8003,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			throw `internal: codegen's own call of generic '${name}' has no node to resolve`;
 		const typeParams	= decl.typeParams!;
 		const args			= call.arguments;
-		const map			= callTypeArgs(decl, callOf(call, ctx.scope), ctx, !!call.typeArgs, expected);
+		const map			= callTypeArgs(decl, callOf(call, ctx.scope), ctx, !!call.typeArgs, args, expected);
 		// A class instance filling a structural parameter specializes the instantiation further, as it does a plain function.
 		const substituted	= decl.params.map(p => p.typeAnnotation ? { ...p, typeAnnotation: T.substituteType(p.typeAnnotation, map) } : p);
 		const structural	= decl.body && structuralParams(substituted, args, ctx);
@@ -9358,7 +9375,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// substituted (from `ensureClass`), so only `U` remains; a `MethodMember` isn't a `walk` root node, so signature pieces go through `T.substituteType` individually
 		// (as checker.ts's `instantiate` does) and the body through `substituteTypeParams` (a plain `Statement[]`, which `walk` does accept directly).
 		if (decl.typeParams?.length) {
-			const map = callTypeArgs(decl, resolvedCall(owner, name, call, callerCtx), callerCtx, !!typeArgsOf(call), callerCtx.callContext);
+			const map = callTypeArgs(decl, resolvedCall(owner, name, call, callerCtx), callerCtx, !!typeArgsOf(call), Array.isArray(call) ? call : call.arguments, callerCtx.callContext);
 			key		= genericKey(key, decl.typeParams, map, global);
 			decl	= {
 				...decl,

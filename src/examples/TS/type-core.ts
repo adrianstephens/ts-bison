@@ -2872,7 +2872,6 @@ export class Inference {
 		inferTypeArgs(returnType, expected, this.names, m, this.scope, this.declScope);
 		m.forEach((t, name) => this.fromReturn.has(name) || this.fromReturn.set(name, stampScope(t, this.scope)));
 	}
-	fix(name: string, t: Type)	{ this.fixed.set(name, t); }
 	fromCandidates(name: string): Type | undefined {
 		const fixed = this.fixed.get(name);
 		if (fixed)
@@ -2898,7 +2897,6 @@ export class Inference {
 		const co = this.co.get(name), contra = this.contra.get(name);
 		return co ? combineTypes(co) : contra && intersectTypes(contra);
 	}
-	returnHint(name: string): Type | undefined	{ return this.fromReturn.get(name); }
 	current(): Map<string, Type> {
 		const map = new Map<string, Type>();
 		for (const name of this.names.keys()) {
