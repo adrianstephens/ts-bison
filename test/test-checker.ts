@@ -293,6 +293,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['an inference its constraint does not admit fails the argument', 'declare function g<T extends { a: string }>(t: T): T; g({ a: 1 });', ["Argument of type '{"]],
 	['a long conditional chain resolves past the depth budget', "type D<T> = T extends 0 ? 'a' : T extends 1 ? 'b' : T extends 2 ? 'c' : T extends 3 ? 'd' : T extends 4 ? 'e' : T extends 5 ? 'f' : T extends 6 ? 'g' : T extends 7 ? 'h' : T extends 8 ? 'i' : T extends 9 ? 'j' : T extends 10 ? 'k' : T extends 11 ? 'l' : never; declare const x: D<11>; const y: 1 = x; const z: 'l' = x;", [NOT_ASSIGNABLE('"l"', '1')]],
 	['a return hint its constraint rejects leaves a predicate to infer', "interface Sig { params: number[] } type M = ({ type: 'call' } & Sig) | { type: 'prop'; key: string }; declare const ms: M[]; const c: Sig[] = ms.filter((m): m is Extract<M, { type: 'call' }> => m.type === 'call'); const f: Sig | undefined = ms.find((m): m is Extract<M, { type: 'call' }> => m.type === 'call');", []],
+	['keyof includes a computed enum key', "enum G { A = 0, H = 10 } interface P { [G.H]: { b: 1 }; x: 2 } declare const k: keyof P; const x: 'x' = k; const y: G.H | 'x' = k;", ["is not assignable to type '\"x\"'"]],
 ];
 
 (async () => {

@@ -1395,21 +1395,30 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 					return resolve(scope, combineTypes(arg.members.map(m => m.paramType)), depth - 1, stopAtRef);
 				// Paired with `indexed_access` above, resolves the common `(typeof Round)[keyof typeof Round]` const-object-as-enum idiom end to end.
 
-				const objectKeyNames = (t: Type, scope: Scope, depth: number): string[] | undefined => {
+				// A computed key's type is its expression's: `[G.H]` is `typeof G.H`, the enum member.
+				const keyType = (key: JS.Key<Type>): Type | undefined => {
+					if (typeof key === 'string')
+						return Literal(key);
+					const e = key.computed, path = e.type === 'identifier' || e.type === 'member' ? pathKey(e) : undefined;
+					return e.type === 'literal' && (typeof e.value === 'string' || typeof e.value === 'number') ? Literal(e.value) : path ? { type: 'typeof', name: path } : undefined;
+				};
+				const objectKeys = (t: Type, scope: Scope, depth: number): Type[] | undefined => {
 					if (depth >= 0) {
 						if (t.type === 'object')
-							return t.members.map(m => (m.type === 'property' || m.type === 'method') && typeof m.key === 'string' ? m.key : undefined).filter(m => m !== undefined);
+							return t.members.flatMap(m => (m.type === 'property' || m.type === 'method') ? keyType(m.key) ?? [] : []);
 						if (t.type === 'intersection' || t.type === 'union') {
-							const parts = t.types.map(p => objectKeyNames(resolve(scope, p, depth - 1), scope, depth - 1));
-							if (parts.every(p => !!p))
-								return t.type === 'intersection' ? [...new Set(parts.flat())] : parts[0].filter(k => parts.every(p => p.includes(k)));
+							const parts = t.types.map(p => objectKeys(resolve(scope, p, depth - 1), scope, depth - 1));
+							if (parts.every(p => !!p)) {
+								const keyed = parts.map(p => new Map(p.map(k => [typeKey(k), k])));
+								return t.type === 'intersection' ? [...new Map(keyed.flatMap(m => [...m])).values()] : [...keyed[0]].filter(([k]) => keyed.every(m => m.has(k))).map(([, v]) => v);
+							}
 						}
 					}
 					return undefined;
 				};
-				const keys = objectKeyNames(arg, scope, depth - 1);
+				const keys = objectKeys(arg, scope, depth - 1);
 				if (keys)
-					return resolve(scope, combineTypes(keys.map(k => Literal(k))), depth - 1, stopAtRef);
+					return resolve(scope, combineTypes(keys), depth - 1, stopAtRef);
 				break;
 			}
 			case 'conditional': {
