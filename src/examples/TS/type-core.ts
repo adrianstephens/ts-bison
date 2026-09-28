@@ -3296,9 +3296,9 @@ export class Scope {
 
 	// `false` on a program's scope: `strictNullChecks` off, so `null`/`undefined` belong to every type. Unset inherits; the root is strict.
 	nullChecks?: boolean;
-	// `true` reports a type name that names nothing (TS2304). Off by default: a file checked without its imports loaded names
-	// types it cannot see. Unset inherits.
-	unknownTypes?: boolean;
+	// `true` reports a name that names nothing (TS2304), value or type. Off by default: a file checked without its imports loaded
+	// names things it cannot see. Unset inherits.
+	unknownNames?: boolean;
 
 	// Where TS's control-flow container stops (a function declaration, a class declaration's members): the enclosing flow's narrowings don't reach in.
 	flowBoundary = false;
@@ -3321,7 +3321,7 @@ export class Scope {
 	enclosingFunction(): Scope['functionKind']		{ return this.functionKind ?? this.parent?.enclosingFunction(); }
 	varScope(): Scope								{ return this.varBoundary || !this.parent ? this : this.parent.varScope(); }
 	strictNullChecks(): boolean						{ return this.nullChecks ?? this.parent?.strictNullChecks() ?? true; }
-	reportsUnknownTypes(): boolean					{ return this.unknownTypes ?? this.parent?.reportsUnknownTypes() ?? false; }
+	reportsUnknownNames(): boolean					{ return this.unknownNames ?? this.parent?.reportsUnknownNames() ?? false; }
 
 	hitDepthLimit(fn: string): void					{ this.parent?.hitDepthLimit(fn); }
 	isQuiet(): boolean								{ return this.quiet || !!this.parent?.isQuiet(); }

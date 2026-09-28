@@ -638,9 +638,9 @@ function checkEntry(ast: Module<Stmt>, scope: Scope, global: Scope, diagnostics:
 	// The expressions a statement holds report through the same `err` as the statement itself, top level included.
 	const err = makeDiagnostic(d => diagnostics.push(d));
 	markAbsenceTests(ast.body);
-	const unknownTypes = scope.reportsUnknownTypes() ? unknownTypeNames(ast.body) : undefined;
+	const unknownNames = scope.reportsUnknownNames() ? unknownTypeNames(ast.body) : undefined;
 	checkBlock(ast.body, scope, typeOf1(err), checkStmt1(err));
-	unknownTypes?.(err);
+	unknownNames?.(err);
 	pushDepthExhaustionGap(depthExhaustion, diagnostics);
 	ast.scope = scope;
 }

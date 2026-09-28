@@ -1,14 +1,14 @@
 ---
 name: tison-unknown-name-diagnostic
-description: TS2304 "Cannot find name" -- VALUE names are NOT reported (silently `any`); TYPE names are, behind the `Scope.unknownTypes` option (on in tsw and test-towasm, off in the corpus); what each exposed
+description: TS2304 "Cannot find name" is reported for types AND values behind `Scope.unknownNames` (on in tsw and test-towasm, off in the corpus harness); what forcing it on for the corpus still exposes, by cause
 metadata:
   type: project
   modified: 2026-09-27
 ---
 
-## Type names: optional, landed 2026-09-27
+## Optional, landed 2026-09-27 (types `51684da`, values after)
 
-`Scope.unknownTypes = true` (inherited, like `nullChecks`; root default off) reports a type ref naming nothing where it
+`Scope.unknownNames = true` (inherited, like `nullChecks`; root default off) reports a type ref naming nothing where it
 was written. `unknownTypeNames` (checker.ts) COLLECTS the entry program's refs before checking -- checking writes
 contextual param types and inferred returns onto the AST, whose refs (a lib signature's `U`) are not source -- and
 judges them after, against each ref's `declScope`. Names a type binds itself (type params, mapped key, `infer`) are
@@ -17,9 +17,13 @@ tracked during the walk. Only the ENTRY program is judged, not imported modules.
 Forced on for the corpus it adds +693 on tsc-clean files: multi-file/import isolation (`JSX.*`, `React.*`,
 `im_private_*`, `create<T>()` over an import), mislabelled tests (errorsInGenericTypeReference.ts), and
 **`unique symbol` (26): the checker has no model of it** -- the parser emits a ref named `unique symbol` that nothing
-resolves; the fix is a real type node, not skipping the name. Probe: `assistant/unknown-types-probe.ts '<src>'`.
+resolves; the fix is a real type node, not skipping the name. Probe: `assistant/unknown-names-probe.ts '<src>'`.
+VALUES: `case 'identifier'` reports when `scope.value` misses and the flag is on. A named function expression's own
+name is now bound (lazily) in its body. Forced on for the corpus (REBUILD `dist/` on both sides of the toggle -- the
+harness runs `dist/`), types+values are +1246 on tsc-clean files; `import` (219) and `globalThis` (13) lead the value
+side and still wait on the user. The 2026-09-26 cause list below is otherwise still the map.
 
-## Value names (below): still not reported
+## Value names: the 2026-09-26 analysis (flag did not exist yet)
 
 The checker's `case 'identifier'` returns `scope.value(name) ?? T.ANY` and reports nothing, so every unbound name is a
 silent `any`. That hid the `var` block-scoping bug (`c7f9f2e`). Reporting it is a few lines in that case:

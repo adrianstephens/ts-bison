@@ -1935,7 +1935,12 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 			case 'identifier':	{
 				// A name destructured from a union is its source path, read in the CURRENT (narrowed) scope.
 				const src = scope.source(e.name);
-				return src ? recurse(src) : scope.value(e.name) ?? T.ANY;
+				if (src)
+					return recurse(src);
+				const t = scope.value(e.name);
+				if (!t && err && scope.reportsUnknownNames())
+					err(SEVERITY.ERROR, pos)`Cannot find name '${e.name}'`;
+				return t ?? T.ANY;
 			}
 
 			case 'array': {
@@ -2118,9 +2123,14 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 			}
 
 			case 'function': {
-				const csig = applyContextualParams(e.params, expected, scope);
-				checkFunctionBody(e, e.body, ownThis(new Scope(scope)), hasMod(e, 'async'), hasMod(e, 'generator'), hasMod(e, 'generator'), err, shapedHint(csig?.returnType, scope), stamp);
-				return TS.FunctionType({ ...T.FixSig(e, T.ANY, e.returnType), origin: e });
+				const csig	= applyContextualParams(e.params, expected, scope);
+				const self	= () => TS.FunctionType({ ...T.FixSig(e, T.ANY, e.returnType), origin: e });
+				const inner	= ownThis(new Scope(scope));
+				// Lazy: a recursive read while the return is still being inferred sees it as `any`, as TS does.
+				if (e.name)
+					inner.addLazyValue(e.name, self);
+				checkFunctionBody(e, e.body, inner, hasMod(e, 'async'), hasMod(e, 'generator'), hasMod(e, 'generator'), err, shapedHint(csig?.returnType, scope), stamp);
+				return self();
 			}
 			case 'arrow': {
 				const csig = applyContextualParams(e.params, expected, scope);

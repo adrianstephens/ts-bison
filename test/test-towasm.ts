@@ -20,7 +20,7 @@ const parser = TS.make();
 // Built once, reused across every `compile()` call below -- same lib declarations either way.
 const libScope = makeLibScope(LIB_AST);
 // Every snippet is a whole program, so a type name it cannot see is its own mistake.
-const programScope = () => Object.assign(new T.Scope(libScope), { unknownTypes: true });
+const programScope = () => Object.assign(new T.Scope(libScope), { unknownNames: true });
 
 const b = new Uint8Array(1024);
 const f = new Float32Array(b.buffer);
@@ -1952,8 +1952,13 @@ async function main() {
 				type E<X> = X extends (infer I)[] ? I : never;
 				interface G { <W>(w: W): W; h<Y>(y: Y): Y }
 				const id = <Z,>(z: Z): Z => z;`).length, 0);
-		check('unknown type names are not reported unless asked',
-			TStypeCheck(parser.parse(`declare const d: Missing;`), new T.Scope(libScope)).filter(d => d.severity === SEVERITY.ERROR).length, 0);
+		check('an unknown value name is reported once, loop included',
+			typeErrors(`let s = 0; for (let i = 0; i < 3; i++) s += missing; const t = other;`).map(x => x.replace(/^.* - /, '')).join('|'),
+			"ERR: Cannot find name 'missing'|ERR: Cannot find name 'other'");
+		check("a named function expression's name is bound in its body",
+			typeErrors(`const f = function fact(n: number): number { return n <= 1 ? 1 : n * fact(n - 1); };`).length, 0);
+		check('unknown names are not reported unless asked',
+			TStypeCheck(parser.parse(`declare const d: Missing; const e = missing;`), new T.Scope(libScope)).filter(d => d.severity === SEVERITY.ERROR).length, 0);
 		// `typeof`-narrowing a path containing a LITERAL index. `pathKey` stopped at the first `index`
 		// node and returned undefined, so `a[0].k` had no narrowing key at all and the guard did nothing.
 		check('narrowing reaches a literal-indexed path',
