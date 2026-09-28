@@ -1748,10 +1748,12 @@ export function exportScope(body: Stmt[], parent: Scope, filename?: string, into
 // What the call's destination implies settles a parameter no argument spoke for -- before any callback's own return is heard,
 // since an unannotated callback returns whatever shape its body made (`Rule([...], $ => ({...}))` needs the array's element
 // type). A hint still naming the call's own placeholders only fills in if nothing else does.
+// A hint its constraint does not admit is no inference (TS's getInferredType), so it leaves the parameter open to a later callback.
 function settleFromReturn(inference: T.Inference, scope: Scope) {
-	for (const name of inference.names.keys()) {
-		const hint = inference.returnHint(name);
-		if (hint && !inference.fromCandidates(name) && !T.mentionsAbstract(hint, scope))
+	for (const [name, p] of inference.names) {
+		const hint			= inference.returnHint(name);
+		const constraint	= p.constraint && T.substituteType(p.constraint, inference.current());
+		if (hint && !inference.fromCandidates(name) && !T.mentionsAbstract(hint, scope) && (!constraint || T.isAssignable(hint, constraint, scope)))
 			inference.fix(name, hint);
 	}
 }
