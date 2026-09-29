@@ -292,8 +292,9 @@ export function typeofName(t: Type, scope?: Scope): string | undefined {
 		case 'function':
 		case 'constructor':			return 'function';
 		case 'array':
-		case 'tuple':
-		case 'object':				return 'object';
+		case 'tuple':				return 'object';
+		// `{}` holds any value but `null`/`undefined`, primitives too: it has no one `typeof`.
+		case 'object':				return r.members.length ? 'object' : undefined;
 		case 'intersection': {
 			// A part that makes the value a PRIMITIVE wins over the object-ish ones -- a branded
 			// `string & {brand}` is a string, and `typeof` reports it as one.

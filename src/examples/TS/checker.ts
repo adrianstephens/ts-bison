@@ -384,13 +384,16 @@ function lazyReturnType(sig: TS.CallSig, decl: { returnType?: Type }, scope: Sco
 // The scopes a class's member bodies are checked in: instance members see `this` as the instance and the class's type params, static ones the constructor.
 function classBodyScopes(c: TS.Class, scope: Scope, instance: Type, value: Type, superType?: Type): { inst: Scope; stat: Scope } {
 	// A generic class's instance scope is flagged (`Scope.isGenericTemplate`): its method bodies are one template shared by every instantiation.
-	const inst = new Scope(scope, !!c.typeParams?.length);
+	// A generic class's instantiation (`instanceOfClass`) has its type arguments substituted already: `this` is that instance, and no parameter is left to bind.
+	const instanceOf	= instanceOfClass(c);
+	const typeParams	= instanceOf ? [] : c.typeParams ?? [];
+	const inst			= new Scope(scope, !!typeParams.length);
 	// The polymorphic `this` type, so `return this` infers `this` and each call substitutes its receiver (TS's fluent `this`).
 	// Its class prefers the named entry: declaration merging can extend it beyond this declaration's shape.
-	inst.addValue('this', { type: 'this', of: c.name && scope.type(c.name) ? { type: 'ref', name: c.name } : instance });
+	inst.addValue('this', { type: 'this', of: instanceOf ?? (c.name && scope.type(c.name) ? TS.RefType(c.name, c.typeParams?.map(p => TS.RefType(p.name))) : instance) });
 	// `addTypeParam`, as `checkFunctionBody` registers its own: an unregistered `K` stays opaque to every member read through it.
-	for (const p of c.typeParams ?? [])
-		inst.addTypeParam(p.name, p.constraint ?? T.ANY);
+	for (const p of typeParams)
+		inst.addTypeParam(p.name, p.constraint ?? T.UNKNOWN);
 	// `typeof C` when named, as TS types it: the structural value holds this very member, so a static `return this` would make a cyclic type.
 	const stat = new Scope(scope);
 	stat.addValue('this', c.name && scope.value(c.name) ? { type: 'typeof', name: c.name } : value);
@@ -545,7 +548,11 @@ function classShapes(c: TS.Class, scope: Scope): { instance: Type; value: Type; 
 	const ctor: Type = ctorMembers.length > 1
 		? TS.ObjectType(ctorMembers.map(m => TS.TypeConstruct({ ...makeCtorSig(T.FixParams(m)), origin: m })))
 		: { type: 'constructor', ...makeCtorSig(ctorMembers.length ? T.FixParams(ctorMembers[0]) : {params: [], rest: c.superClass ? JS.Rest('args', TS.ArrayType(T.ANY)) : undefined}) };
-	const value		= staticMembers.length ? TS.IntersectionType([ctor, TS.ObjectType(staticMembers)]) : ctor;
+	// TS's mixin rule: a class extending a value typed by a type parameter (`base: T`) is also a `T`.
+	const baseValue	= c.superClass?.type === 'identifier' ? scope.value(c.superClass.name) : undefined;
+	const mixin		= baseValue && T.typeParamConstraint(baseValue, scope) ? [baseValue] : [];
+	const own		= staticMembers.length ? [ctor, TS.ObjectType(staticMembers)] : [ctor];
+	const value		= own.length + mixin.length > 1 ? TS.IntersectionType([...own, ...mixin]) : ctor;
 	T.stampScope(instance, scope);
 	T.stampScope(value, scope);
 
@@ -715,15 +722,40 @@ function typeofExclusion(e: Expr, sense: boolean): { operand: Expr; kind: string
 	return (e.operator === '===' || e.operator === '==') !== sense && t.type === 'unary' && t.operator === 'typeof' && kind !== undefined ? { operand: t.operand, kind } : undefined;
 }
 
+// TS's subtype reduction of an inferred return, where two object-like returns relate both ways (`{v: any}` and `{v: unknown}`): the first stands for both.
+function equivalentsOnce(types: Type[], scope: Scope): Type[] {
+	const objectLike = (t: Type) => ['object', 'intersection', 'array', 'tuple', 'function'].includes(T.resolveOwn(t, scope).type);
+	return types.filter((t, i) => !objectLike(t) || !types.slice(0, i).some(u => objectLike(u) && T.isAssignable(t, u, scope) && T.isAssignable(u, t, scope)));
+}
+
+// The type `typeof x === kind` proves: `object` includes `null` unless the value is known non-nullish.
+function kindType(kind: string, nullable: boolean): Type {
+	return kind === 'object' ? (nullable ? T.combineTypes([TS.RefType('object'), Literal(null)]) : TS.RefType('object')) : kind === 'function' ? TS.RefType('Function') : TS.RefType(kind);
+}
+
 // Every result `typeof` can give for a value of `m`: a non-primitive `object` may be a function. Undefined when unknown.
 function typeofNames(m: Type, scope: Scope): string[] | undefined {
 	const name = T.typeofName(m, scope);
 	return name ? [name] : T.isRef(T.resolveOwn(m, scope), 'object') ? ['object', 'function'] : undefined;
 }
 
-// What survives of member `m` once `typeof` is known to be among `kinds` (`inside`) or outside them: kept whole, dropped, or
-// -- an `object` split by 'function' -- refined to its `Function` part. Unknown members are kept.
+// What survives of `m` once `typeof` is among `kinds` (`inside`) or not: kept, dropped, or refined (`object` to its `Function` part,
+// `unknown`/`{}` to the kind's type). A type parameter follows its constraint where that decides, else is `T & kind`, as in TS.
 function narrowByTypeof(m: Type, kinds: Set<string>, inside: boolean, scope: Scope): boolean | Type {
+	const [kind]	= kinds;
+	const bound		= T.typeParamConstraint(m, scope);
+	if (bound) {
+		const members	= T.unionMembers(bound, scope);
+		const cs		= members.map(b => narrowByTypeof(b, kinds, inside, scope));
+		return cs.every(c => c === false) ? false
+			: !inside ? (kinds.has('undefined') && T.nonNullableParam(m, scope)) || true
+			: cs.every((c, i) => c === true && typeofNames(members[i], scope)) ? true
+			: T.combineTypes(T.unionMembers(kindType(kind, true), scope).map(k => TS.IntersectionType([m, k])));
+	}
+	const r = T.resolveOwn(m, scope);
+	const empty = r.type === 'object' && !r.members.length;
+	if (inside && kinds.size === 1 && (empty || T.isRef(r, 'unknown')))
+		return empty && kind === 'undefined' ? false : kindType(kind, !empty);
 	const names = typeofNames(m, scope);
 	const left = names?.filter(n => kinds.has(n) === inside);
 	return !names || left!.length === names.length ? true : !left!.length ? false : left!.includes('function') ? TS.RefType('Function') : true;
@@ -742,7 +774,7 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 	// `false` (exclude), or a `Type` (replace with a narrower version) -- the last splits a compound member (see `narrowByDiscriminant`).
 	function narrowValue(scope: Scope, name: string, keep: (m: Type) => boolean | Type, t = scope.value(name)): Scope {
 		const r = t && T.resolveOwn(t, scope);
-		if (!r || T.isAny(r))
+		if (!r || T.isRef(r, 'any'))
 			return scope;
 		if (r.type !== 'union') {
 			const k = keep(r);
@@ -832,7 +864,8 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 		// whole chain to `undefined`. Only the truthy branch knows it -- `!a?.b` holds for a nullish `a` as well.
 		if (sense && (test.type === 'member' || test.type === 'index' || test.type === 'call'))
 			scope = nonNullChainRoots(test, scope);
-		const truthy: (m: Type) => boolean = sense ? m => !T.isFalsy(m, scope) : m => !T.isTruthy(m, scope);
+		// A truthy `unknown` is `{}`, as TS narrows it: anything but `null`/`undefined`.
+		const truthy: (m: Type) => boolean | Type = sense ? m => T.isRef(m, 'unknown') ? TS.ObjectType([]) : T.nonNullableParam(m, scope) ?? !T.isFalsy(m, scope) : m => !T.isTruthy(m, scope);
 		const narrowKey = (target: Expr, keep: (m: Type) => boolean | Type, base = scope) => {
 			const key = T.pathKey(referenceOf(target));
 			return key ? narrowValue(base, key, keep, base.value(key) ?? typeOf(target, base, false)) : undefined;
@@ -983,6 +1016,11 @@ export function narrow(test: Expr, scope: Scope, sense: boolean): Scope {
 							const m = T.resolveOwn(raw, scope);
 								if (m.type === 'literal')
 									return (m.value === unit.value) === keepMatch;
+								// `unknown`/`{}` equal to a unit IS that unit, as TS narrows a supertype by equality.
+								if (keepMatch && (T.isRef(m, 'unknown') || (m.type === 'object' && !m.members.length))) {
+									const v = unit.value;
+									return typeof v === 'bigint' ? T.rangeToType({ base: 'bigint', min: v, max: v, integer: true }) : Literal(v);
+								}
 								// `boolean` has exactly two inhabitants -- real TS narrows it as `true | false`, so `x === false`
 								// narrows the other branch down to literal `true` instead of leaving `boolean` unsplit.
 								if (m.type === 'ref' && m.name === 'boolean' && typeof unit.value === 'boolean')
@@ -1220,6 +1258,8 @@ export const flowSlotOf = (e: Expr): FlowSlot | undefined => (e as { flowSlot?: 
 export const checkedTypeOf = (e: Expr): Type | undefined => (e as { checkedType?: Type }).checkedType;
 // The signature a call or `new` resolved to -- the chosen overload as declared -- and the type arguments it was instantiated with.
 export interface CheckedCall { sig: TS.CallSig; typeArgs?: Map<string, Type> }
+// A class declaration codegen copied for one instantiation of a generic class is stamped with that instance's type.
+export const instanceOfClass = (c: TS.Class): Type | undefined => (c as { instanceOf?: Type }).instanceOf;
 export const checkedCallOf = (e: Expr): CheckedCall | undefined => (e as { checkedCall?: CheckedCall }).checkedCall;
 
 // `??=`: the first real (unmuted) check wins, the same reasoning as `fn.scope ??=`. The slot's own scope travels with it,
@@ -1307,7 +1347,7 @@ function checkAssignable(src: Type, dst: Type, scope: Scope, pos: Location, dstS
 		return true;
 	const lax = T.isAssignable(src, dst, scope, dstScope, false);
 	// The same type, written the same way, is assignable to itself however opaque it is (`Record<K, M[K]>`).
-	if (lax && (src === dst || T.typeKey(src) === T.typeKey(dst)))
+	if (lax && (src === dst || T.typeId(src) === T.typeId(dst)))
 		return true;
 	if (lax)
 		err(SEVERITY.GAP, pos)`Assignability of '${show().type(src)}' to '${show().type(dst)}' could not be fully verified ('keyof'/conditional/'infer'/mapped types aren't evaluated)`;
@@ -2518,7 +2558,11 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					// DIAGNOSTICS below are `err`'s. The spread condition stays: a spread landing on a fixed parameter shifts
 					// the argument-to-parameter correspondence this relies on.
 					if (firstSpread < 0 || firstSpread >= params.length) {
-						argTs.forEach((t, i) => {
+						// An argument typed in a context still naming the callee's own unsolved parameters (`[]` against `U[]`) carries them:
+						// read at their solutions, as TS instantiates a contextual type. A name the call site binds itself is its own.
+						const leaked = inferred && new Map([...inferred].filter(([name]) => !scope.type(name)));
+						argTs.forEach((arg, i) => {
+							const t = arg && leaked?.size ? T.substituteType(arg, leaked) : arg;
 							const p = params[i];
 							if (t && p && p.typeAnnotation) {
 								if (!scope.isQuiet())
@@ -2609,10 +2653,10 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				if (e.operator === '!') {
 					const t = T.resolveOwn(argT, scope);
 					if (t.type === 'union') {
-						const parts = t.types.filter(x => !T.isNullish(x, scope));
+						const parts = t.types.filter(x => !T.isNullish(x, scope)).map(x => T.nonNullableParam(x, scope) ?? x);
 						return parts.length ? T.combineTypes(parts) : t;
 					}
-					return T.isNullish(t, scope) ? T.NEVER : t;
+					return T.nonNullableParam(t, scope) ?? (T.isNullish(t, scope) ? T.NEVER : t);
 				}
 				if (err && !T.isNumberLike(argT, scope))
 					err(SEVERITY.ERROR, pos)`Operand of '${e.operator}' must be numeric, got '${show().type(argT)}' in '${show().expression(e)}'`;
@@ -2637,8 +2681,9 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				// stripped because they defeat inference against a `C<...>`-shaped return without adding
 				// anything: an `undefined` right side doesn't need a contextual type, and the assignability
 				// check below still judges against the full declared `lt`.
-				// An assignment target is never narrowed: its context is what it may hold, not what it holds now.
-				const target = e.target.type === 'identifier' ? scope.declared(e.target.name) ?? lt : lt;
+				// An assignment target is never narrowed: its context is what it may hold, not what it holds now -- as WRITTEN, like a
+				// declaration's: resolved, `Promise<void>` is a shape, and inference against it reads its generic `then`'s own parameters.
+				const target = e.target.type === 'identifier' ? scope.declarator(e.target.name)?.typeAnnotation ?? scope.declared(e.target.name) ?? lt : lt;
 				const rt = recurse(e.value, e.target.type === 'array' || e.target.type === 'object' ? undefined : T.nonNullable(target, scope));
 				const compound = e.operator && !LOGICAL_OPS.has(e.operator) ? arithmetic(e.operator, before, rt, scope) : undefined;
 				// A compound assignment's value is what its slot then holds: a step's range for `+=`/`-=`, as `x = x + a`'s.
@@ -2919,7 +2964,7 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 	// (member access, `keyof`, assignability, ...) -- silently *tolerated*, not actually verified,
 	// until now.
 	for (const p of fn.typeParams ?? [])
-		inner.addTypeParam(p.name, p.constraint ?? T.ANY);
+		inner.addTypeParam(p.name, p.constraint ?? T.UNKNOWN);
 
 	for (const p of fn.params) {
 		const anno = p.typeAnnotation;
@@ -3040,7 +3085,7 @@ function checkFunctionBody(fn: TS.CallSig, body: JS.Stmt<any>[] | Expr | undefin
 			if (retDef.length && (retDef.length < returns.size || fallsOut)) {
 				retDef.push(T.UNDEFINED);
 			}
-			const returnType = retDef.length ? T.widenNullish(T.combineTypes(retDef), inner) : alwaysThrows(body[body.length - 1]) ? T.NEVER : T.VOID;
+			const returnType = retDef.length ? T.widenNullish(T.combineTypes(equivalentsOnce(retDef, inner)), inner) : alwaysThrows(body[body.length - 1]) ? T.NEVER : T.VOID;
 
 			if (!declaredReturn) {
 				written(fn, 'inferredReturn');
@@ -3469,7 +3514,7 @@ function sameFlow(base: Scope, a: Scope, b: Scope): boolean {
 	const names = new Set([...a.outerNarrowings(base), ...b.outerNarrowings(base)]);
 	return [...names].every(n => {
 		const x = a.value(n), y = b.value(n);
-		return x === y || (!!x && !!y && T.typeKey(x) === T.typeKey(y));
+		return x === y || (!!x && !!y && T.typeId(x) === T.typeId(y));
 	});
 }
 

@@ -1322,7 +1322,7 @@ function collectOpenShapes(
 		// A nullable slot holds its non-null part's values, and a readonly view is its container, physically.
 		const physical	= (x: Type): Type => (n => n.type === 'ref' && READONLY_ALIAS.has(n.name) ? { ...n, name: READONLY_ALIAS.get(n.name)! } : n)(T.nonNullable(x, scope));
 		const s			= resolvedShape(physical(slot), scope), v = resolvedShape(physical(value), scope);
-		if (T.typeKey(s) === T.typeKey(v))
+		if (T.typeId(s) === T.typeId(v))
 			return;
 		const se = T.arrayLikeElement(s), ve = T.arrayLikeElement(v);
 		if (se && ve) {
@@ -1366,7 +1366,7 @@ function collectOpenShapes(
 		// different struct, which must open the slot as before. An ARRAY-backed one is laid out over nothing -- `typeOf`'s own
 		// `arrayPartOf` branch erases it to the array, whose extras are expando slots -- so it opens the slot like any other class.
 		const overSlot = !T.isClassRef(physical(value), scope) && !arrayPartOf(v, scope)
-			&& T.flattenIntersection(T.resolveMembers(physical(value), scope), scope).some(p => p !== v && !T.isClassRef(p, scope) && T.typeKey(resolvedShape(p, scope)) === T.typeKey(s));
+			&& T.flattenIntersection(T.resolveMembers(physical(value), scope), scope).some(p => p !== v && !T.isClassRef(p, scope) && T.typeId(resolvedShape(p, scope)) === T.typeId(s));
 		// Only a value of a genuinely different LAYOUT widens: two types that share one are already interchangeable.
 		if (!overSlot && layoutSketch(s, scope) !== layoutSketch(v, scope) && T.isAssignable(v, s, scope))
 			openShapes.add(openKey(physical(slot), scope));
@@ -2106,6 +2106,10 @@ function hiddenFieldType(name: string): Type {
 function ownsLayout(t: Type, scope: Scope): boolean {
 	if (T.machineOf(t, scope))
 		return true;
+	// Only through a scalar part (a branded `number & {...}`): resolving a whole intersection distributes its unions, and a
+	// fluent builder's `B<T & F<T>>` doubles at every step.
+	if (t.type === 'intersection')
+		return t.types.some(p => ownsLayout(p, scope));
 	const r = T.resolve(scope, t);
 	return r.type === 'ref' && (r.name === 'number' || r.name === 'boolean' || r.name === 'any');
 }
@@ -2141,7 +2145,7 @@ function openKey(t: Type, scope: Scope): string {
 	for (let next = T.expandRefOnce(scope, part); next.type === 'ref' && part.type === 'ref' && next.name !== part.name; next = T.expandRefOnce(scope, part))
 		part = next;
 	const entry	= part.type === 'ref' && part.typeArgs?.length && !T.isClassRef(part, scope) ? T.ownScope(part, scope).lookupType(part.name) : undefined;
-	return part.type === 'ref' && entry?.typeParams?.length ? layoutKey(part.name.slice(part.name.lastIndexOf('.') + 1), layoutArgs(entry.typeParams, part.typeArgs, scope), scope) : T.typeKey(T.resolve(scope, part));
+	return part.type === 'ref' && entry?.typeParams?.length ? layoutKey(part.name.slice(part.name.lastIndexOf('.') + 1), layoutArgs(entry.typeParams, part.typeArgs, scope), scope) : T.typeId(T.resolve(scope, part));
 }
 
 // `t`'s non-nullish part resolved, an interface's `extends` intersection merged into the one object it describes.
@@ -2967,7 +2971,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				if (cls)
 					return cls.thisType;
 				// A NUMBER index signature (`ArrayLike<T>`) is met by arrays, strings, typed arrays and plain objects alike: no one layout.
-				if (resolved.members.some(m => m.type === 'index' && m.paramType.type === 'ref' && m.paramType.name === 'number'))
+				// Nor is `{}`, which holds any value but `null`/`undefined` (a truthy `unknown` narrows to it).
+				if (!resolved.members.length || resolved.members.some(m => m.type === 'index' && m.paramType.type === 'ref' && m.paramType.name === 'number'))
 					return W.REF_ANY;
 				if (onlyCalls(resolved.members)) {
 					const closure = callSignaturesWtype(resolved.members);
@@ -5414,7 +5419,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			const t = T.resolve(ctx.scope, ctx.narrowedTypeOf(target.object));
 			if (t.type === 'union') {
 				const owners = T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).flatMap(m => flattenOwners(m, ctx.scope) ?? [undefined]);
-				if (owners.length > 1 && owners.every(o => o && o.typeIndex !== -1)) {
+				// Only a member that has `prop` can serve it: a key none declares (an expando written through `as any`) is the dynamic path's.
+				if (owners.length > 1 && owners.every(o => o && o.typeIndex !== -1) && owners.some(o => o!.fieldIndex.has(prop) || !!o!.getterNames?.has(prop))) {
 					const info = ensureUnionFieldDispatch(owners as ClassInfo[], prop, T.lookupMember(T.nonNullable(t, ctx.scope), prop, ctx.scope));
 					return { wtype: write ? W.REF_ANY_NULLABLE : info.result, operands: [receiver(W.REF_ANY)], load: () => ctx.emit(I.call(info.funcIndex)), store: anyWrite };
 				}
@@ -8868,7 +8874,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return info;
 		// The twin will hold values of both, so its TS type becomes their field-wise union: sound for either, and it
 		// keeps every tag `matchObjectShape`'s discriminant tiebreak reads. No representable union, no merge.
-		const merged = T.typeKey(twin.thisTsType) === T.typeKey(info.thisTsType) ? twin.thisTsType : T.unionShapes(twin.thisTsType, info.thisTsType, global);
+		const merged = T.typeId(twin.thisTsType) === T.typeId(info.thisTsType) ? twin.thisTsType : T.unionShapes(twin.thisTsType, info.thisTsType, global);
 		if (!merged)
 			return info;
 		twin.anonymous &&= info.anonymous;
@@ -8973,14 +8979,18 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 							throw `class '${name}' needs ${decl.typeParams.length} explicit type argument(s)`;
 				}
 				decl = substituteClassTypeParam(decl, new Map(decl.typeParams.map((p, i) => [p.name, i < got ? typeArgs![i] : p.default!])));
-				// Re-checked, as `instantiateDecl` re-checks a generic function's instance: its bodies' stamped types must be this
-				// instantiation's, or a local initialised from `V[]` got the generic's erased `any[]` slot for a real `number[]`.
-				checkHoisted([decl], new Scope(moduleScopeOf(homeModule) ?? libGlobal));
 			}
 			// `thisTsType` must be a real reference to this class -- the ref itself carries the real name and type arguments, not the mangled composite cache key,
 			// or `this.length`/`this[i]` can't resolve (`T.lookupMember` silently falls back to `any`).
-			const home = moduleScopeOf(homeModule);
-			info = new ClassInfo(key, -1, decl, { ...TS.RefType(name, typeArgs), declScope: home ?? declScope });
+			const home			= moduleScopeOf(homeModule);
+			const thisTsType	= { ...TS.RefType(name, typeArgs), declScope: home ?? declScope };
+			// Re-checked, as `instantiateDecl` re-checks a generic function's instance: its bodies' stamped types must be this
+			// instantiation's, or a local initialised from `V[]` got the generic's erased `any[]` slot for a real `number[]`.
+			if (generic) {
+				Object.assign(decl, { instanceOf: thisTsType });
+				checkHoisted([decl], new Scope(home ?? libGlobal));
+			}
+			info = new ClassInfo(key, -1, decl, thisTsType);
 			info.declScope		= declScope;
 			info.homeModule		= homeModule;
 			info.instantiation	= generic;

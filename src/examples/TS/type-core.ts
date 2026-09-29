@@ -63,6 +63,45 @@ export const NUMERIC	= TS.UnionType([NUMBER, BIGINT]);
 
 export const tocode = printer({newline:'', indent:'', spaceAfterColon: false, spaceAfterComma: false, spaceAroundOps: false});
 export function typeKey(t: Type) { return tocode.type(t); }
+
+// A type's structural identity, linear in its DAG where `typeKey` prints the tree: a type naming a part twice at each of n steps
+// (`B<T & F<T>>`, chained) prints 2^n of it. A hash over what `typeKey` prints (scopes, origins, freshness aside), memoized per
+// node and retaining nothing: two independent 53-bit hashes, so equal ids are equal types for any key this checker makes.
+const UNPRINTED	= new Set(['declScope', 'origin', 'fresh', 'frozen']);
+const typeIds	= [new WeakMap<object, string>(), new WeakMap<object, string>()];
+const scopeIds	= new WeakMap<Scope, number>();
+let nextScopeId	= 0;
+// `scoped`: declaration scopes count too, each by identity -- equal ids then RESOLVE equally (`resolve`'s structural cache).
+export function typeId(t: Type, scoped = false): string {
+	const memo	= typeIds[+scoped];
+	const known	= memo.get(t);
+	if (known !== undefined)
+		return known;
+	const scopeId = (sc: Scope) => scopeIds.get(sc) ?? (scopeIds.set(sc, nextScopeId), nextScopeId++);
+	const part = (v: unknown): string => typeof v === 'bigint' ? `${v}n` : typeof v !== 'object' || v === null ? JSON.stringify(v) ?? 'u'
+		: Array.isArray(v) ? `[${v.map(part).join(',')}]`
+		: v instanceof Scope ? (scoped ? `$${scopeId(v)}` : '')
+		: typeof (v as { type?: unknown }).type === 'string' ? `#${typeId(v as Type, scoped)}`
+		: `{${fields(v).join(',')}}`;
+	const fields = (o: object) => Object.keys(o).filter(k => !(scoped && k === 'declScope' ? false : UNPRINTED.has(k)) && typeof (o as Record<string, unknown>)[k] !== 'function').sort()
+		.map(k => `${k}:${part((o as Record<string, unknown>)[k])}`);
+	const sig	= fields(t).join(';');
+	const id	= `${hash53(sig, 0)}.${hash53(sig, 0x9e3779b9)}`;
+	memo.set(t, id);
+	return id;
+}
+// cyrb53: a well-mixed 53-bit string hash.
+function hash53(str: string, seed: number): number {
+	let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;
+	for (let i = 0; i < str.length; i++) {
+		const ch = str.charCodeAt(i);
+		h1 = Math.imul(h1 ^ ch, 2654435761);
+		h2 = Math.imul(h2 ^ ch, 1597334677);
+	}
+	h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+	h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+	return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
 export function exprKey(e: Expr) { return tocode.expression(e); }
 
 // A stable key for narrowing simple property chains (`a.b.c`), sharing the Scope narrowings map with plain identifiers (dotted keys can never collide with real bindings)
@@ -485,7 +524,7 @@ export function combineTypes(types: Type[]): Type {
 	// `never` is a union's identity element: nothing inhabits it, and left in it makes the union unanswerable to every
 	// consumer asking "one owner or many". Same rule `unionMembers` applies when it flattens.
 	for (const t of flatParts(types, 'union').filter(t => !isRef(t, 'never'))) {
-		const key = typeKey(t);
+		const key = typeId(t);
 		const at = seen.get(key);
 		if (at === undefined) {
 			seen.set(key, unique.length);
@@ -882,6 +921,11 @@ export function baseSignature<S extends TS.CallSig>(sig: S, unconstrained: Type 
 	return sig.typeParams?.length ? instantiateSig(sig, constraintMap(sig.typeParams, unconstrained)) : sig;
 }
 
+// Whether `t` names any of `names` as a bare type reference.
+function mentionsNames(t: Type, names: ReadonlyMap<string, unknown>): boolean {
+	return walkerB(undefined, undefined, searchOnce((x: Type, process: (x: Type) => boolean) => (x.type === 'ref' && !x.typeArgs && names.has(x.name)) || process(x))).type(t);
+}
+
 // Whether a node of `kind` occurs anywhere in `t`.
 function containsKind(t: Type, kind: Type['type']): boolean {
 	return walkerB(undefined, undefined, searchOnce((x: Type, process: (x: Type) => boolean) => x.type === kind || process(x))).type(t);
@@ -981,6 +1025,42 @@ function isAbstract(t: Type, scope: Scope): boolean {
 		case 'indexed_access':	return isAbstract(t.object, scope) || isAbstract(t.index, scope);
 		default:				return false;
 	}
+}
+
+// A type parameter's constraint (`unknown` when it declares none); undefined for any other type.
+export function typeParamConstraint(t: Type, scope: Scope): Type | undefined {
+	if (t.type !== 'ref' || t.typeArgs)
+		return undefined;
+	const [ns, name] = declScopeOf(t, scope).qualified(t.name);
+	const entry = ns?.type(name);
+	return entry?.isTypeParam ? entry.type : undefined;
+}
+
+// TS's `NonNullable` of a type parameter whose constraint may be nullish (`T & {}`, which relates through that constraint); else undefined.
+export function nonNullableParam(t: Type, scope: Scope): Type | undefined {
+	const bound = typeParamConstraint(t, scope);
+	return bound && (isRef(bound, 'unknown') || unionMembers(bound, scope).some(m => isNullish(m, scope))) ? TS.IntersectionType([t, TS.ObjectType([])]) : undefined;
+}
+
+// A deferred conditional is one of its branches, the true one reading its check type as also its extends type (TS's
+// substitution types): `X extends T ? X : never` is an `X & T`.
+function deferredBranches(t: Extract<Type, { type: 'conditional' }>): Type {
+	const check = typeId(t.checkType), narrowed = TS.IntersectionType([t.checkType, t.extendsType]);
+	const trueType = walker(undefined, undefined, (x: Type, process: <T extends Type>(x: T) => T) => typeId(x) === check ? narrowed : process(x)).type(t.trueType) ?? t.trueType;
+	return combineTypes([trueType, t.falseType]);
+}
+
+// A mapped type's value at one key, as TS instantiates it: `T[K]` with both known IS that property's type at once (`Tbl["0"]`
+// is `"v128.load"`), never a node repeating all of `T` in every member -- nested, that grew past any string a key can hold.
+function valueAtKey(t: Extract<Type, { type: 'mapped' }>, key: Type, scope: Scope): Type {
+	const sub = substituteType(t.valueType, new Map([[t.keyName, key]]));
+	return walker(undefined, undefined, (x: Type, process: <T extends Type>(x: T) => T) =>
+		x.type === 'indexed_access' && !mentionsAbstract(x, scope) ? resolve(scope, x, undefined, true) : process(x)).type(sub) ?? sub;
+}
+
+// TS's permissive instantiation: every unbound type parameter in `t` read as `any`.
+function permissive(t: Type, scope: Scope): Type {
+	return walker(undefined, undefined, (x: Type, process: <T extends Type>(x: T) => T) => x.type === 'ref' && isAbstract(x, scope) ? ANY : process(x)).type(t) ?? t;
 }
 
 // Does `t` mention an unbound type parameter anywhere reachable? `isAbstract` only answers for a bare
@@ -1204,7 +1284,7 @@ const expanding = new WeakMap<object, Set<string>>();
 let aliasNesting = 0;
 const ALIAS_NESTING_LIMIT = 40;
 function resolveAliasBody(scope: Scope, alias: object, args: readonly Type[], body: () => Type, stopAtRef: boolean, ref: Type): Type {
-	const key	= args.map(a => typeKey(a)).join(',');
+	const key	= args.map(a => typeId(a)).join(',');
 	const open	= expanding.get(alias) ?? expanding.set(alias, new Set()).get(alias)!;
 	if (open.has(key)) {
 		scope.hitDepthLimit('Scope.resolve(circular alias)');
@@ -1226,11 +1306,17 @@ function resolveAliasBody(scope: Scope, alias: object, args: readonly Type[], bo
 	}
 }
 
+const STRUCTURALLY_CACHED = new Set<Type['type']>(['intersection', 'conditional', 'mapped', 'ref']);
 export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): Type {
 	const idx = stopAtRef ? 1 : 0;
 	const slot = scope.resolveCache?.get(t);
 	if (slot?.[idx] !== undefined)
 		return slot[idx];
+	// An expensive kind is also cached by STRUCTURE: substitution rebuilds equal types as new objects, which the identity cache misses.
+	const sid = STRUCTURALLY_CACHED.has(t.type) && (t.type !== 'ref' || t.typeArgs) ? typeId(t, true) : undefined;
+	const byId = sid !== undefined ? scope.resolveCacheById?.get(sid)?.[idx] : undefined;
+	if (byId !== undefined)
+		return byId;
 
 	if (scope.resolving?.has(t)) {
 		scope.hitDepthLimit('Scope.resolve(circular)');
@@ -1255,6 +1341,11 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 	const entry = (scope.resolveCache ??= new WeakMap).get(t) ?? [undefined, undefined];
 	entry[idx]	= result;
 	scope.resolveCache.set(t, entry);
+	if (sid !== undefined) {
+		const byIdEntry = (scope.resolveCacheById ??= new Map).get(sid) ?? [undefined, undefined];
+		byIdEntry[idx] = result;
+		scope.resolveCacheById.set(sid, byIdEntry);
+	}
 	return result;
 
 	function uncached(): Type {
@@ -1311,7 +1402,7 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 					// `T[K]` is what the value type actually reads, so `K` binds to the INDEX: `number` for
 					// an array (every position has the same element type), each position's own literal for
 					// a tuple.
-					const atKey = (k: Type) => resolve(scope, substituteType(t.valueType, new Map([[t.keyName, k]])), depth - 1, stopAtRef);
+					const atKey = (k: Type) => resolve(scope, valueAtKey(t, k, scope), depth - 1, stopAtRef);
 					if (src.type === 'array')
 						return TS.ArrayType(atKey(NUMBER), src.readonly);
 					if (src.type === 'tuple')
@@ -1342,14 +1433,14 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 								continue;
 							if (!isLiteral(named, 'string') && !isLiteral(named, 'number'))
 								return t;
-							entries.push(TS.TypeProperty(String(named.value), substituteType(t.valueType, new Map([[t.keyName, Literal(key)]])), modifiersFor(key)));
+							entries.push(TS.TypeProperty(String(named.value), valueAtKey(t, Literal(key), scope), modifiersFor(key)));
 						}
 						return resolve(scope, TS.ObjectType(entries), depth - 1, stopAtRef);
 					}
 
 					return resolve(scope, TS.ObjectType(keys.map(key => TS.TypeProperty(
 						key,
-						substituteType(t.valueType, new Map([[t.keyName, Literal(key)]])),
+						valueAtKey(t, Literal(key), scope),
 						modifiersFor(key)
 					))), depth - 1, stopAtRef);
 				}
@@ -1477,7 +1568,7 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 				const check = resolve(scope, t.checkType, depth - 1);
 				// Distributed only once concrete: over an unbound parameter TS defers, and deciding per member against an abstract
 				// `extends` (`Extract<INode, {type: T}>`) would match everything.
-				if (t.distribute && !isAny(check) && !mentionsAbstract(t.checkType, scope) && !mentionsAbstract(t.extendsType, scope)) {
+				if (t.distribute && !isAny(check) && !isAbstract(check, scope) && !(containsKind(t.extendsType, 'infer') && mentionsAbstract(t.checkType, scope))) {
 					const members = unionMembers(check, scope);
 					if (members.length !== 1)
 						return members.length ? combineTypes(members.map(m => resolve(scope, t.distribute!(m), depth - 1, stopAtRef))) : NEVER;
@@ -1502,13 +1593,21 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 						const lit = isPrimitive(check) ? isLiteralOnly(extendsType, scope) : false;
 						// `t.checkType`, not the already-resolved `check` -- same reasoning as the `infer` branch above: eagerly resolving loses
 						// the ref identity `isAssignable`'s same-name fast path needs to confirm "does this class extend itself" cheaply.
-						if (lit !== undefined)
-							return resolve(scope, lit || !isAssignable(checkType, extendsType, scope) ? t.falseType : t.trueType, depth, stopAtRef);
+						// Over types naming unbound parameters, as TS: true only if it holds with them opaque, false only if it fails even with
+						// them `any` -- else it waits on the instantiation (`{x: T} extends {x: string}`), both branches meanwhile.
+						if (lit !== undefined) {
+							if (!lit && isAssignable(checkType, extendsType, scope))
+								return resolve(scope, t.trueType, depth, stopAtRef);
+							const open = mentionsAbstract(checkType, scope) || mentionsAbstract(extendsType, scope);
+							if (!lit && open && isAssignable(permissive(checkType, scope), permissive(extendsType, scope), scope))
+								return resolve(scope, deferredBranches(t), depth - 1, stopAtRef);
+							return resolve(scope, t.falseType, depth, stopAtRef);
+						}
 					}
 				} else if (!containsKind(t.extendsType, 'infer')) {
 					// `checkType` is a genuinely abstract, unbound type param -- any real instantiation picks exactly one branch, never a
 					// blend, so unioning both is a safe over-approximation (skipped when `extendsType` has `infer`, which needs real bindings).
-					return resolve(scope, combineTypes([t.trueType, t.falseType]), depth - 1, stopAtRef);
+					return resolve(scope, deferredBranches(t), depth - 1, stopAtRef);
 				}
 				break;
 			}
@@ -1520,7 +1619,9 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 				let v		= qScope.value(parts[0]);
 				for (let i = 1; v && i < parts.length; i++)
 					v = lookupMember(v, parts[i], qScope);
-				return v ? resolve(qScope, t.typeArgs ? instantiateExpression(v, t.typeArgs, qScope) : v, depth - 1, stopAtRef) : ANY;
+				// A queried `undefined`/`null` widens to `any` without `strictNullChecks`, as TS's widening nullish types do (`typeof undefined`).
+				const q = v && resolve(qScope, t.typeArgs ? instantiateExpression(v, t.typeArgs, qScope) : v, depth - 1, stopAtRef);
+				return !q || (isNullOrUndefined(q) && !scope.strictNullChecks()) ? ANY : q;
 			}
 			case 'intersection': {
 				const reduced = reduceIntersection(t, scope, depth);
@@ -1545,6 +1646,9 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 					if (isClassRef(t, refScope))
 						return t;
 					const entry = ns.type(name);
+					// A type parameter is opaque, as TS's: its constraint bounds what it IS (`resolveMembers` reads members through it), never what it resolves to.
+					if (entry?.isTypeParam)
+						return t;
 					if (entry) {
 						const tparams = entry.typeParams;
 						if (!tparams?.length)
@@ -2014,6 +2118,12 @@ function memberOptionalState(t: Type, prop: string, scope: Scope, depth: number)
 
 // A shape is "sealed" when a missing member is genuinely an error (an object type we fully know),
 // as opposed to a ref/primitive/array whose built-in members this checker doesn't model.
+// A member keyed by a symbol held in a VALUE (`[observable]`, a `unique symbol`, unmodelled) has no path to compare with another
+// computed key, so a type declaring one may have the member a computed key names: its absence by path proves nothing.
+function valueKeyed(t: Type, scope: Scope): boolean {
+	return collectMembers(t, scope).some(p => (p.type === 'property' || p.type === 'method') && typeof p.key !== 'string' && !memberKey(p.key)?.startsWith('[Symbol.'));
+}
+
 export function sealed(t: Type, scope: Scope, depth = 6): boolean {
 	if (depth < 0) {
 		scope.hitDepthLimit('sealed');
@@ -2264,7 +2374,7 @@ function isLiteralOnly(t: Type, scope: Scope, depth = 6): boolean | undefined {
 function intersectionConstraint(t: TS.IntersectionType, scope: Scope): Type | undefined {
 	if (!t.types.some(p => isAbstract(p, scope)))
 		return undefined;
-	const bound = resolve(scope, TS.IntersectionType(t.types.map(p => isAbstract(p, scope) ? resolve(scope, p) : p)));
+	const bound = resolve(scope, TS.IntersectionType(t.types.map(p => typeParamConstraint(p, scope) ?? p)));
 	return bound.type === 'intersection' && bound.types.length === t.types.length && bound.types.every((b, i) => b === t.types[i]) ? undefined : bound;
 }
 
@@ -2304,15 +2414,33 @@ function splitDiscriminants(src: TS.ObjectType | Extract<Type, { type: 'tuple' }
 // `precise`: TS's subtype relation, for inference's common supertype and a guard's narrowing: none of the C1 leniency (a widened
 // source into a literal target, so `string` is not below `"def"`), and `any` is below nothing but itself (`any[]` is not below `string[]`).
 // A generic signature at the type arguments the target's parameters imply, the rest at their constraints (`unknown` where none).
-function instantiateInContextOf(src: TS.CallSig, typeParams: TS.TypeParam[], dst: TS.CallSig, scope: Scope, dstScope: Scope): TS.CallSig {
+// The source's parameters are renamed first: a target's same-named `T` (`<T>(x: T) => T` against itself) is another type.
+// `fromReturn`: outside a call's own inference, what the parameters leave open is inferred from the return types, as TS does.
+function instantiateInContextOf(generic: TS.CallSig, genericParams: TS.TypeParam[], dst: TS.CallSig, scope: Scope, dstScope: Scope, fromReturn = false): TS.CallSig {
+	const rename	= new Map(genericParams.map(p => [p.name, TS.RefType(`${p.name}'`)]));
+	const src		= instantiateSig({ ...generic, typeParams: undefined }, rename);
+	const typeParams = genericParams.map(p => ({ ...p, name: `${p.name}'`, constraint: p.constraint && substituteType(p.constraint, rename) }));
 	const own		= (f: TS.CallSig) => f.params.filter(p => p.key !== 'this');
 	const tparams	= new Map(typeParams.map(p => [p.name, p] as const));
 	const map		= new Map<string, Type>();
+	// The target's type at position `i`: a fixed parameter's, else its rest's element there.
+	const dstAt = (i: number): Type | undefined => {
+		const fixed = own(dst);
+		if (i < fixed.length)
+			return fixed[i].typeAnnotation;
+		const rest = dst.rest?.typeAnnotation && resolve(dstScope, dst.rest.typeAnnotation);
+		return rest?.type === 'tuple' ? tupleElementType(flatTupleElements(rest, dstScope)[i - fixed.length]) : rest && arrayLikeElement(rest);
+	};
 	own(src).forEach((p, i) => {
-		const d = own(dst)[i]?.typeAnnotation;
+		const d = dstAt(i);
 		if (p.typeAnnotation && d)
 			inferTypeArgs(p.typeAnnotation, d, tparams, map, scope, dstScope);
 	});
+	if (fromReturn && src.returnType && dst.returnType) {
+		const ret = new Map<string, Type>();
+		inferTypeArgs(src.returnType, dst.returnType, tparams, ret, scope, dstScope);
+		ret.forEach((t, name) => map.has(name) || map.set(name, t));
+	}
 	typeParams.forEach(p => map.has(p.name) || map.set(p.name, p.constraint ?? UNKNOWN));
 	const sub = (t: Type | undefined) => t && substituteType(t, map);
 	return { ...src, typeParams: undefined, params: src.params.map(p => ({ ...p, typeAnnotation: sub(p.typeAnnotation) })),
@@ -2426,13 +2554,30 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 		if (src.type === 'array' || dst.type === 'array')
 			return recurse(src, dst, depth - 1);
 
-		if (src === dst || isAny(dst) || (isAny(src) && !precise))
+		// `unknown` is a top type only as a target: as a source it fits nothing but a top type.
+		if (src === dst || isAny(dst) || (isRef(src, 'any') && !precise))
 			return true;
 		if (isNullOrUndefined(src) && !scope.strictNullChecks())
 			return true;
 
 		if (isRef(src, 'never'))
 			return true;
+		// TS's homomorphic mapped source `{[P in K]: X[P]}` adding no `?`: it is an `X` wherever the target's keys are all among `K`.
+		if (src.type === 'mapped' && !src.nameType && !src.modifiers?.includes('optional') && src.valueType.type === 'indexed_access' && isRef(src.valueType.index, src.keyName)
+			&& recurse({ type: 'keyof', argument: dst }, src.constraint, depth - 1) && recurse(src.valueType.object, dst, depth - 1))
+			return true;
+		// A type parameter is itself, else related through its constraint as a source; as a target only itself fits it. Unconstrained,
+		// it relates as `{}` without `strictNullChecks`, as TS's does (`null`/`undefined` then belong to every type anyway).
+		// With a union constraint it is also the union of `T & c` over its members: `T extends 1 | 2` is a `(1 & T) | (2 & T)`.
+		const srcBound = typeParamConstraint(src, scope);
+		if (srcBound) {
+			const bound		= isRef(srcBound, 'unknown') && !scope.strictNullChecks() ? TS.ObjectType([]) : srcBound;
+			const members	= dst.type === 'union' ? unionMembers(bound, scope) : [];
+			return isRef(dst, src.type === 'ref' ? src.name : '') && !dst.typeArgs || recurse(bound, dst, depth - 1)
+				|| (members.length > 1 && members.every(c => recurse(TS.IntersectionType([c, src]), dst, depth - 1)));
+		}
+		if (typeParamConstraint(dst, dstScope) && src.type !== 'union' && src.type !== 'intersection')
+			return false;
 		// A class ref `resolve` keeps nominal is compared by its members, on either side (`number[]` is not a `number` just because
 		// `Array` is a class in codegen's lib). Only a name with no declaration at all stays unverifiable.
 		// ... but NOT while `dst` is still a union or intersection: those decompose below and re-enter this rule per member,
@@ -2451,11 +2596,19 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 				return recurse(src, members, depth - 1);
 		}
 
+		// TS's deferred relations: `keyof S` is a `keyof T` when `T` is an `S` (key sets go the other way); `X[K]` is an `X[J]` when `K` is a `J`.
+		if (src.type === 'keyof' && dst.type === 'keyof')
+			return recurse(dst.argument, src.argument, depth - 1);
+		if (src.type === 'indexed_access' && dst.type === 'indexed_access' && typeId(src.object) === typeId(dst.object))
+			return recurse(src.index, dst.index, depth - 1);
 		if (OPAQUE.has(src.type) || OPAQUE.has(dst.type))
 			return !strict || (!OPAQUE_GAP.has(src.type) && !OPAQUE_GAP.has(dst.type));
 
 		if (src.type === 'union')
 			return src.types.every(t => recurse(t, dst, depth - 1));
+		// `{}` holds every value but `null`/`undefined` (`void`, `unknown` may be either), primitives and `object` included.
+		if (dst.type === 'object' && !dst.members.length && !isNullOrUndefined(src) && !isRef(src, 'void') && !isRef(src, 'unknown'))
+			return true;
 		if (dst.type === 'union') {
 			// the identity test makes a narrowed union (whose members are the original alias's own nodes) trivially assignable back to it
 			if (dst.types.some(t => t === src || recurse(src, t, depth - 1)))
@@ -2533,7 +2686,7 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 				return false;
 			// A GENERIC source is instantiated in the target's context first (TS's instantiateSignatureInContextOf): its type parameters
 			// inferred from the target's parameters, the rest at their constraints -- `<T>(x: T) => number` is a `(x: number) => void`.
-			const fn = src.typeParams?.length ? instantiateInContextOf(src, src.typeParams, dst, scope, dstScope) : src;
+			const fn = src.typeParams?.length ? instantiateInContextOf(src, src.typeParams, dst, scope, dstScope, true) : src;
 			// Parameters are BIVARIANT, TS's method-parameter rule and its weakest: each pair need only relate one way,
 			// but a `(h: Handler) => ...` is no `(value: number) => ...` callback either way.
 			// A CALLBACK pair relates one way only, the target's callback to the source's (TS's strict callback rule), which is what
@@ -2571,17 +2724,21 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 				});
 			if (src.type === 'object' || src.type === 'intersection' || src.type === 'tuple')
 				return dst.members.every(m => {
-					if ((m.type !== 'property' && m.type !== 'method') || typeof m.key !== 'string')
-						return true;		// call/index/computed: unchecked (inventory C4)
+					// A computed key names its member by path (`[Symbol.iterator]`), as `lookupMember` finds it.
+					if (m.type !== 'property' && m.type !== 'method')
+						return true;		// call/index: unchecked (inventory C4)
+					const key = memberKey(m.key);
+					if (key === undefined)
+						return true;
 					// `lookupMember` gets its own fresh budget, not `recurse`'s remaining `depth` -- same reasoning as
 					// `lookupMember`'s own `resolve()` call.
-					const got = lookupMember(src, m.key, scope);
+					const got = lookupMember(src, key, scope);
 					// A method is its function type, each overload in turn (TS's method bivariance is the function rule's).
 					const want = m.type === 'property' ? m.typeAnnotation : withScope(TS.FunctionType(JS.Params(m.params, m.rest), m.returnType ?? ANY, m.typeParams), dstScope);
 					// An optional property also accepts undefined. A missing required one is an error even when its type admits
 					// `undefined` (TS: "Property is missing") -- absence only counts against a sealed source.
 					return got ? recurse(got, hasMod(m, 'optional') ? TS.UnionType([want, UNDEFINED]) : want, depth - 1)
-						: hasMod(m, 'optional') || !sealed(src, scope);
+						: hasMod(m, 'optional') || !sealed(src, scope) || (typeof m.key !== 'string' && valueKeyed(src, scope));
 				});
 			return false;
 		}
@@ -3139,7 +3296,10 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 			// `'function'`/`'constructor'` node -- `flattenIntersection` finds the actual callable part, as `narrow()` also does.
 			const callable = flattenIntersection(a, scope).find(p => p.type === paramT.type) as typeof paramT;
 			if (callable) {
-				const fn = baseSignature(callable);
+				// A generic argument is instantiated in the context of a parameter that already says what it takes (TS's higher-order
+				// inference); against one still naming this call's own parameters, at its constraints.
+				const informative = !paramT.typeParams?.length && !paramT.params.some(p => p.typeAnnotation && mentionsNames(p.typeAnnotation, tparams));
+				const fn = callable.typeParams?.length && informative ? instantiateInContextOf(callable, callable.typeParams, paramT, scope, declScope) : baseSignature(callable);
 				flipped(() => paramT.params.forEach((p, i) => {
 					const q = fn.params[i];
 					if (p.typeAnnotation && q?.typeAnnotation)
@@ -3168,7 +3328,7 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 				// A NUMBER index signature is also an array's or tuple's elements: TS declares one on `Array`, which this lib's real `Array` class
 				// meets with an accessor instead. A primitive argument (`"abc"`) has its boxed interface's (`String`).
 				if (m.type === 'index') {
-					const sameKey	= (x: Type) => typeKey(resolveOwn(x, scope)) === typeKey(resolveOwn(m.paramType, scope));
+					const sameKey	= (x: Type) => typeId(resolveOwn(x, scope)) === typeId(resolveOwn(m.paramType, scope));
 					const base		= resolveOwn(widenLiterals(a), scope);
 					const boxed		= base.type === 'ref' ? scope.semantics.boxed(base.name) : undefined;
 					const idx		= collectMembers(boxed ? TS.RefType(boxed) : base, scope).find((p): p is IndexMember => p.type === 'index' && sameKey(p.paramType));
@@ -3215,29 +3375,28 @@ export function inferTypeArgs(paramT: Type, argT: Type, tparams: ReadonlyMap<str
 		} else if (paramT.type === 'union') {
 			// A bare `T` alternative matches the whole argument too coarsely when a more structural alternative (`TypeT<K>`) could
 			// drill into K's position instead -- so non-bare alternatives are tried first; bare ones only fill in what's still unbound.
-			const isBare = (t: Type) => t.type === 'ref' && !t.typeArgs && tparams.has(t.name);
-			const concrete = paramT.types.filter(t => !isBare(t));
-			const before = inferences;
-			for (const t of concrete)
-				recurse(t, argT, depth - 1);
-			const bare = paramT.types.filter(isBare);
-			// TS's inferToMultipleTypes: an argument a concrete alternative drew an inference from is not the bare one's too --
-			// `Promise<void>` against `TResult1 | PromiseLike<TResult1>` is `TResult1 = void`, not also `Promise<void>`.
-			if (bare.length && (a.type === 'union' || inferences === before)) {
+			const isBare	= (t: Type) => t.type === 'ref' && !t.typeArgs && tparams.has(t.name);
+			const concrete	= paramT.types.filter(t => !isBare(t));
+			const bare		= paramT.types.filter(isBare);
+			// TS's inferToMultipleTypes: each argument member infers to the concrete alternatives, and one that drew an inference there
+			// is not the bare one's too -- `Promise<void>` against `TResult1 | PromiseLike<TResult1>` is `TResult1 = void`, not also `Promise<void>`.
+			const members	= a.type === 'union' ? unionMembers(a, scope) : [argT];
+			const drew		= members.map(m => {
+				const before = inferences;
+				for (const t of concrete)
+					recurse(t, m, depth - 1);
+				return inferences !== before;
+			});
+			if (bare.length) {
 				// As TS's `inferFromMatchingTypes`, a bare alternative stands for what the concrete ones do not already account for,
 				// identically or by a literal's base: `T | Primitive` against `NC | 13 | '12'` infers `T = NC`.
 				const keys		= new Set(concrete.flatMap(c => unionMembers(c, scope)).map(c => typeKey(resolveOwn(c, scope))));
 				const matched	= (m: Type) => keys.has(typeKey(resolveOwn(m, scope))) || keys.has(typeKey(resolveOwn(widenLiterals(m, false, true, true), scope)));
-				if (a.type === 'union') {
-					const members	= unionMembers(a, scope);
-					const rest		= members.filter(m => !matched(m));
-					const narrowed	= rest.length && rest.length < members.length ? (rest.length === 1 ? rest[0] : TS.UnionType(rest)) : argT;
+				const rest		= members.filter((m, i) => !drew[i] && !matched(m));
+				const narrowed	= rest.length === members.length ? argT : rest.length === 1 ? rest[0] : TS.UnionType(rest);
+				if (rest.length)
 					for (const t of bare)
 						recurse(t, narrowed, depth - 1);
-				} else {
-					for (const t of bare)
-						recurse(t, argT, depth - 1);
-				}
 			}
 		}
 	}
@@ -3348,6 +3507,7 @@ export class Scope {
 	//caches
 	resolving?:				Set<Type>;
 	resolveCache?: 			WeakMap<Type, [Type | undefined, Type | undefined]>;
+	resolveCacheById?:		Map<string, [Type | undefined, Type | undefined]>;
 	lookupMemberCache?:		WeakMap<Type, Map<string, Type | undefined>>;
 
 	// This scope IS the global declaration space: the top level of a SCRIPT (a file with no top-level
@@ -3545,6 +3705,7 @@ export class Scope {
 			before.forEach((te, name) => te ? this.types.set(name, te) : this.types.delete(name));
 			// Both caches are keyed by type OBJECT, which the augmentation left untouched: what they hold of it is now wrong.
 			this.resolveCache		= undefined;
+			this.resolveCacheById	= undefined;
 			this.lookupMemberCache	= undefined;
 		};
 	}

@@ -91,6 +91,17 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a tagged template is a call',	'declare function tag(s: TemplateStringsArray): number; declare function tag(s: TemplateStringsArray, n: number): string; const r: boolean = tag`x${1}`;', [NOT_ASSIGNABLE('string', 'boolean')]],
 	['object literal candidates union', 'declare function f<T>(a: T, b: T): T; const r = f({ x: 1, z: 2 }, { x: 1, y: "" });',		[]],
 	['primitive candidates do not',	'declare function f<T>(x: { bar: T; baz: T }): T; f({ bar: 1, baz: "" });',						["is not assignable to parameter"]],
+	// A type parameter is opaque, as TS's: its constraint bounds what it IS; unconstrained it is `unknown` (`{}` without strictNullChecks).
+	['a type parameter is opaque',		'function g<V>(v: V, vs: V[]): V { const a: string = v; const b: V = vs[0]; const c: unknown = v; return 1; } class B<V> { items: V[] = []; f(): void { const q: string = this.items; } }', [NOT_ASSIGNABLE('V', 'string'), "declared return type 'V'", NOT_ASSIGNABLE('V[]', 'string')]],
+	['unknown is a top type only as a target', 'declare const u: unknown; const n: number = u; const o: object = u; const k: unknown = 5;', [NOT_ASSIGNABLE('unknown', 'number'), NOT_ASSIGNABLE('unknown', 'object')]],
+	['typeof narrows unknown and type parameters', 'function f(v: unknown) { if (typeof v === "string") { const a: number = v; } if (v) { const b: number = v; } } function g<T extends string | undefined>(t: T) { const s: string = t!; if (typeof t !== "undefined") { const r: string = t; } }', [NOT_ASSIGNABLE('string', 'number'), NOT_ASSIGNABLE('{}', 'number')]],
+	['trivial conditionals over a parameter simplify', 'function f<T>(x: Extract<T, T>, y: Exclude<T, never>): T { const a: T = x; x = a; return y; } function g<T extends 1 | 2>(a: T): (1 | 2) & T { return a; } const h = <P>(p: Pick<P, keyof P>): P => p; const k = <P>(p: Partial<P>): P => p;', ["declared return type 'P'"]],
+	['generic signatures relate by instantiation', 'function f<T>(x: T): T { return x; } let r = <T>(x: T) => x; r = f; declare function h<R>(func: (x: number) => R): R; const z: string = h(f); declare function ta<A, B>(a?: A, b?: B): B; declare function ctx(...s: string[]): string; const sig: typeof ctx = ta;', [NOT_ASSIGNABLE('number', 'string')]],
+	['a mixin class is also its base parameter', 'type Ctor = new (...args: any[]) => {}; function M<T extends Ctor>(base: T): T { return class extends base { m() {} }; }', []],
+	['a bare union alternative takes only unmatched members', 'declare function one<U>(value: U | readonly U[]): U; function g<T>(value: readonly T[] | T) { const r: number = one(value); }', [NOT_ASSIGNABLE('T', 'number')]],
+	['{} holds every non-nullish value', 'declare const o: object; const a: {} = o; const b: {} = 5; declare const u: unknown; const c: {} = u;', [NOT_ASSIGNABLE('unknown', '{}')]],
+	['a computed key is checked by path', 'const it: Iterable<number> = [1]; const bad: Iterable<number> = { length: 1 };', ["not assignable to type 'Iterable<number>'"]],
+	['typeof undefined is any without strictNullChecks', 'var x: typeof undefined; x = 1;', [], true],
 	['a logical assignment is its binary', 'declare let r: any; const n = r.a ??= {}; n.b = 5; declare let s: string | undefined; const q: number = (s ??= "a");', [NOT_ASSIGNABLE('string', 'number')]],
 
 	// equality narrows by any unit-typed operand, and enum members are types
@@ -238,7 +249,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	// A spread of a union distributes, as TS's getSpreadType does: the literal is one shape per member, not an unknowable `any`.
 	['a spread of a union is the union of each spread', "interface A { type: 'a'; x: number } interface B { type: 'b'; y: string } declare const u: A | B; const r = { ...u, z: 1 }; const s: number = r;", ['z: number\n} | {']],
 	// A mapped type's key binds only inside it: `Partial`'s own `[P in keyof T]` must not capture a caller's type named `P`.
-	['a mapped type key does not capture a same-named type substituted into it', 'interface P { n: number } declare const a: Partial<{ ps: P[] }>; const q: string = a.ps;', ['ps: P[]']],
+	['a mapped type key does not capture a same-named type substituted into it', 'interface P { n: number } declare const a: Partial<{ ps: P[] }>; const q: string = a.ps;', [NOT_ASSIGNABLE('P[] | undefined', 'string')]],
 	// An uncontextual `[]` is `never[]`, which a union drops; an auto-typed declaration or assignment still evolves (`any[]`).
 	['an empty array arm of a conditional takes the other arm', 'declare const c: boolean; declare const xs: { n: number }[]; const r = c ? xs : []; const q: string = r.map(x => x.n);', [NOT_ASSIGNABLE('number[]', 'string')]],
 	['an empty array declaration or assignment evolves', 'let a = []; a.push(1); let b; (b = [], b).push(5);', []],
