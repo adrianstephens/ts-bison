@@ -2725,7 +2725,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						}
 					}
 				}
-				return holds ?? compound ?? rt;
+				return holds ?? compound ?? (e.operator ? T.combineTypes([T.logicalLeftPart(before, e.operator, scope), rt]) : rt);
 			}
 
 			case 'binary': {

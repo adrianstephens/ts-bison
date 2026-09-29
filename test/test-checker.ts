@@ -91,6 +91,7 @@ const cases: [name: string, code: string, errors: string[], nonStrict?: true][] 
 	['a tagged template is a call',	'declare function tag(s: TemplateStringsArray): number; declare function tag(s: TemplateStringsArray, n: number): string; const r: boolean = tag`x${1}`;', [NOT_ASSIGNABLE('string', 'boolean')]],
 	['object literal candidates union', 'declare function f<T>(a: T, b: T): T; const r = f({ x: 1, z: 2 }, { x: 1, y: "" });',		[]],
 	['primitive candidates do not',	'declare function f<T>(x: { bar: T; baz: T }): T; f({ bar: 1, baz: "" });',						["is not assignable to parameter"]],
+	['a logical assignment is its binary', 'declare let r: any; const n = r.a ??= {}; n.b = 5; declare let s: string | undefined; const q: number = (s ??= "a");', [NOT_ASSIGNABLE('string', 'number')]],
 
 	// equality narrows by any unit-typed operand, and enum members are types
 	['enum member discriminant',		'enum Kind { A, B } interface Base { kind: Kind } interface A extends Base { kind: Kind.A; yar: number } interface B extends Base { kind: Kind.B; gar: number } declare const foo: A | B; switch (foo.kind) { case Kind.A: const myA: A = foo; break; case Kind.B: const myB: B = foo; }', []],
