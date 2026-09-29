@@ -4,26 +4,36 @@ description: LIVE cold-start state for the wasm-backend work — where things st
 metadata:
   node_type: memory
   type: project
-  modified: 2026-09-27
+  modified: 2026-09-28
 ---
 
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest (2026-09-28)
+## Latest (2026-09-28, evening)
 
-Commits `51684da`..: TS2304 behind `Scope.unknownNames` (on in tsw/test-towasm), `import()`/`import.meta`/`globalThis` modelled,
-isAssignable coinductive for ref pairs, TS inference priority (above, Queued 2). Survey 312/403, top row still `Uint8Array` (55).
-DONE (2026-09-28): `Promise<string | number>` no longer passes as `Promise<string>` -- the root was TS's STRICT CALLBACK rule
-missing (`callbackPair`/`callbackRelated`: a callback parameter relates one way, its own parameters contravariantly), not
-variance. Variance MEASUREMENT (marker types) was built and dropped: 900+ depth exhaustions per measurement and `Map`'s `V`
-measured invariant. Exposed and fixed with it: union-target inference (a single source a concrete alternative drew an
-inference from does not reach the bare one, so `.then(() => step())` is `TResult1 = void`) and explicit type arguments
-filtering overloads / instantiation-expression signatures by arity (`typeArgArityFits`).
-**Open:** (2)
-`test-ts-parser` DIES on `dwg/src/readers.ts` ("Invalid string length" from `typeKey` in `resolveAliasBody`, escaping the
-per-file catch) -- pre-existing at `bc160d4`; every run checks only the first ~98 files. (3) tison's runtime `Promise` is no
-`PromiseLike` (no chaining). (4) `Promise<number>.then(async z => 2)` exhausts isAssignable's depth budget without a cycle.
+Survey top row `unresolved identifier 'Uint8Array'` (55) is CLOSED: `LIB_DECLS` skipped the lib's `declare global` vars, so a
+closure naming `Uint8Array` took it for a capture. Then `makeAsm` hit `wasm.Instr` narrowing to `never` under `'k' in i`; three
+roots fixed: numeric keys were source text (`0x20` named "0x20", not "32" -- `numberKey`/`numberValue` in js-parser), a type
+index by a number (`T[1]`) never resolved (`T.literalKey`), and the type printer dropped `typeof f<A>`'s type args so `typeKey`
+merged instantiations (Instr: 33 members -> 546). Corpus A/B ERROR -24, all false positives.
+**Now blocking makeAsm (so likely the same ~55 decls): a CALLABLE WITH PROPERTIES** -- wasm.ts's `I.more({ i32: Object.assign(
+function(imm) {...}, { load, store... }), ... })`, type `((imm: number) => any) & { load: ... }`. No representation exists
+(`Object.assign` onto a function throws; an interface with a call signature AND members has none either). Proposed to the
+user: a closure-struct SUBTYPE `{code, env, length, ...fields}` (callable as the closure, fields by `struct.get`), built where
+the fields are known up front. Waiting on their call. Then `TreeBuilder.more`'s body is dynamic: `Object.assign(v, existing)`
+on `any`s and `(this.root as any)[k] = ...`.
+Still open from before: C1 (a var_decl checks its initializer WIDENED -- now also `const x: 10n = 10n` is rejected);
+`test-ts-parser` dies on `dwg/` (the user's local edit skips it); tison's `Promise` is no `PromiseLike`;
+`Promise<number>.then(async z => 2)` exhausts isAssignable's depth. `assistant/diag-snippet.ts '<src>'` prints a snippet's
+checker diagnostics.
+
+## Earlier 2026-09-28
+
+Commits `51684da`..`9afb355`: TS2304 behind `Scope.unknownNames`, `import()`/`import.meta`/`globalThis` modelled, isAssignable
+coinductive for ref pairs, TS inference priority, TS's strict callback rule (`callbackPair`/`callbackRelated`), union-target
+inference, explicit type args filter overloads by arity (`typeArgArityFits`). Variance MEASUREMENT was built and dropped (900+
+depth exhaustions per measurement).
 
 ## Before: HEAD `ed4944c` (2026-09-27, late)
 
