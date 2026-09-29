@@ -12,12 +12,23 @@ history of a specific row). This file is live state: **rewrite it wholesale, do 
 
 ## Latest (2026-09-29)
 
-`9e8a6f3` (`a ??= b` typed as `a ?? b`; was the right side alone) and `b933533` (a struct still being built -- no `final`
-yet, `laidOut` -- is no shape-match candidate; `new B({})` had registered `{}` as `B<{}>`). **makeAsm is blocked on a
-DESIGN question put to the user:** TreeBuilder (binary-libs wasm.ts) builds `I` by dynamic key writes. Repros in
-`assistant/tb/`: `const r: any = {}; r[k] = v` traps (`ensureAnyKey('set')` has no `#ext` arm; `{}` is a field-less
-struct); `Object.assign(anyFn, anyObj)` is unsupported; `this as never` from `B<T>` to `B<T & X>` cannot convert
-(per-instantiation structs). The built object is then read statically as `T`. Decide the representation first.
+`9e8a6f3` (`a ??= b` typed as `a ?? b`), `b933533` (a struct still being built -- no `final` yet, `laidOut` -- is no
+shape-match candidate). **makeAsm blocker = TreeBuilder (binary-libs wasm.ts) builds `I` by dynamic key writes.** The
+user chose option 2, "finish the dynamic object", in four steps:
+1. DONE `68e9cb5`: `{[k: string]: V}` is the lib's `DynamicObject<V>` (map.ts, wraps a Map), its own struct;
+   `isDynamicObject`; `dynamicReceivers` excludes it and `dynamicObjectArms` gives every erased cascade (key get/set/
+   delete, field read/write, `in`, `anyEntries`) an entries arm. The spread clone (`ensureAnySpreadClone`) has NO arm yet.
+2. NEXT: route `{}` to it -- a literal in an `any`/`{}`/`object` context writing out no fields (`const r: any = {}`,
+   insertFactory's `node[k] ??= {}`). Repros `assistant/tb/a.ts`, `b.ts`.
+3. A callable object gaining run-time-keyed properties (`Object.assign(anyFn, anyObj)`, `tb/c.ts`): an optional
+   dynamic-entries field on callable objects.
+4. Undecided: `build()`'s dynamic object read statically as `T` (`I.i32.load`) -- open `T`, or copy at the any->struct
+   conversion. Also `this as never` across `B<T>` -> `B<T & X>` (`tb/d.ts`; the real probe shows `TreeBuilder<any>`).
+**Found, not fixed (checker leniency, wide blast radius -- ask before starting):** an unconstrained type param is
+`addTypeParam(name, constraint ?? T.ANY)` (checker.ts 393/2922), so inside `class B<V>` `this.items` is `any[]` (tsc:
+`V[]`), `V` is assignable to `string`, and a generic call on it infers `any` -- a class instance keeps that stamp, so
+`Box.len(this.items)` (a static generic of the same class) compiles at `T = any` and fails `Array<number> -> Array<any>`
+(`tb/g.ts`). TS's model: constraint `unknown`, the param opaque.
 
 ## Before (2026-09-28, evening)
 
