@@ -3414,7 +3414,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			});
 		});
 		const candidates = [...new Set(classes.values())].filter(cls =>
-			cls.typeIndex !== -1 && !cls.anonymous && [...props.keys()].every(k => cls.fieldIndex.has(k)) && cls.fields.every(f => props.has(f.name) || f.optional) && fits(cls)
+			!!laidOut(cls) && !cls.anonymous && [...props.keys()].every(k => cls.fieldIndex.has(k)) && cls.fields.every(f => props.has(f.name) || f.optional) && fits(cls)
 		);
 		if (candidates.length === 1)
 			return candidates[0];
@@ -3450,6 +3450,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return found;
 	}
 
+	// A struct still being BUILT has a placeholder type with no `final` yet, and its fields so far match shapes it is not.
+	function laidOut(cls: ClassInfo) {
+		const t = types.get(cls.typeIndex);
+		return t && 'final' in t ? t : undefined;
+	}
+
 	// `orElse` answers when no declared shape has these members; an ambiguous match answers `undefined`.
 	function findObjectShapeByType(t: TS.ObjectType, orElse: () => ClassInfo | undefined): ClassInfo | undefined {
 		const props = new Map<string, Type>();
@@ -3467,7 +3473,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// A required field needs a required member: `Partial<FunctionDecl>` is no `FunctionDecl`.
 		const certain = new Set(t.members.flatMap(m => m.type === 'property' && !hasMod(m, 'optional') ? [T.memberKey(m.key)] : []));
 		const candidates = [...new Set(classes.values())].filter(cls =>
-			cls.typeIndex !== -1 && !cls.anonymous && [...props.keys()].every(k => cls.fieldIndex.has(k)) && cls.fields.every(f => certain.has(f.name) || f.optional)
+			!!laidOut(cls) && !cls.anonymous && [...props.keys()].every(k => cls.fieldIndex.has(k)) && cls.fields.every(f => certain.has(f.name) || f.optional)
 			&& [...props].every(([k, pt]) => { const declared = cls.fieldDeclaredType(k, global); return !declared || T.isAssignable(pt, declared, global) && holdsLayout(declared, pt); })
 		);
 		if (candidates.length === 1)
@@ -8640,8 +8646,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	const pendingSupertypes = new Map<ClassInfo, ClassInfo[]>();
 	const subtypesOf		= new Map<ClassInfo, ClassInfo[]>();
 	function linkSupertype(info: ClassInfo, base: ClassInfo): boolean {
-		const baseType = types.get(base.typeIndex);
-		if (!baseType || !('final' in baseType)) {
+		const baseType = laidOut(base);
+		if (!baseType) {
 			pendingSupertypes.set(base, [...(pendingSupertypes.get(base) ?? []), info]);
 			return true;
 		}

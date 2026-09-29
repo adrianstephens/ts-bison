@@ -1590,6 +1590,15 @@ async function main() {
 	}
 
 	{
+		// An empty object type is not the class being built around it: `B<{}>`'s own struct has no fields yet while `root`'s type resolves.
+		const { emptyArg } = await compile(`
+			class B<T extends object> { constructor(private root: T) {} get(): T { return this.root; } }
+			export function emptyArg(): number { const b = new B({}); b.get(); return 3; }
+		`);
+		check("emptyArg() (new B({}) with T = {})", emptyArg(), 3);
+	}
+
+	{
 		// A compound assignment is its operator over the old value: `+=` concatenates onto a string, and `**=` works on any target.
 		const { strCompound, powCompound } = await compile(`
 			export function strCompound(): number { let s = 'a'; s += 1; s += 'b'; const o = { t: 'x' }; o.t += 2; return s === 'a1b' && o.t === 'x2' ? 1 : 0; }
