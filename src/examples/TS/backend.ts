@@ -545,8 +545,10 @@ function isAsmMethod(m: JS.Method<Type>): JS.Call<Type> | undefined {
 	}
 }
 
-// A structural `{[k: string]: V}` type has no nominal class, so it gets no owner; routed to `Map<string, V>`, whose `get`/`set` (`case 'index'`) plus `delete`/`has`/`keys` already cover it.
+// A structural `{[k: string]: V}` type has no nominal class; it is the lib's `DynamicObject<V>`, whose `get`/`set` (`case 'index'`) plus `delete`/`has`/`keys` cover it.
 // Purely a shared-implementation choice, invisible to the source: real `{}`/bracket/`delete`/`in`/`for...in` stays genuine syntax.
+const isDynamicObject = (cls: ClassInfo) => cls.decl.name === 'DynamicObject' && cls.homeModule === undefined;
+
 export function indexSignatureValueType(w: Type): Type | undefined {
 	if (w.type !== 'object' || w.members.length !== 1)
 		return undefined;
@@ -2961,7 +2963,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			}
 			case 'object': {
 				const vt	= indexSignatureValueType(resolved);
-				const cls	= vt && ensureClass('Map', [TS.RefType('string'), vt]);
+				const cls	= vt && ensureClass('DynamicObject', [vt]);
 				if (cls)
 					return cls.thisType;
 				// A NUMBER index signature (`ArrayLike<T>`) is met by arrays, strings, typed arrays and plain objects alike: no one layout.
@@ -3772,7 +3774,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			case 'object': {
 				const vt = indexSignatureValueType(w);
 				if (vt)
-					return ensureClass('Map', [TS.RefType('string'), vt]);
+					return ensureClass('DynamicObject', [vt]);
 				// Genuinely last resort, same guard as `typeOf`'s own -- only reached once `t.type === 'ref'` had its shot
 				// above (a plain class/interface ref, even one mid-construction resolving its own name, is *never* funneled
 				// here: that early check returns first). A generic parameter's structural bound substituted with a real
@@ -3821,12 +3823,12 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return matchObjectShapeByType(shape) ?? ensureAnonObjectShape(shape);
 	}
 
-	// A literal whose CONTEXT is an index-signature type is the dynamic object `typeOf` routes one to (`Map<string, V>`). Read through
+	// A literal whose CONTEXT is an index-signature type is the dynamic object `typeOf` routes one to (`DynamicObject<V>`). Read through
 	// the context, not `want`: an optional parameter's `Record<...> | undefined` boxes to `any`, which names no shape at all.
 	function contextualDynamicOwner(ctx: FunctionContext): ClassInfo | undefined {
 		const target	= ctx.contextualReturn && T.nonNullable(ctx.contextualReturn, ctx.scope);
 		const value		= target && indexSignatureValueType(T.resolve(global, target));
-		return value ? ensureClass('Map', [TS.RefType('string'), value]) : undefined;
+		return value ? ensureClass('DynamicObject', [value]) : undefined;
 	}
 
 	// The declared union member (`ctx.contextualReturn`) the literal's written discriminants pick, before any structural guess.
@@ -5103,7 +5105,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 
 		emitAs(arg, ctx, owner.thisWtype!);
-		if (owner.decl.name === 'Map')
+		if (isDynamicObject(owner))
 			return emitMethodCall(owner, which, [], ctx);
 		return emitEntriesOf(owner, which, ctx);
 	}
@@ -6477,9 +6479,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					throw "an object literal needs a known target type (e.g. a 'const x: Point = {...}' with a plain 'type Point = {...}' alias) -- not supported here";
 				}
 
-				// A dynamic object (`{[k: string]: V}`, a `Map`) is its constructor plus one `set` per key. Without a spread, each `set`'s
-				// returned `this` is the next one's receiver; a spread walks its operand's keys, so the map is held in a local.
-				if (owner.decl.name === 'Map') {
+				// A dynamic object (`{[k: string]: V}`) is its constructor plus one `set` per key. Without a spread, each `set`'s
+				// returned `this` is the next one's receiver; a spread walks its operand's keys, so the object is held in a local.
+				if (isDynamicObject(owner)) {
 					const ctor = ensureCtor(owner, [], ctx);
 					emitCallArgs(`${owner.name}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, [], ctx, ctor.resolvedParams);
 					ctx.emit(I.call(ctor.funcIndex));
@@ -6501,7 +6503,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					for (const p of e.properties) {
 						if (p.type === 'spread') {
 							const srcCls = ownerOf(p.operand, ctx);
-							if (srcCls && srcCls.decl.name !== 'Map') {
+							if (srcCls && !isDynamicObject(srcCls)) {
 								const srcName	= `#spread$${n}$${spreadIndex++}`;
 								const srcLocal	= ctx.declareValue(srcName, srcCls.thisWtype!, srcCls.thisTsType!);
 								emitSpreadOperand(p.operand, ctx, srcCls.thisWtype!);
@@ -6737,10 +6739,17 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					if (e.operand.type !== 'index' && e.operand.type !== 'member')
 						throw "'delete' is only supported on a property ('delete obj[k]' or 'delete obj.p')";
 					const object	= e.operand.object;
+					const key: Expr	= e.operand.type === 'index' ? e.operand.index : Literal(e.operand.property);
 					const cls		= classOfForIndexing(object, ctx);
-					if (e.operand.type === 'index' && cls?.methodDecls.get('delete')) {
+					if (cls && isDynamicObject(cls)) {
 						emitAs(object, ctx, cls.thisWtype!);
-						return emitMethodCall(cls, 'delete', [e.operand.index], ctx);
+						return emitMethodCall(cls, 'delete', [key], ctx);
+					}
+					if (T.isAny(ctx.narrowedTypeOf(object))) {
+						emitAs(object, ctx, W.REF_ANY);
+						emitAs(T.isNumberLike(ctx.narrowedTypeOf(key), ctx.scope) ? JS.Call(Identifier('String'), [key]) : key, ctx, typeOf(T.STRING)!);
+						ctx.emit(I.call(ensureAnyKey('delete').funcIndex));
+						return 'i32';
 					}
 					// A struct cannot lose a slot, and an absent optional field is already one holding `undefined` (an omitted literal
 					// field), so deleting stores that. A required field has no such state: its non-null cast traps, as TS forbids it.
@@ -9605,10 +9614,22 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				add(ensureClass('RawArray', [elem]), types.array(kind));
 		}
 		// `-1` is `ensureClass`'s no-struct sentinel: an array-backed class still has its storage's heap type to test, a scalar-backed one none.
+		// A dynamic object's keys are its entries, never its struct's fields or its class's methods: `dynamicObjectArms` answers for it.
 		for (const cls of classes.values())
-			add(cls, cls.typeIndex !== -1 ? cls.typeIndex : W.isArr(cls.thisWtype) || W.isIndexed(cls.thisWtype) ? heapTypeIndexOf(cls.thisWtype) : undefined);
+			if (!isDynamicObject(cls))
+				add(cls, cls.typeIndex !== -1 ? cls.typeIndex : W.isArr(cls.thisWtype) || W.isIndexed(cls.thisWtype) ? heapTypeIndexOf(cls.thisWtype) : undefined);
 		return out;
 	}
+
+	// Each reached `DynamicObject<V>` as a cascade arm: `use` gets a local holding it, to read or write its entries.
+	function dynamicObjectArms(dctx: FunctionContext, use: (obj: Expr) => void) {
+		return [...new Set(classes.values())].filter(cls => isDynamicObject(cls) && cls.typeIndex !== -1).map(cls => ({ heap: cls.typeIndex, emit: () => {
+			const name = `$dynobj$${cls.typeIndex}`;
+			dctx.emit(I.local.set(dctx.declareValue(name, cls.thisWtype!, cls.thisTsType).index));
+			use(Identifier(name));
+		} }));
+	}
+	const callOn = (obj: Expr, method: string, args: Expr[]): Expr => JS.Call(JS.Member(obj, method), args);
 	const distinctHeaps = <R extends { heap: wasm.HeapType }>(rs: R[]) => rs.filter((r, i) => rs.findIndex(s => s.heap === r.heap) === i);
 	const depthOf = (c: ClassInfo): number => c.superClass ? 1 + depthOf(c.superClass) : 0;
 	const inherits = (c: ClassInfo, ancestor: ClassInfo): boolean => !!c.superClass && (c.superClass === ancestor || inherits(c.superClass, ancestor));
@@ -9625,23 +9646,45 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 	// `x[k]` where `x` is `any` and `k` a computed string: each class with fields chains its own names, as a known receiver's `x[k]` compiles.
 	// A key no candidate declares reads `undefined`, as JS does; a write traps, since there is no honest place to put it.
-	function ensureAnyKey(kind: 'get' | 'set'): FuncInfo {
+	// A struct cannot lose a slot, so `delete` stores `undefined` in a field, as a typed `delete` does; a dynamic object drops its entry.
+	function ensureAnyKey(kind: 'get' | 'set' | 'delete'): FuncInfo {
 		return synthesize(`<any key ${kind}>`, () => ({
 			params: [anyParam('recv'), { key: 'key', wtype: typeOf(T.STRING)!, tsType: T.STRING }, ...(kind === 'set' ? [anyParam('value', W.REF_ANY_NULLABLE)] : [])],
-			result: kind === 'get' ? W.REF_ANY_NULLABLE : 'void' as W.Type,
+			result: kind === 'get' ? W.REF_ANY_NULLABLE : kind === 'delete' ? 'i32' : 'void' as W.Type,
 		}), (dctx, [recv], { result }) => {
 			const keyId: Expr	= Identifier('$key');
 			const isKey			= (f: string): Expr => Binary<Expr, '==='>('===', keyId, Literal(f));
+			const written: Expr	= Identifier(kind === 'set' ? '$value' : 'undefined');
+			const deleted		= () => {
+				if (kind === 'delete')
+					dctx.emit(I.i32.const(1));
+			};
 			const owners		= distinctHeaps(dynamicReceivers(false).filter(r => r.cls.typeIndex !== -1 && r.cls.fields.length && r.cls.thisTsType));
-			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => {
+			const dynamic		= dynamicObjectArms(dctx, obj => {
+				if (kind === 'get')
+					emitAs(callOn(obj, 'get', [keyId]), dctx, W.REF_ANY_NULLABLE);
+				else
+					emitStmt(JS.ExprStmt(kind === 'set' ? callOn(obj, 'set', [keyId, written]) : callOn(obj, 'delete', [keyId])), dctx);
+				deleted();
+			});
+			emitTypeCascade(dctx, recv, [...dynamic, ...owners.map(({ heap, cls }) => ({ heap, emit: () => {
 				const objName		= `$keyobj$${heap}`;
 				const objId: Expr	= Identifier(objName);
 				dctx.emit(I.local.set(dctx.declareValue(objName, cls.thisWtype!, cls.thisTsType!).index));
 				if (kind === 'get')
 					emitAs(cls.fields.reduce<Expr>((alternate, f) => Conditional<Expr>(isKey(f.name), JS.Member(objId, f.name), alternate), Identifier('undefined')), dctx, W.REF_ANY_NULLABLE);
 				else
-					cls.fields.forEach(f => emitStmt({ type: 'if', test: isKey(f.name), consequent: JS.ExprStmt(Assign<Expr, never>(JS.Member(objId, f.name), Identifier('$value'))) } as Stmt, dctx));
-			} })), kind === 'set' ? trap(dctx) : () => dctx.emitDefaultValue(W.REF_ANY_NULLABLE, types, toValType), result);
+					cls.fields.forEach(f => {
+						// A field that cannot hold `undefined` cannot be deleted: trap, as the typed `delete`'s non-null cast does.
+						if (kind === 'delete' && !W.isNullable(f.wtype) && !W.isAny(f.wtype)) {
+							emitAs(isKey(f.name), dctx, 'i32');
+							dctx.emit(I.if(undefined, [I.unreachable]));
+						} else {
+							emitStmt({ type: 'if', test: isKey(f.name), consequent: JS.ExprStmt(Assign<Expr, never>(JS.Member(objId, f.name), written)) } as Stmt, dctx);
+						}
+					});
+				deleted();
+			} }))], kind === 'set' ? trap(dctx) : kind === 'delete' ? deleted : () => dctx.emitDefaultValue(W.REF_ANY_NULLABLE, types, toValType), result);
 		});
 	}
 
@@ -9706,7 +9749,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					boxed(sig.result, canonicalOf(cls, sig.result));
 				} }] : [];
 			};
-			const arms = distinctHeaps(dynamicReceivers(true).flatMap(readOf));
+			const arms = [...dynamicObjectArms(dctx, obj => emitAs(callOn(obj, 'get', [Literal(name)]), dctx, result)), ...distinctHeaps(dynamicReceivers(true).flatMap(readOf))];
 			// Gated like the arrays: with no closure type, no function value can be in an `any` slot.
 			const closureField = CLOSURE_FIELDS.get(name);
 			if (closureField !== undefined && closureTypes.size) {
@@ -9725,14 +9768,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `struct.set`). The value arrives boxed, as every expando field holds it. A receiver matching nothing traps: dropping a write silently is worse.
 	function ensureAnyFieldWrite(name: string): FuncInfo {
 		return synthesize(`<any field write>.${name}`, () => ({ params: [anyParam('recv'), anyParam('value', W.REF_ANY_NULLABLE)], result: 'void' as W.Type }), (dctx, [recv, value]) => {
-			const owners = distinctHeaps(dynamicReceivers(false).filter(r => r.cls.typeIndex !== -1 && r.cls.fieldIndex.has(name)));
-			if (!owners.length)
+			const owners	= distinctHeaps(dynamicReceivers(false).filter(r => r.cls.typeIndex !== -1 && r.cls.fieldIndex.has(name)));
+			const dynamic	= dynamicObjectArms(dctx, obj => emitStmt(JS.ExprStmt(callOn(obj, 'set', [Literal(name), Identifier('$value')])), dctx));
+			if (!owners.length && !dynamic.length)
 				throw `no reachable class declares a field '${name}' -- a dynamic write on 'any' needs at least one real candidate`;
-			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => {
+			emitTypeCascade(dctx, recv, [...dynamic, ...owners.map(({ heap, cls }) => ({ heap, emit: () => {
 				// Through the owner's own receiver type, so a key with a setter (`emitFieldWrite`) calls it here too.
 				dctx.emit(I.local.get(value));
 				emitFieldWrite(cls, cls.fieldIndex.get(name)!, W.REF_ANY_NULLABLE, dctx);
-			} })), trap(dctx));
+			} }))], trap(dctx));
 		});
 	}
 
@@ -9746,14 +9790,16 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// or method, as JS finds prototype members too. A key known only at run time is compared with each representation's names; a primitive or null answers `false`.
 	function ensureAnyIn(name?: string): FuncInfo {
 		const names = (cls: ClassInfo) => [...cls.fieldIndex.keys(), ...cls.getterNames ?? [], ...cls.methodDecls.keys()].filter(n => !n.startsWith('#'));
+		const has = (dctx: FunctionContext, key: Expr) => dynamicObjectArms(dctx, obj => emitAs(callOn(obj, 'has', [key]), dctx, 'i32'));
 		if (name !== undefined)
-			return synthesize(`<any in>.${name}`, () => ({ params: [anyParam('recv', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [recv]) =>
-				emitTestsAny(dctx, recv, distinctHeaps(dynamicReceivers(false).filter(({ cls }) => names(cls).includes(name))).map(r => r.heap)));
+			return synthesize(`<any in>.${name}`, () => ({ params: [anyParam('recv', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [recv], { result }) =>
+				emitTypeCascade(dctx, recv, [...has(dctx, Literal(name)), ...distinctHeaps(dynamicReceivers(false).filter(({ cls }) => names(cls).includes(name)))
+					.map(({ heap }) => ({ heap, emit: () => dctx.emit(I.drop, I.i32.const(1)) }))], () => dctx.emit(I.i32.const(0)), result));
 		return synthesize('<any in>', () => ({ params: [{ key: 'key', wtype: typeOf(T.STRING)!, tsType: T.STRING }, anyParam('recv', W.REF_ANY_NULLABLE)], result: 'i32' as W.Type }), (dctx, [, recv], { result }) => {
 			const keyId: Expr = Identifier('$key');
 			const owners = distinctHeaps(dynamicReceivers(false).filter(({ cls }) => names(cls).length));
 			const declares = (cls: ClassInfo) => names(cls).map((n): Expr => Binary<Expr, '==='>('===', keyId, Literal(n))).reduce((a, b) => Binary<Expr, '||'>('||', a, b));
-			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => { dctx.emit(I.drop); emitAs(declares(cls), dctx, 'i32'); } })),
+			emitTypeCascade(dctx, recv, [...has(dctx, keyId), ...owners.map(({ heap, cls }) => ({ heap, emit: () => { dctx.emit(I.drop); emitAs(declares(cls), dctx, 'i32'); } }))],
 				() => dctx.emit(I.i32.const(0)), result);
 		});
 	}
@@ -9764,7 +9810,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		return synthesize(`<any ${which}>`, () => ({ params: [anyParam('recv')], result: W.ARRAY.ref }), (dctx, [recv], { result }) => {
 			const owners = distinctHeaps(dynamicReceivers(false).filter(({ cls }) => cls.typeIndex !== -1 && cls.decl.name !== 'Map' && W.isRef(cls.thisWtype))
 				.sort((a, b) => depthOf(b.cls) - depthOf(a.cls)));
-			emitTypeCascade(dctx, recv, owners.map(({ heap, cls }) => ({ heap, emit: () => void emitEntriesOf(cls, which, dctx) })), trap(dctx), result);
+			emitTypeCascade(dctx, recv, [...dynamicObjectArms(dctx, obj => emitAs(callOn(obj, 'anyEntries', [Literal(which)]), dctx, result)),
+				...owners.map(({ heap, cls }) => ({ heap, emit: () => void emitEntriesOf(cls, which, dctx) }))], trap(dctx), result);
 		});
 	}
 

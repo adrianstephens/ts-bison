@@ -100,6 +100,32 @@ class Map<K, V> {
 }
 
 //-----------------------------------------------------------------------------
+//	DynamicObject -- a plain object with no fixed layout
+//-----------------------------------------------------------------------------
+
+// What `{[k: string]: V}` compiles to. A struct of its own, not a `Map`: through `any` it must read as its keys, never as a Map's members.
+class DynamicObject<V> {
+	private map_ = new Map<string, V>();
+
+	get(key: string): V | undefined		{ return this.map_.get(key); }
+	has(key: string): boolean			{ return this.map_.has(key); }
+	set(key: string, value: V): this	{ this.map_.set(key, value); return this; }
+	delete(key: string): boolean		{ return this.map_.delete(key); }
+	keys(): string[]					{ return this.map_.keys(); }
+	values(): V[]						{ return this.map_.values(); }
+	entries(): [string, V][]			{ return this.map_.entries(); }
+
+	// `Object.keys/values/entries` of an erased receiver: the raw `any[]` every representation answers with.
+	anyEntries(which: string): RawArray<any> {
+		const keys	= this.map_.keys();
+		const out	= new RawArray<any>(keys.length);
+		for (let i = 0; i < keys.length; i++)
+			out[i] = which === 'keys' ? keys[i] : which === 'values' ? this.map_.get(keys[i]) : [keys[i], this.map_.get(keys[i])];
+		return out;
+	}
+}
+
+//-----------------------------------------------------------------------------
 //	Set -- linear-scan implementation (see lib/map.ts's header comment for the tradeoff)
 //-----------------------------------------------------------------------------
 

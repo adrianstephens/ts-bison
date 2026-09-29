@@ -1599,6 +1599,22 @@ async function main() {
 	}
 
 	{
+		// A dynamic object (`Record<string, V>`) is its own struct: through `any` it reads, writes, tests and deletes its ENTRIES, never a Map's members.
+		const { viaAny, inAny, keysAny, delAny, delTyped } = await compile(`
+			export function viaAny(): number { const r: Record<string, any> = {}; const a: any = r; a['x'] = 3; a.y = 4; return a.x + a['y'] + r['x']; }
+			export function inAny(): number { const r: Record<string, number> = { p: 1 }; const a: any = r; const k = 'q'; return ('p' in a ? 10 : 0) + (k in a ? 100 : 0) + ('get' in a ? 1000 : 0); }
+			export function keysAny(): number { const r: Record<string, number> = { p: 1, q: 2 }; const a: any = r; return Object.keys(a).length + Object.values(a).length; }
+			export function delAny(): number { const r: Record<string, number> = { p: 1, q: 2 }; const a: any = r; delete a.p; delete a['q']; return Object.keys(r).length; }
+			export function delTyped(): number { const r: Record<string, number> = { p: 1, q: 2, s: 3 }; delete r.p; delete r['q']; return Object.keys(r).length * 10 + ('s' in r ? 1 : 0); }
+		`);
+		check("viaAny() (a dynamic object's keys through any)", viaAny(), 10);
+		check("inAny() ('k' in any over a dynamic object's entries)", inAny(), 10);
+		check("keysAny() (Object.keys/values of a dynamic object through any)", keysAny(), 4);
+		check("delAny() (delete through any drops the entry)", delAny(), 0);
+		check("delTyped() (delete r.p and r['q'] on a dynamic object)", delTyped(), 11);
+	}
+
+	{
 		// A compound assignment is its operator over the old value: `+=` concatenates onto a string, and `**=` works on any target.
 		const { strCompound, powCompound } = await compile(`
 			export function strCompound(): number { let s = 'a'; s += 1; s += 'b'; const o = { t: 'x' }; o.t += 2; return s === 'a1b' && o.t === 'x2' ? 1 : 0; }
