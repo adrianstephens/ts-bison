@@ -17,12 +17,12 @@ closure naming `Uint8Array` took it for a capture. Then `makeAsm` hit `wasm.Inst
 roots fixed: numeric keys were source text (`0x20` named "0x20", not "32" -- `numberKey`/`numberValue` in js-parser), a type
 index by a number (`T[1]`) never resolved (`T.literalKey`), and the type printer dropped `typeof f<A>`'s type args so `typeKey`
 merged instantiations (Instr: 33 members -> 546). Corpus A/B ERROR -24, all false positives.
-**Now blocking makeAsm (so likely the same ~55 decls): a CALLABLE WITH PROPERTIES** -- wasm.ts's `I.more({ i32: Object.assign(
-function(imm) {...}, { load, store... }), ... })`, type `((imm: number) => any) & { load: ... }`. No representation exists
-(`Object.assign` onto a function throws; an interface with a call signature AND members has none either). Proposed to the
-user: a closure-struct SUBTYPE `{code, env, length, ...fields}` (callable as the closure, fields by `struct.get`), built where
-the fields are known up front. Waiting on their call. Then `TreeBuilder.more`'s body is dynamic: `Object.assign(v, existing)`
-on `any`s and `(this.root as any)[k] = ...`.
+**DONE (the user chose the closure-subtype design): callable objects** -- a shape with call signature(s) and fields is a struct
+extending the closure struct ([[tison-representation-table]] has the row). wasm.ts's `I.more({ i32: Object.assign(function ...,
+{...}) })` values now compile. **Next blocker on makeAsm: `TreeBuilder.more`'s own body is dynamic** --
+`Object.assign(v, existing)` between two `any`s ("needs sources that write their keys out") and `(this.root as any)[k] = ...`.
+Not built: `Object.assign` onto an EXISTING callable object (a later mutation, not creation), and a function-typed value that
+flows into a callable-object slot other than as a literal (no fields to build it with -- honestly unsupported).
 Still open from before: C1 (a var_decl checks its initializer WIDENED -- now also `const x: 10n = 10n` is rejected);
 `test-ts-parser` dies on `dwg/` (the user's local edit skips it); tison's `Promise` is no `PromiseLike`;
 `Promise<number>.then(async z => 2)` exhausts isAssignable's depth. `assistant/diag-snippet.ts '<src>'` prints a snippet's
