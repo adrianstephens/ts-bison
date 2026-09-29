@@ -10,25 +10,27 @@ metadata:
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest (2026-09-29)
+## Latest (2026-09-29, late)
 
-`9e8a6f3` (`a ??= b` typed as `a ?? b`), `b933533` (a struct still being built -- no `final` yet, `laidOut` -- is no
-shape-match candidate). **makeAsm blocker = TreeBuilder (binary-libs wasm.ts) builds `I` by dynamic key writes.** The
-user chose option 2, "finish the dynamic object", in four steps:
-1. DONE `68e9cb5`: `{[k: string]: V}` is the lib's `DynamicObject<V>` (map.ts, wraps a Map), its own struct;
-   `isDynamicObject`; `dynamicReceivers` excludes it and `dynamicObjectArms` gives every erased cascade (key get/set/
-   delete, field read/write, `in`, `anyEntries`) an entries arm. The spread clone (`ensureAnySpreadClone`) has NO arm yet.
-2. NEXT: route `{}` to it -- a literal in an `any`/`{}`/`object` context writing out no fields (`const r: any = {}`,
-   insertFactory's `node[k] ??= {}`). Repros `assistant/tb/a.ts`, `b.ts`.
-3. A callable object gaining run-time-keyed properties (`Object.assign(anyFn, anyObj)`, `tb/c.ts`): an optional
-   dynamic-entries field on callable objects.
-4. Undecided: `build()`'s dynamic object read statically as `T` (`I.i32.load`) -- open `T`, or copy at the any->struct
-   conversion. Also `this as never` across `B<T>` -> `B<T & X>` (`tb/d.ts`; the real probe shows `TreeBuilder<any>`).
-**Found, not fixed (checker leniency, wide blast radius -- ask before starting):** an unconstrained type param is
-`addTypeParam(name, constraint ?? T.ANY)` (checker.ts 393/2922), so inside `class B<V>` `this.items` is `any[]` (tsc:
-`V[]`), `V` is assignable to `string`, and a generic call on it infers `any` -- a class instance keeps that stamp, so
-`Box.len(this.items)` (a static generic of the same class) compiles at `T = any` and fails `Array<number> -> Array<any>`
-(`tb/g.ts`). TS's model: constraint `unknown`, the param opaque.
+**DONE `302be07`: type parameters are opaque, as TS's** (the user chose TS's model before dynamic-object step 2). `resolve`
+keeps a type parameter as itself; unconstrained is `unknown` (`{}` without strictNullChecks); `unknown` is a top type only
+as a TARGET; `this` in `class C<V>` is `C<V>` (codegen's instantiation copy is stamped `instanceOf`). The commit message
+lists the ~15 TS rules the change exposed as missing, each implemented. **Scale:** fluent builders (`B<T & F<T>>`) double
+per step, so printed keys (`typeKey`) are exponential there -- use `T.typeId` (structural hash, DAG-linear) for any
+equality/cache/set key on types; `resolve` also caches expensive kinds by scoped `typeId`.
+Survey (SURVEY_HEAP_MB=4096 -- the default 2 GB OOMs on wasm.ts now): 314/341 compile, top row `EnumValue<EnumType>` has
+no representation (6, wasm.ts); **backend.ts's first slice still exceeds 4 GB** (being measured). Corpus +145 vs
+`0e3b11b`, but 120 are true positives in a test with no `.errors.txt` and most others match real tsc
+(`assistant/tsc-classify.ts` runs real tsc on corpus files; TS 6 defaults `strict` ON, the corpus assumes OFF). 6 genuine
+FPs left (listed in the commit). Instruments: `assistant/esnext-snippet.ts '<src>'` checks a snippet against
+lib.esnext.full exactly as test-checker does; `probe-decl.ts` prints a throw's stack with `STACK=1`.
+
+**Dynamic objects (TreeBuilder in binary-libs wasm.ts), four steps, the user chose option 2:**
+1. DONE `68e9cb5`: `{[k: string]: V}` is the lib's `DynamicObject<V>` (map.ts); `dynamicObjectArms` in every erased cascade.
+   The spread clone (`ensureAnySpreadClone`) has NO arm yet.
+2. NEXT: route `{}` to it -- a literal in an `any`/`{}`/`object` context writing out no fields. Repros `assistant/tb/a.ts`, `b.ts`.
+3. A callable object gaining run-time-keyed properties (`Object.assign(anyFn, anyObj)`, `tb/c.ts`).
+4. Undecided: the built dynamic object read statically as `T`; `this as never` across instantiations (`tb/d.ts`).
 
 ## Before (2026-09-28, evening)
 
