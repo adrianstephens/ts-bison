@@ -246,6 +246,9 @@ export interface FinallyGuard {
 };
 
 
+// The closure struct's own fields (code, env, length), leading a callable object's struct, immutable as they are there.
+export const CALLABLE_PREFIX = 3;
+
 // A method-bearing struct: a real class, a synthesized object shape, or a builtin operator's owner. Only the
 // physical facts live here. What a method DECLARES (`decl`, `methodDecls`, the TS type it was checked
 // against) stays with the language -- and so must `declScope`, because `Scope` belongs to type-utils, which
@@ -263,6 +266,8 @@ export class ClassInfo {
 	// `fields`/`fieldIndex` are pre-seeded with the superclass's own, in order, so wasm-GC's ordered-prefix
 	// field-subtyping holds automatically.
 	superClass?:	ClassInfo;
+	// A callable object with properties: its struct extends this closure's, whose fields are its first `CALLABLE_PREFIX`.
+	callable?:		ClosureType;
 
 	// `typeIndex` is -1 while this class has no struct type: one is allocated once `fields` is populated, and a
 	// constructor that returns a scalar never gets one at all.
@@ -696,8 +701,9 @@ export class Types extends Array<wasm.SubType> {
 
 	// One closure struct per call signature -- `closureBase` plus that signature's own func type, which the
 	// caller renders (a signature's params/results are the language's `Type`s, not the section's).
+	// Not final: a callable object with properties extends it (`ClassInfo.callable`).
 	closure(funcTypeIndex: number): number {
-		return this.register({ final: true, supertypes: [this.closureBase()], type: { kind: 'struct', fields: [
+		return this.register({ final: false, supertypes: [this.closureBase()], type: { kind: 'struct', fields: [
 			{ type: { ref: funcTypeIndex, nullable: false }, mut: false },
 			{ type: { ref: this.envBase(), nullable: false }, mut: false },
 			{ type: 'i32', mut: false },

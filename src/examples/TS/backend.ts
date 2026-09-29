@@ -1147,6 +1147,10 @@ function accessorKey(kind: 'get' | 'set', name: string): string {
 	return `${kind}:${name}`;
 }
 
+// Call signatures alone are a plain closure; with fields beside them, a callable object (`ClassInfo.callable`).
+const onlyCalls = (members: readonly TS.TypeMember[]) => members.length > 0 && members.every(m => m.type === 'call');
+const isStructLayout = (members: readonly TS.TypeMember[]) => !onlyCalls(members) && members.every(m => m.type === 'property' || m.type === 'method' || m.type === 'call');
+
 // A structural shape's expando identity: its member names. A named shape and its anonymous twin share it, so they get
 // the same expando fields and `layoutTwin` can still merge them.
 function shapeKey(members: readonly TS.TypeMember[]): string {
@@ -2898,6 +2902,14 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			typeOfActive.delete(t);
 		}
 	}
+	// A shape's call signatures as one closure. Every overload must resolve: a partial merge would silently
+	// misrepresent the physical signature rather than fall through to the caller's own unresolved-type error.
+	function callSignaturesWtype(members: TS.TypeMember[]): W.ClosureType | undefined {
+		const sigs		= members.filter(m => m.type === 'call').map(closureSigParts);
+		const merged	= sigs.every((s): s is FullSig => !!s) ? mergeOverloadSigs(sigs) : undefined;
+		return merged && closureWtype(merged);
+	}
+
 	function typeOfUncached(t: Type): W.Type | undefined {
 		// A machine type's representation is the slot it names, which resolving (to its value type) would lose.
 		if (T.machineOf(t, global))
@@ -2955,15 +2967,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				// A NUMBER index signature (`ArrayLike<T>`) is met by arrays, strings, typed arrays and plain objects alike: no one layout.
 				if (resolved.members.some(m => m.type === 'index' && m.paramType.type === 'ref' && m.paramType.name === 'number'))
 					return W.REF_ANY;
-				if (resolved.members.length && resolved.members.every(m => m.type === 'call')) {
-					const sigs = resolved.members.map(closureSigParts);
-					// Every overload must resolve, or this isn't attempted at all -- a partial merge would silently
-					// misrepresent the physical signature rather than fall through to the caller's own unresolved-type error.
-					if (sigs.every((s): s is FullSig => !!s)) {
-						const merged = mergeOverloadSigs(sigs);
-						if (merged)
-							return closureWtype(merged);
-					}
+				if (onlyCalls(resolved.members)) {
+					const closure = callSignaturesWtype(resolved.members);
+					if (closure)
+						return closure;
 				}
 				break;
 			}
@@ -4024,6 +4031,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	function coerceTop(got: W.Type, ctx: FunctionContext, want: W.Type): void {
 		if (W.typeEq(got, want))
 			return;
+		// A callable object IS its closure (a wasm subtype), so it meets a function slot as that closure would.
+		const callable = W.isClosure(want) ? callableOf(got) : undefined;
+		if (callable)
+			return coerceTop(callable, ctx, want);
 
 		// Differing only in result, or having FEWER params than `want` declares, is ordinary JS/TS callback convention (`arr.map(x =>
 		// x*2)` ignoring `index`/`array`) -- wrap rather than reject. A real incompatibility in a shared param position, or `got`
@@ -4858,8 +4869,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		// A local's own slot, not its checker type rebuilt: an unannotated parameter with a default has no representation of its own.
 		const physical	= callee.type === 'identifier' && ctx.resolvesName(callee.name) ? ctx.resolvedWtype(callee.name) : wtypeOf(callee, ctx);
-		const narrowed	= !W.isClosure(physical) && isFunctionTyped(callee, ctx) ? typeOf(ctx.narrowedTypeOf(callee)) : undefined;
-		const closure	= W.isClosure(physical) ? physical : W.isClosure(narrowed) ? narrowed : undefined;
+		const narrowed	= !closurePart(physical) && isFunctionTyped(callee, ctx) ? typeOf(ctx.narrowedTypeOf(callee)) : undefined;
+		const closure	= closurePart(physical) ?? closurePart(narrowed);
 		if (closure)
 			return { kind: 'closure', wtype: closure, optional: !!e.optional };
 		if ((T.isAny(ctx.narrowedTypeOf(callee)) || physicallyAny(callee, ctx)) && !e.arguments.some(a => a.type === 'spread'))
@@ -4870,7 +4881,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// What no module declares -- a builtin, a host import, a class -- is known by name alone.
 	function namedCallee(name: string, e: CallNode, ctx: FunctionContext): Callee | undefined {
 		const home = ctx.homeModule;
-		if (ctx.resolvesName(name) || isModuleValue(name, ctx) || W.isClosure(lazyGlobalFor(name, ctx)?.wrapper.result))
+		if (ctx.resolvesName(name) || isModuleValue(name, ctx) || closurePart(lazyGlobalFor(name, ctx)?.wrapper.result))
 			return undefined;
 		if (builtins.has(name) || moduleAsmBuiltins.has(homeKey(home, name)) || funcs.has(name))
 			return { kind: 'function', name, home };
@@ -5053,10 +5064,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// Not a declared method -- a closure-typed *field* called via member syntax ('this.step(v)') is a real, general
 			// capability: read the field off the receiver already on the stack, then the same call_ref dance `case 'call'` does.
 			const fieldIndex = owner.fieldIndex.get(name);
-			const fieldWtype = fieldIndex !== undefined ? owner.fields[fieldIndex].wtype : undefined;
-			if (W.isClosure(fieldWtype)) {
+			const fieldClosure = closurePart(fieldIndex !== undefined ? owner.fields[fieldIndex].wtype : undefined);
+			if (fieldClosure) {
 				ctx.emit(I.struct.get(owner.typeIndex, fieldIndex!));
-				return emitClosureCall(fieldWtype, sourceArgs(name, fieldWtype, args, ctx), ctx);
+				return emitClosureCall(fieldClosure, sourceArgs(name, fieldClosure, args, ctx), ctx);
 			}
 			if (process.env.MDBG)
 				console.error('MDBG', name, 'owner', owner.name, new Error().stack!.split('\n').slice(2, 8).join('\n'));
@@ -5240,6 +5251,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const target	= call.target;
 		const tsType	= ctx.narrowedTypeOf(target);
 		const wtype		= typeOf(tsType);
+		if (W.isClosure(wtype)) {
+			const result	= typeOf(ctx.typeAt(e));
+			const cls		= W.isRef(result) ? classes.get(result.ref) : undefined;
+			if (!cls?.callable)
+				throw `'Object.assign' onto a function: '${T.typeKey(ctx.typeAt(e))}' is no callable object`;
+			return emitCallableObject(cls, target, call.writes, ctx);
+		}
 		if (!W.isRef(wtype))
 			throw `'Object.assign': '${T.typeKey(tsType)}' is not an object to assign onto`;
 		const name	= `$assign$${ctx.tempCounter++}`;
@@ -5252,6 +5270,39 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		}
 		ctx.emit(I.local.get(local.index));
 		return wtype;
+	}
+
+	// A function given its properties where it is made (`Object.assign(fn, {k: v})`, a literal typed as a callable object) is built as one
+	// callable object: a struct cannot gain fields later. `fn` and each value run in written order, then fill the struct in its layout's.
+	function emitCallableObject(cls: ClassInfo, fn: Expr, writes: { key: string; value: Expr }[], ctx: FunctionContext): W.Type {
+		const callable = cls.callable!;
+		const { structTypeIndex } = ensureClosureType(callable.closure);
+		const held = ctx.temp(`$fn$${ctx.tempCounter++}`, callable);
+		if (fn.type === 'arrow' || fn.type === 'function')
+			emitClosureLiteral(fn, ctx, false, callable);
+		else
+			emitAs(fn, ctx, callable);
+		ctx.emit(I.local.set(held));
+		const values = new Map(writes.map(w => {
+			const field = cls.fields[cls.fieldIndex.get(w.key) ?? -1];
+			if (!field)
+				throw `unknown field '${w.key}'`;
+			const local = ctx.temp(`$field$${ctx.tempCounter++}`, field.wtype);
+			emitAs(w.value, ctx, field.wtype);
+			ctx.emit(I.local.set(local));
+			return [w.key, local];
+		}));
+		for (let i = 0; i < W.CALLABLE_PREFIX; i++)
+			ctx.emit(I.local.get(held), I.struct.get(structTypeIndex, i));
+		for (const f of cls.fields.slice(W.CALLABLE_PREFIX)) {
+			const local = values.get(f.name);
+			if (local !== undefined)
+				ctx.emit(I.local.get(local));
+			else
+				ctx.emitDefaultValue(f.wtype, types, toValType);
+		}
+		ctx.emit(I.struct.new(cls.typeIndex));
+		return cls.thisType;
 	}
 
 	// Operands (a receiver, an index) are emitted at a representation their `emit` is given; `load` makes the value, `store` takes it above them.
@@ -5381,9 +5432,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						});
 					} };
 				}
-				// Every non-nullish member a closure: the closure struct stores `CLOSURE_FIELDS` itself.
+				// Every non-nullish member a closure (or callable object): the closure struct stores `CLOSURE_FIELDS` itself.
 				const closureField = CLOSURE_FIELDS.get(prop);
-				if (closureField !== undefined && T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).every(m => W.isClosure(typeOf(m)))) {
+				if (closureField !== undefined && T.unionMembers(t, ctx.scope).filter(m => !T.isNullish(m, ctx.scope)).every(m => closurePart(typeOf(m)))) {
 					const base = types.closureBase();
 					return { wtype: 'u32', operands: [receiver(W.REF_ANY_NULLABLE)], load: () => ctx.emit(I.ref.cast(base), I.struct.get(base, closureField)) };
 				}
@@ -7084,8 +7135,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// Closures: a captured arrow/function-expression literal compiles to a 2-field `{code, env}`
 			// wasm-GC struct -- building it here is "closure creation"; `case 'call'` handles *using* the result. v1 restrictions are all explicit throws, never silent misbehavior.
 			case 'arrow':
-			case 'function':
-				return emitClosureLiteral(e, ctx, false, want);
+			case 'function': {
+				const target = W.isRef(want) ? classes.get(want.ref) : undefined;
+				return target?.callable ? emitCallableObject(target, e, [], ctx) : emitClosureLiteral(e, ctx, false, want);
+			}
 
 			default:
 				throw `unsupported expression '${e.type}'`;
@@ -7845,7 +7898,18 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// same-shaped signatures legitimately differ in `resolvedParams` (see `case 'function'`), while `ensureClosureType` already memoizes by shape, so a
 	// shape-keyed store would answer with the wrong one.
 	const closureBindings = new WeakMap<W.ClosureSig, FuncSig>();
-	function closureWtype(sig: FuncSig): W.Type {
+	// The closure a callable object carries, as a value of its own nullability.
+	function callableOf(w: W.Type | undefined): W.ClosureType | undefined {
+		if (!W.isRef(w))
+			return undefined;
+		const callable = classes.get(w.ref)?.callable;
+		return callable && { ...callable, nullable: w.nullable };
+	}
+	// What calls a value of `w`: a closure, or a callable object's own.
+	function closurePart(w: W.Type | undefined): W.ClosureType | undefined {
+		return W.isClosure(w) ? w : callableOf(w);
+	}
+	function closureWtype(sig: FuncSig): W.ClosureType {
 		closureBindings.set(sig, sig);
 		return { closure: sig };
 	}
@@ -8599,19 +8663,37 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return;
 		info.fields		= [...base.fields.map(f => ({ name: f.name, wtype: f.wtype, optional: f.optional })), ...info.fields.filter(f => !inherited.has(f.name))];
 		info.fieldIndex	= new Map(info.fields.map((f, i) => [f.name, i]));
-		(types.get(info.typeIndex) as { type: { fields: { type: wasm.ValType; mut: boolean }[] } }).type.fields
-						= info.fields.map(f => ({ type: toValType(f.wtype), mut: true }));
+		(types.get(info.typeIndex) as { type: { fields: wasm.FieldType[] } }).type.fields = structFields(info);
 		linkSupertype(info, base);
 		(subtypesOf.get(info) ?? []).forEach(sub => relayoutOverBase(sub, info));
 	}
 
+	// A callable object's closure prefix is immutable, as in the closure struct it extends.
+	function structFields(info: ClassInfo): wasm.FieldType[] {
+		return info.fields.map((f, i) => ({ type: toValType(f.wtype), mut: !info.callable || i >= W.CALLABLE_PREFIX }));
+	}
+
 	function buildObjectShape(key: string, members: TS.TypeMember[], thisTsType: Type, declName: string, everFinal: boolean, shape = shapeKey(members)): ClassInfo {
+		// Before this struct's own index: a supertype must precede its subtypes in the type section.
+		const calls			= members.some(m => m.type === 'call');
+		const callable		= calls ? callSignaturesWtype(members) : undefined;
+		if (calls && !callable)
+			throw `object-shape type '${declName}' has a call signature with no representation`;
+		const closureType	= callable && ensureClosureType(callable.closure);
 		const info = new ClassInfo(key, types.add({kind: 'struct', fields: []}), { name: declName, body: [] }, thisTsType);
 		info.thisWtype = { ref: key };
 		classes.set(key, info);
 
+		if (closureType) {
+			info.callable = callable;
+			info.addField('#code', { typeIndex: closureType.funcTypeIndex });
+			info.addField('#env', { typeIndex: types.envBase() });
+			info.addField('#length', 'i32');
+		}
 		for (const m of members) {
 			switch (m.type) {
+				case 'call':
+					break;
 				case 'property':
 				case 'method': {
 					const key = T.memberKey(m.key);
@@ -8629,10 +8711,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		addExpandoFields(info, shape);
 		types.set(info.typeIndex, {
 			final: everFinal,
-			supertypes: [], type: {
-				kind: 'struct',
-				fields: info.fields.map(f => ({ type: toValType(f.wtype), mut: true })),
-			}
+			supertypes: closureType ? [closureType.structTypeIndex] : [],
+			type: { kind: 'struct', fields: structFields(info) },
 		});
 		const waiting = pendingSupertypes.get(info);
 		if (waiting) {
@@ -8675,7 +8755,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// An index-signature-shaped object (`Partial<T>`, `Record<string,V>`, ...) isn't a fixed-field struct at all -- `ownerFor`'s caller already
 		// has a real, more appropriate fallback for this shape (`indexSignatureValueType`, the `Map`-backed path) once `ensureClass` declines here.
 
-		if (resolved.members.some(m => m.type !== 'property' && m.type !== 'method'))
+		if (!isStructLayout(resolved.members))
 			return undefined;
 
 		// Shared with the structurally-identical ANONYMOUS shape under `ensureAnonObjectShape`'s own `T.typeKey` identity: `type A = { n: number }`
@@ -8791,7 +8871,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	const anonShapeVetting = new Set<string>();
 
 	function ensureAnonObjectShape(obj: TS.ObjectType): ClassInfo | undefined {
-		if (obj.members.some(m => m.type !== 'property' && m.type !== 'method'))
+		if (!isStructLayout(obj.members))
 			return undefined;
 		const key		= T.typeKey(obj);
 		const existing	= classes.get(key);
@@ -8803,7 +8883,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		// The case that forced it: a namespace object (`import * as T`) is a valid object TYPE whose members include classes and type aliases, yet is never a value.
 		anonShapeVetting.add(key);
 		try {
-			if (obj.members.some(m => m.type === 'property' && !(m.typeAnnotation && typeOf(m.typeAnnotation))))
+			if (obj.members.some(m => m.type === 'property' && !(m.typeAnnotation && typeOf(m.typeAnnotation)))
+				|| (obj.members.some(m => m.type === 'call') && !callSignaturesWtype(obj.members)))
 				return undefined;
 		} finally {
 			anonShapeVetting.delete(key);
@@ -9760,8 +9841,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// A method written in an object literal (or a class's arrow field) is a closure held in a field of that name.
 			const held = [...classes.values()].flatMap(cls => {
 				const idx	= cls.fieldIndex.get(name);
-				const wt	= idx === undefined || cls.typeIndex === -1 || methods.some(m => m.heap === cls.typeIndex) ? undefined : cls.fields[idx].wtype;
-				if (!W.isClosure(wt))
+				const wt	= idx === undefined || cls.typeIndex === -1 || methods.some(m => m.heap === cls.typeIndex) ? undefined : closurePart(cls.fields[idx].wtype);
+				if (!wt)
 					return [];
 				const sig	= closureSigOf(wt);
 				return (sig.hasRest || sig.params.length >= argTs.length) && (want === 'void' || fits(sig.result, want)) ? [{ cls, idx: idx!, wt, sig }] : [];

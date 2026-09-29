@@ -582,6 +582,8 @@ export function mergeIntersection(t: Type): Type {
 					otherMembers.push(m);
 				}
 			}
+		} else if (part.type === 'function') {
+			otherMembers.push({ ...part, type: 'call' });
 		} else {
 			nonObject.push(part);
 		}

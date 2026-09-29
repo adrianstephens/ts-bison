@@ -10538,6 +10538,31 @@ async function main() {
 	}
 
 	{
+		// A callable object: a function with properties, built by `Object.assign` or from a literal typed as one.
+		const { callableAssign, callableParam, callableField, callableLiteral, callableOptional } = await compile(`
+			type Op = ((n: number) => number) & { name2: string; scale: number };
+			const double: Op = Object.assign((n: number) => n * 2, { name2: 'double', scale: 2 });
+			const inc = Object.assign(function (n: number) { return n + 1; }, { name2: 'inc', scale: 1 });
+			function run(op: Op, x: number): number { return op(x) * op.scale + op.name2.length; }
+			function apply(g: (n: number) => number, x: number): number { return g(x); }
+			export function callableAssign(): number { return inc(1) + inc.scale + inc.length + apply(double, 5); }
+			export function callableParam(): number { const ops: Op[] = [double, inc]; let t = 0; for (const o of ops) t += run(o, 5); return t; }
+			const table = { i32: Object.assign(function (imm: number) { return imm * 3; }, { load: (o: number) => o + 100 }) };
+			export function callableField(): number { return table.i32(2) + table.i32.load(1); }
+			interface Counter { (n: number): number; step: number }
+			function make(step: number): Counter { const c: Counter = ((n: number) => n + c.step) as Counter; c.step = step; return c; }
+			export function callableLiteral(): number { const c = make(5); return c(1) + c.step; }
+			interface Named { (s: string): number; label?: string }
+			export function callableOptional(): number { const n: Named = (s: string) => s.length; n.label = 'x'; return n('abc') + (n.label?.length ?? 0); }
+		`);
+		check('callableAssign() (Object.assign onto a function; called, read, passed as a function)', callableAssign(), 14);
+		check('callableParam() (a callable object as a typed parameter and array element)', callableParam(), 35);
+		check('callableField() (a field holding a callable object)', callableField(), 107);
+		check('callableLiteral() (a literal typed as an interface with a call signature)', callableLiteral(), 11);
+		check('callableOptional() (an optional property on a callable interface)', callableOptional(), 4);
+	}
+
+	{
 		// TStoWasm assumes `ast` already went through TStypeCheck (which stamps `ast.scope`) -- calling it
 		// on a freshly parsed, never-checked program should fail loudly instead of silently doing the wrong thing.
 		try {
