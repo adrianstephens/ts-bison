@@ -4,13 +4,22 @@ description: LIVE cold-start state for the wasm-backend work — where things st
 metadata:
   node_type: memory
   type: project
-  modified: 2026-09-28
+  modified: 2026-09-29
 ---
 
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest (2026-09-28, evening)
+## Latest (2026-09-29)
+
+`9e8a6f3` (`a ??= b` typed as `a ?? b`; was the right side alone) and `b933533` (a struct still being built -- no `final`
+yet, `laidOut` -- is no shape-match candidate; `new B({})` had registered `{}` as `B<{}>`). **makeAsm is blocked on a
+DESIGN question put to the user:** TreeBuilder (binary-libs wasm.ts) builds `I` by dynamic key writes. Repros in
+`assistant/tb/`: `const r: any = {}; r[k] = v` traps (`ensureAnyKey('set')` has no `#ext` arm; `{}` is a field-less
+struct); `Object.assign(anyFn, anyObj)` is unsupported; `this as never` from `B<T>` to `B<T & X>` cannot convert
+(per-instantiation structs). The built object is then read statically as `T`. Decide the representation first.
+
+## Before (2026-09-28, evening)
 
 Survey top row `unresolved identifier 'Uint8Array'` (55) is CLOSED: `LIB_DECLS` skipped the lib's `declare global` vars, so a
 closure naming `Uint8Array` took it for a capture. Then `makeAsm` hit `wasm.Instr` narrowing to `never` under `'k' in i`; three
