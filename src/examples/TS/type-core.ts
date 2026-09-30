@@ -1036,7 +1036,6 @@ function isAbstract(t: Type, scope: Scope): boolean {
 			return !t.typeArgs && !t.name.includes('.') && !INTRINSIC_TYPES.has(t.name) && !isClassRef(t, home) && (!home.type(t.name) || !!home.type(t.name)?.isTypeParam);
 		}
 		case 'indexed_access':	return isAbstract(t.object, scope) || isAbstract(t.index, scope);
-		case 'keyof':			return isAbstract(t.argument, scope);
 		default:				return false;
 	}
 }
