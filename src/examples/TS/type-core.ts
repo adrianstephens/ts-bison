@@ -62,19 +62,21 @@ export const NUMERIC	= TS.UnionType([NUMBER, BIGINT]);
 // ===================================================================
 
 export const tocode = printer({newline:'', indent:'', spaceAfterColon: false, spaceAfterComma: false, spaceAroundOps: false});
-export function typeKey(t: Type) { return tocode.type(t); }
+export function typeKey(t: Type) { const k = tocode.type(t); if (process.env.XK && k.length > 200000) { const st = new Error().stack!.split('\n').slice(2, 6).join(' | '); const g = ((globalThis as any).__xks ??= new Set()); if (g.size < 3 && !g.has(st)) { g.add(st); console.error('XKSTACK', k.length, st); } } return k; }
 
 // A type's structural identity, linear in its DAG where `typeKey` prints the tree: a type naming a part twice at each of n steps
-// (`B<T & F<T>>`, chained) prints 2^n of it. A hash over what `typeKey` prints (scopes, origins, freshness aside), memoized per
-// node and retaining nothing: two independent 53-bit hashes, so equal ids are equal types for any key this checker makes.
-const UNPRINTED	= new Set(['declScope', 'origin', 'fresh', 'frozen']);
-const typeIds	= [new WeakMap<object, string>(), new WeakMap<object, string>()];
+// (`B<T & F<T>>`, chained) prints 2^n of it. Two independent 53-bit hashes over what `typeKey` prints, memoized on the node.
+// What `typeKey` never prints: scopes, origins, freshness, and the checker's stamps on AST nodes inside a type (a default's `checkedType`).
+const UNPRINTED	= new Set(['declScope', 'origin', 'fresh', 'frozen', 'pos', 'scope', 'memo', 'checkedType', 'checkedCall', 'contextualType',
+	'flowSlot', 'flowType', 'instanceOf', 'inferredReturn', 'testedForAbsence']);
+// Memoized ON the node, under symbols `Object.keys` never lists: a WeakMap entry per node cost more than the node itself.
+const TYPE_ID	= [Symbol('typeId'), Symbol('scopedTypeId')];
 const scopeIds	= new WeakMap<Scope, number>();
 let nextScopeId	= 0;
 // `scoped`: declaration scopes count too, each by identity -- equal ids then RESOLVE equally (`resolve`'s structural cache).
 export function typeId(t: Type, scoped = false): string {
-	const memo	= typeIds[+scoped];
-	const known	= memo.get(t);
+	const memo	= TYPE_ID[+scoped];
+	const known	= (t as Record<symbol, string | undefined>)[memo];
 	if (known !== undefined)
 		return known;
 	const scopeId = (sc: Scope) => scopeIds.get(sc) ?? (scopeIds.set(sc, nextScopeId), nextScopeId++);
@@ -86,8 +88,12 @@ export function typeId(t: Type, scoped = false): string {
 	const fields = (o: object) => Object.keys(o).filter(k => !(scoped && k === 'declScope' ? false : UNPRINTED.has(k)) && typeof (o as Record<string, unknown>)[k] !== 'function').sort()
 		.map(k => `${k}:${part((o as Record<string, unknown>)[k])}`);
 	const sig	= fields(t).join(';');
-	const id	= `${hash53(sig, 0)}.${hash53(sig, 0x9e3779b9)}`;
-	memo.set(t, id);
+	const id	= `${hash53(sig, 0).toString(36)}.${hash53(sig, 0x9e3779b9).toString(36)}`;
+	// A node reached again while its own id was computed (a type containing itself) was given one first.
+	const set = (t as Record<symbol, string | undefined>)[memo];
+	if (set !== undefined)
+		return set;
+	Object.defineProperty(t, memo, { value: id });
 	return id;
 }
 // cyrb53: a well-mixed 53-bit string hash.
@@ -1270,7 +1276,7 @@ function reduceIntersection(t: TS.IntersectionType, scope: Scope, depth: number)
 	// names no unbound type parameter -- a deferred conditional over one resolves to the UNION of its branches, which collapses
 	// to `unknown` too, and dropping that would answer a question still waiting on the instantiation.
 	const kept			= raw.filter((_, i) => !((isRef(res[i], 'unknown') && !mentionsAbstract(raw[i], scope)) || (hasObject && isEmpty(res[i])) || (unitDomain && units[i] === undefined && res[i].type === 'ref' && doms[i] === unitDomain))
-		&& !seen.has(typeKey(res[i])) && (seen.add(typeKey(res[i])), true));
+		&& !seen.has(typeId(res[i])) && (seen.add(typeId(res[i])), true));
 
 	return kept.length === raw.length ? undefined : !kept.length ? UNKNOWN : kept.length === 1 ? kept[0] : TS.IntersectionType(kept);
 }
@@ -1306,15 +1312,15 @@ function resolveAliasBody(scope: Scope, alias: object, args: readonly Type[], bo
 	}
 }
 
-const STRUCTURALLY_CACHED = new Set<Type['type']>(['intersection', 'conditional', 'mapped', 'ref']);
+const STRUCTURALLY_CACHED = new Set<Type['type']>(['intersection', 'conditional', 'mapped']);
 export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): Type {
 	const idx = stopAtRef ? 1 : 0;
 	const slot = scope.resolveCache?.get(t);
 	if (slot?.[idx] !== undefined)
 		return slot[idx];
 	// An expensive kind is also cached by STRUCTURE: substitution rebuilds equal types as new objects, which the identity cache misses.
-	const sid = STRUCTURALLY_CACHED.has(t.type) && (t.type !== 'ref' || t.typeArgs) ? typeId(t, true) : undefined;
-	const byId = sid !== undefined ? scope.resolveCacheById?.get(sid)?.[idx] : undefined;
+	const sid = STRUCTURALLY_CACHED.has(t.type) ? typeId(t, true) : undefined;
+	const byId = sid !== undefined ? scope.resolveCacheById?.get(sid)?.[idx]?.deref() : undefined;
 	if (byId !== undefined)
 		return byId;
 
@@ -1343,7 +1349,7 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 	scope.resolveCache.set(t, entry);
 	if (sid !== undefined) {
 		const byIdEntry = (scope.resolveCacheById ??= new Map).get(sid) ?? [undefined, undefined];
-		byIdEntry[idx] = result;
+		byIdEntry[idx] = new WeakRef(result);
 		scope.resolveCacheById.set(sid, byIdEntry);
 	}
 	return result;
@@ -3507,7 +3513,8 @@ export class Scope {
 	//caches
 	resolving?:				Set<Type>;
 	resolveCache?: 			WeakMap<Type, [Type | undefined, Type | undefined]>;
-	resolveCacheById?:		Map<string, [Type | undefined, Type | undefined]>;
+	// Held weakly: keyed by structure, it would otherwise keep every type it ever resolved alive for the scope's lifetime.
+	resolveCacheById?:		Map<string, [WeakRef<Type> | undefined, WeakRef<Type> | undefined]>;
 	lookupMemberCache?:		WeakMap<Type, Map<string, Type | undefined>>;
 
 	// This scope IS the global declaration space: the top level of a SCRIPT (a file with no top-level
