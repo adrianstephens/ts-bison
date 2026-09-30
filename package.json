@@ -10,7 +10,9 @@
 	"exports": {
 		".": "./dist/tison.js",
 		"./tableCache": "./dist/tableCache.js",
-		"./rrule": "./dist/rrule.js"
+		"./rrule": "./dist/rrule.js",
+		"./ast": "./dist/ast.js",
+		"./walker": "./dist/walker.js"
 	},
 	"files": [
 		"dist/**/*.{js,d.ts}",

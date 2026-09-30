@@ -1,6 +1,6 @@
 # tison
 
-The parser generator only: `src/` is core, lalr, peg, rrule, tableCache and the `tison.ts` barrel. The
+The parser generator only: `src/` is core, lalr, peg, rrule, tableCache and the `tison.ts` barrel, plus `ast.ts`/`walker.ts` (shared AST node constructors and walker types for parsers built on it). The
 compiler infrastructure built on it (language front ends, VSDG, wasm back end) is `../compiler`.
 
 The workspace rules still apply here -- in particular "Fix problems; never work around them", spelled out in

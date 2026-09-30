@@ -1,6 +1,6 @@
 ## Scope
 
-`tison/` is the parser generator only (`src/`: core, lalr, peg, rrule, tableCache, tison). The compiler
+`tison/` is the parser generator only (`src/`: core, lalr, peg, rrule, tableCache, tison) plus `ast.ts` and `walker.ts` -- the shared AST node constructors and generic walker types that parsers built on tison use (exported as `@isopodlabs/tison/ast` / `/walker`). The compiler
 infrastructure built on it — TS/JS/C++/Python front ends, the VSDG middle end, the wasm back end, and the
 self-hosting work — moved to `../compiler` (2026-09-30); its memories are in `../compiler/memory/MEMORY.md`.
 
