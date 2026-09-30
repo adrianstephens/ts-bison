@@ -18,8 +18,11 @@ as a TARGET; `this` in `class C<V>` is `C<V>` (codegen's instantiation copy is s
 lists the ~15 TS rules the change exposed as missing, each implemented. **Scale:** fluent builders (`B<T & F<T>>`) double
 per step, so printed keys (`typeKey`) are exponential there -- use `T.typeId` (structural hash, DAG-linear) for any
 equality/cache/set key on types; `resolve` also caches expensive kinds by scoped `typeId`.
-Survey (SURVEY_HEAP_MB=4096 -- the default 2 GB OOMs on wasm.ts now): 314/341 compile, top row `EnumValue<EnumType>` has
-no representation (6, wasm.ts); **backend.ts's first slice still exceeds 4 GB** (being measured). Corpus +145 vs
+Survey: run with **SURVEY_HEAP_MB=6144** -- backend.ts slice 0 peaks at 6.1 GB (1303 s; the pre-`302be07` compiler needed
+4.1 GB, so the 2 GB default never fit it). `da19727` cut the rest: `typeId` lives on the node and skips checker stamps,
+resolve's structural cache is weak. 314/341 compile; top row `EnumValue<EnumType>` has no representation (6, wasm.ts).
+Instruments for memory: `assistant/inspect-heap.mjs <port> [secs]` (live-allocation sampling by caller, the twin of
+`inspect-profile.mjs`); a crashed probe writes no `--cpu-prof`, so attach an inspector instead. Corpus +145 vs
 `0e3b11b`, but 120 are true positives in a test with no `.errors.txt` and most others match real tsc
 (`assistant/tsc-classify.ts` runs real tsc on corpus files; TS 6 defaults `strict` ON, the corpus assumes OFF). 6 genuine
 FPs left (listed in the commit). Instruments: `assistant/esnext-snippet.ts '<src>'` checks a snippet against
