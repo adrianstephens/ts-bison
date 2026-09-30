@@ -107,6 +107,31 @@ function noCaseMatched(stmt: Stmt & { type: 'switch' }): Expr | undefined {
 		.reduce<Expr | undefined>((acc, t) => acc ? { type: 'binary', operator: '&&', left: acc, right: t } : t, undefined);
 }
 
+// TS's higher-order inference: a generic function argument to a generic call returning a plain function keeps its type parameters,
+// renamed fresh and left free; those the result mentions become the result's own (`wrap(list)` is `<T>(a: T) => T[]`).
+// Each lifted parameter is bound in `liftScope` and every ref to it carries that scope, so it resolves (with its constraint) wherever it goes.
+function liftGeneric(t: Type, scope: Scope, lifted: TS.TypeParam[], liftScope: Scope): Type {
+	const f = T.resolveOwn(t, scope);
+	if (f.type !== 'function' || !f.typeParams?.length)
+		return t;
+	const refs = new Map(f.typeParams.map(p => [p.name, T.withScope(TS.RefType(T.freshTypeParamName(p.name)), liftScope)] as const));
+	for (const p of f.typeParams) {
+		const param = { ...p, name: refs.get(p.name)!.name, constraint: p.constraint && T.substituteType(p.constraint, refs) };
+		liftScope.addTypeParam(param.name, param.constraint ?? T.UNKNOWN);
+		lifted.push(param);
+	}
+	return T.substituteType({ ...f, typeParams: undefined }, refs);
+}
+const isGenericFunction = (t: Type, scope: Scope) => {
+	const f = T.resolveOwn(t, scope);
+	return f.type === 'function' && !!f.typeParams?.length;
+};
+function withLifted(t: Type | undefined, lifted: TS.TypeParam[], scope: Scope): Type | undefined {
+	const f		= lifted.length && t ? T.resolveOwn(t, scope) : undefined;
+	const used	= f?.type === 'function' ? lifted.filter(p => T.mentionsTypeParam(f, p.name)) : [];
+	return used.length ? { ...f as TS.FunctionType, typeParams: used } : t;
+}
+
 // A declared callback param is routinely a union (lib.d.ts's `((value: T) => R) | undefined | null` style for nullable
 // callbacks, e.g. `Promise.then`) -- dig through it to find the function/constructor alternative.
 function resolveFnMember(t: Type, scope: Scope): TS.CallSig | undefined {
@@ -250,7 +275,8 @@ function candidateFits(c: TS.CallSig, args: Expr[], scope: Scope, typeArgs?: Typ
 // Returns the contextual signature it resolved, so a caller can also take its RETURN type -- an
 // unannotated callback needs that to type its own body (`xs.map(x => [a, b])` against a `[K, V][]`
 // parameter), not just its parameters.
-function applyContextualParams(params: JS.Param<Type>[], expected: Type | undefined, scope: Scope) {
+function applyContextualParams(fn: { params: JS.Param<Type>[]; typeParams?: TS.TypeParam[] }, expected: Type | undefined, scope: Scope) {
+	const params	= fn.params;
 	// TS's isAritySmaller: a signature with fewer parameters than the callback REQUIRES gives it no context at all -- an overload
 	// trial with `(req1: string) => void` must not type `(req, res) => ...`, which only the two-parameter overload fits.
 	const own		= params.filter(p => p.key !== 'this');
@@ -269,6 +295,12 @@ function applyContextualParams(params: JS.Param<Type>[], expected: Type | undefi
 		// An omittable contextual parameter (`x?: T`, or one with a default) is `T | undefined` to the callback, as in TS.
 		const contextual = (c: JS.Param<Type> | undefined) => c?.typeAnnotation && (hasMod(c, 'optional') || c.default)
 			? T.combineTypes([c.typeAnnotation, T.UNDEFINED]) : c?.typeAnnotation;
+		// A generic context makes the function generic too (TS's contextual signature instantiation): its parameters name the context's.
+		const adopt = !!sig.typeParams?.length && !fn.typeParams?.length && params.some(p => !p.typeAnnotation);
+		if (adopt) {
+			written(fn, 'typeParams');
+			fn.typeParams = sig.typeParams;
+		}
 		params.forEach((p, j) => {
 			if (!p.typeAnnotation) {
 				written(p, 'typeAnnotation');
@@ -2139,7 +2171,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 						const expectedMember	= context && key !== undefined ? contextualMember(context, key, scope) : undefined;
 						switch (p.type) {
 							case 'method':
-								applyContextualParams(p.params, expectedMember, scope);
+								applyContextualParams(p, expectedMember, scope);
 								checkFunctionBody(p, p.body, scope, hasMod(p, 'async'), hasMod(p, 'generator'), hasMod(p, 'generator'), err, undefined, stamp);
 								if (key !== undefined)
 									push(TS.TypeMethod(p.key, T.FixSig(p, T.ANY)));
@@ -2173,7 +2205,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 			}
 
 			case 'function': {
-				const csig	= applyContextualParams(e.params, expected, scope);
+				const csig	= applyContextualParams(e, expected, scope);
 				const self	= () => TS.FunctionType({ ...T.FixSig(e, T.ANY, e.returnType), origin: e });
 				const inner	= ownThis(new Scope(scope));
 				// Lazy: a recursive read while the return is still being inferred sees it as `any`, as TS does.
@@ -2183,7 +2215,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 				return self();
 			}
 			case 'arrow': {
-				const csig = applyContextualParams(e.params, expected, scope);
+				const csig = applyContextualParams(e, expected, scope);
 				checkFunctionBody(e, e.body, scope, hasMod(e, 'async'), false, false, err, shapedHint(csig?.returnType, scope), stamp);
 				return TS.FunctionType({ ...T.FixSig(e, T.ANY, e.returnType), origin: e });
 			}
@@ -2445,12 +2477,30 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					const soFar = (declared: Type | undefined) => declared && (explicit ? T.substituteType(declared, explicit)
 						: inference ? T.substituteType(declared, new Map(sig!.typeParams!.flatMap(p => { const t = inference.inferred(p.name); return t ? [[p.name, t] as const] : []; })))
 						: declared);
+					const returned	= sig.returnType && T.resolveOwn(sig.returnType, declScope);
+					const lifting	= !explicit && !!sig.typeParams?.length && returned?.type === 'function' && !returned.typeParams?.length;
+					const lifted: TS.TypeParam[] = [];
+					// Lifted only where the context leaves them open (a parameter type still naming this call's own parameters); else
+					// instantiated in that context as it now stands (`compose(list, box)`: `box`'s `V` is `list`'s `T[]`).
+					const liftOrInstantiate = (t: Type, declared: Type | undefined): Type => {
+						const f			= T.resolveOwn(t, scope);
+						const declSig	= declared && T.findFunctionType(declared, declScope);
+						const want		= declared && T.findFunctionType(soFar(declared)!, declScope);
+						if (f.type !== 'function' || !f.typeParams?.length)
+							return t;
+						const open = !declSig || !want || declSig.params.some(p => p.typeAnnotation && sig!.typeParams!.some(q => T.mentionsTypeParam(p.typeAnnotation!, q.name) && !inference?.inferred(q.name)));
+						return open ? liftGeneric(f, scope, lifted, liftScope) : TS.FunctionType(T.instantiateInContextOf(f, f.typeParams, want, scope, declScope));
+					};
+					const liftScope = new Scope(scope);
 					const preArgTs = e.arguments.map((a, i) => {
 						if (a.type === 'function' || a.type === 'arrow' || a.type === 'spread')
 							return undefined;
 						// The inner call of `new Map(xs.map(x => [a, b]))` reverse-matches its own `U` from the tuple shape -- see `instantiate`'s
 						// `fromExpected`, which keeps that placeholder binding from escaping as the answer.
 						const t = arg(a, argContext(a, soFar(declaredArg(i)), sig!, scope));
+						// A generic function argument waits until every other argument (and the result's context) has spoken, as TS's does.
+						if (lifting && t && isGenericFunction(t, scope))
+							return t;
 						const p = sig!.params[i];
 						if (inference && t && p?.typeAnnotation)
 							(a.type === 'object' || a.type === 'array' ? inference.inferFromLiteral : inference.infer).call(inference, p.typeAnnotation, t);
@@ -2459,8 +2509,17 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					if (inference) {
 						// A param no argument pins down may come from where the call's result is going (`new Promise<T>((resolve) => ...)`).
 						if (expected && sig.returnType)
-							inference.inferReturn(sig.returnType, expected);
+							inference.inferReturn(sig.returnType, lifting ? liftGeneric(expected, scope, lifted, liftScope) : expected);
 					}
+					if (lifting)
+						preArgTs.forEach((t, i) => {
+							const p = sig!.params[i];
+							if (!t || !isGenericFunction(t, scope))
+								return;
+							preArgTs[i] = liftOrInstantiate(t, declaredArg(i));
+							if (inference && p?.typeAnnotation)
+								inference.infer(p.typeAnnotation, preArgTs[i]!);
+						});
 
 					const contextOf = (a: Expr, declared: Type | undefined) => declared && (explicit ? T.substituteType(declared, explicit)
 						: !inference ? declared : isContextSensitive(a) ? inference.contextFor(declared) : T.substituteType(declared, inference.current()));
@@ -2476,7 +2535,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 									inference!.infer(target, p.typeAnnotation);
 							});
 						const contextual	= contextOf(a, declared);
-						applyContextualParams(a.params, contextual, scope);
+						applyContextualParams(a, contextual, scope);
 						// For codegen, which compiles an overload's IMPLEMENTATION and so never sees this. Only once fully
 						// determined: the same call is also typed without context, which leaves the signature's own params open.
 						const defaults	= new Map(sig!.typeParams?.filter(p => p.default && !inference?.inferred(p.name)).map(p => [p.name, p.default!] as const));
@@ -2507,7 +2566,8 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					const restArgs	= e.arguments.flatMap((a, i) => a.type === 'spread' ? spreads[i] ?? [] : i >= sig!.params.length && argTs[i] ? [argTs[i]] : []);
 					const restKnown	= e.arguments.every((a, i) => a.type !== 'spread' || !!spreads[i]);
 
-					return { ...instantiate(sig, argTs, typeArgs, scope, pos, restArgs, expected, trial ? undefined : err, inference), declScope, argTs, restArgs, restKnown };
+					const inst = instantiate(sig, argTs, typeArgs, scope, pos, restArgs, expected, trial ? undefined : err, inference);
+					return { ...inst, returnType: withLifted(inst.returnType, lifted, scope) ?? inst.returnType, declScope, argTs, restArgs, restKnown };
 				};
 
 				// Overload resolution, TS's two passes. Every candidate is first tried with its context-sensitive callbacks untyped (which
