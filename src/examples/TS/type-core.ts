@@ -998,6 +998,13 @@ export function expandRefOnce(scope: Scope, t: Type): Type {
 	return entry ? instantiateEntry(entry, t.typeArgs) : t;
 }
 
+// `expandRefOnce` looped: a ref's declared body, stopping at a type parameter, which is opaque.
+function peelAliases(t: Type, scope: Scope, depth: number): Type {
+	for (let i = 0; i < depth && t.type === 'ref' && !INTRINSIC_TYPES.has(t.name) && !scope.type(t.name)?.isTypeParam; i++)
+		t = expandRefOnce(scope, t);
+	return t;
+}
+
 // ===================================================================
 //  Resolution
 // ===================================================================
@@ -1029,6 +1036,7 @@ function isAbstract(t: Type, scope: Scope): boolean {
 			return !t.typeArgs && !t.name.includes('.') && !INTRINSIC_TYPES.has(t.name) && !isClassRef(t, home) && (!home.type(t.name) || !!home.type(t.name)?.isTypeParam);
 		}
 		case 'indexed_access':	return isAbstract(t.object, scope) || isAbstract(t.index, scope);
+		case 'keyof':			return isAbstract(t.argument, scope);
 		default:				return false;
 	}
 }
@@ -1395,8 +1403,16 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 				// member still an alias to a further union and a flat `every(isLiteral)` test fails on it.
 				const literalKeys = (x: Type) => {
 					const parts = unionMembers(x, scope).map(m => resolve(scope, m)).map(m => isLiteral(m, 'string') && !Array.isArray(m.value) ? m.value : undefined);
-					return parts.length && parts.every((p): p is string => p !== undefined) ? parts : undefined;
+					return parts.every((p): p is string => p !== undefined) ? parts : undefined;
 				};
+				// Homomorphic case (`[P in keyof T]`): each synthesized property starts from *that* key's own modifiers on `T`,
+				const constraintParts	= t.constraint.type === 'intersection' ? t.constraint.types : [t.constraint];
+				const keyofArg			= constraintParts.find(m => m.type === 'keyof')?.argument;
+				const modifiersFor		= (key: string) => {
+					const source = keyofArg && resolveObjectType(keyofArg, scope);
+					return source ? mapMemberModifiers(findTypeMember(source.members, key)?.modifiers, t.modifiers) : t.modifiers;
+				};
+				const property = (key: string) => TS.TypeProperty(key, valueAtKey(t, Literal(key), scope), modifiersFor(key));
 				// A HOMOMORPHIC mapped type over an ARRAY or TUPLE maps its ELEMENTS and keeps its
 				// array/tuple-ness -- real TS's own rule. `{[K in keyof T]: F<T[K]>}` with `T = string[]`
 				// is `F<string>[]`, never an object keyed by numeric indices, so the literal-keys path
@@ -1413,19 +1429,17 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 						return TS.ArrayType(atKey(NUMBER), src.readonly);
 					if (src.type === 'tuple')
 						return { type: 'tuple', elements: src.elements.map((el, i) => tupleElementType(el) ? atKey(Literal(i)) : el) };
+					// Over an object TS maps its MEMBERS, not `keyof`'s union, where a string index absorbs every literal key.
+					const shape = resolveObjectType(src, scope);
+					if (shape?.members.every(m => m.type !== 'property' && m.type !== 'method' || typeof m.key === 'string'))
+						return resolve(scope, TS.ObjectType(shape.members.flatMap(m => m.type === 'index'
+							? [TS.TypeIndex(m.paramName, m.paramType, substituteType(t.valueType, new Map([[t.keyName, m.paramType]])), mapMemberModifiers(m.modifiers, t.modifiers))]
+							: (m.type === 'property' || m.type === 'method') && typeof m.key === 'string' && isPublicMember(m) ? [property(m.key)] : [])), depth - 1, stopAtRef);
 				}
-				const constraintParts	= t.constraint.type === 'intersection' ? t.constraint.types : [t.constraint];
 				const resolvedParts	= constraintParts.map(m => resolve(scope, m, depth - 1));
 				const constraint	= resolvedParts.find(m => literalKeys(m)) ?? resolvedParts[0];
 				const keys			= literalKeys(constraint);
 				if (keys) {
-					// Homomorphic case (`[P in keyof T]`): each synthesized property starts from *that* key's own modifiers on `T`,
-					const keyofArg		= constraintParts.find(m => m.type === 'keyof')?.argument;
-					const source		= keyofArg ? resolve(scope, keyofArg, depth - 1) : undefined;
-					const modifiersFor	= (key: string) => source?.type === 'object'
-						? mapMemberModifiers(findTypeMember(source.members, key)?.modifiers, t.modifiers)
-						: t.modifiers;
-
 					if (t.nameType) {
 						// `as` key-remapping clause: each candidate key's own *output* name (or omission, via `never`) is
 						// determined by evaluating `nameType` with that key substituted in -- unlike the plain case below,
@@ -1444,20 +1458,21 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 						return resolve(scope, TS.ObjectType(entries), depth - 1, stopAtRef);
 					}
 
-					return resolve(scope, TS.ObjectType(keys.map(key => TS.TypeProperty(
-						key,
-						valueAtKey(t, Literal(key), scope),
-						modifiersFor(key)
-					))), depth - 1, stopAtRef);
+					return resolve(scope, TS.ObjectType(keys.map(property)), depth - 1, stopAtRef);
 				}
-				// `Record<string,T>`-shaped mapped types, the most common non-literal-key shape -- modeled as an index signature
-				// rather than staying opaque; a homomorphic `valueType` referencing its own key substitutes the constraint in.
-				// (`nameType` isn't handled here -- a non-literal key can't be individually remapped/omitted, so this shape
-				// stays opaque if the mapped type has an `as` clause.)
-				if (!t.nameType && (isKeyable(constraint) || (constraint.type === 'union' && constraint.types.every(isKeyable)))) {
-					return resolve(scope, TS.ObjectType([
-						TS.TypeIndex('key', constraint, substituteType(t.valueType, new Map([[t.keyName, constraint]])), t.modifiers)
-					]), depth - 1, stopAtRef);
+				// Non-literal keys (`Record<string,T>`, `keyof {p: X, [k: string]: X}`) are an index signature beside a property per literal key;
+				// a homomorphic `valueType` referencing its own key substitutes the index type in. An `as` clause cannot remap such a key: opaque.
+				if (!t.nameType) {
+					const parts		= unionMembers(constraint, scope).map(m => resolve(scope, m));
+					const indexed	= parts.filter(isKeyable);
+					const named		= literalKeys(combineTypes(parts.filter(m => !isKeyable(m))));
+					if (indexed.length && named) {
+						const index = combineTypes(indexed);
+						return resolve(scope, TS.ObjectType([
+							...named.map(property),
+							TS.TypeIndex('key', index, substituteType(t.valueType, new Map([[t.keyName, index]])), t.modifiers),
+						]), depth - 1, stopAtRef);
+					}
 				}
 				break;
 			}
@@ -1490,9 +1505,7 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 				// index-signature object one case up in this same switch, so a full resolve here would
 				// already have collapsed it before this check ever saw `'mapped'`, permanently missing this
 				// composition for exactly the common case (`Partial<Record<string,T>>` and the like).
-				let peeled = t.object;
-				for (let i = 0; i < depth && peeled.type === 'ref' && !INTRINSIC_TYPES.has(peeled.name); i++)
-					peeled = expandRefOnce(scope, peeled);
+				const peeled = peelAliases(t.object, scope, depth);
 
 				// A concrete union index instantiates the value once per key, as TS does: `{[T in K]: S<T, E[T]>}[K]` keeps each `T` with its `E[T]`.
 				if (peeled.type === 'mapped') {
@@ -1513,15 +1526,20 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 					if (parts.every(p => !!p))
 						return resolve(scope, combineTypes(parts), depth - 1, stopAtRef);
 				}
-				// `T[K]` where `T` has an index signature and `K` isn't a literal but matches the signature's own
-				// key type (e.g. `Record<string,V>[string]`, the shape a mapped type's own homomorphic `T[P]`
-				// value reduces to once `P`'s constraint is a bare `keyof N`-derived `string`, not a specific
-				// property name) -- real TS gives the index signature's own value type here, same as a literal
-				// key lookup would if a matching property actually existed.
+				// A union's `T[K]` is each member's, as TS distributes it: `(TSEnum | Record<string, V>)[string]`.
+				if (object.type === 'union') {
+					const parts = object.types.map(m => resolve(scope, { type: 'indexed_access', object: m, index: t.index }, depth - 1, stopAtRef));
+					if (parts.every(p => p.type !== 'indexed_access'))
+						return combineTypes(parts);
+				}
+				// A non-literal key reads the index signature covering it (`Record<string,V>[string]`); each key of a union index its own,
+				// a number key a string one too: `Foo[keyof Foo]` with `keyof Foo = string | number`.
 				if (object.type === 'object') {
-					const idx = indexMembers(object.members).find(m => isAssignable(index, m.paramType, scope));
-					if (idx)
-						return resolve(scope, idx.typeAnnotation, depth - 1, stopAtRef);
+					const indexes	= indexMembers(object.members);
+					const parts		= unionMembers(index, scope).map(k => (indexes.find(m => isAssignable(k, m.paramType, scope))
+						?? (isNumberLike(k, scope) ? indexes.find(m => isRef(m.paramType, 'string')) : undefined))?.typeAnnotation);
+					if (parts.length && parts.every(p => !!p))
+						return resolve(scope, combineTypes(parts), depth - 1, stopAtRef);
 				}
 				break;
 			}
@@ -1530,19 +1548,6 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 				// output, since `resolve` also returns `ANY` as a "gave up" sentinel once its depth budget runs out, not just for real `any`.
 				if (isAny(t.argument))
 					return TS.UnionType([TS.RefType('string'), TS.RefType('number'), TS.RefType('symbol')]);
-				const arg = resolve(scope, t.argument, depth - 1);
-				// A mapped type's own keys ARE its constraint, by construction -- `keyof {[K in C]: V}` is
-				// just `C` itself (the same "homomorphic mapped type" collapse real TS performs), composing
-				// with `indexed_access`'s own mapped-type case above so `Partial<{[K in C]: V}>` (itself a
-				// mapped type wrapping another one) still resolves correctly rather than staying opaque.
-				if (arg.type === 'mapped')
-					return resolve(scope, arg.constraint, depth - 1, stopAtRef);
-				// An object made purely of an index signature has no enumerable literal keys -- `keyof` of it is just the index's own
-				// key type (real TS: `keyof Record<string,T>` is `string`, not `never`), distinct from the finite-keys case below.
-				if (arg.type === 'object' && arg.members.length && arg.members.every(m => m.type === 'index'))
-					return resolve(scope, combineTypes(arg.members.map(m => m.paramType)), depth - 1, stopAtRef);
-				// Paired with `indexed_access` above, resolves the common `(typeof Round)[keyof typeof Round]` const-object-as-enum idiom end to end.
-
 				// A computed key's type is its expression's: `[G.H]` is `typeof G.H`, the enum member.
 				const keyType = (key: JS.Key<Type>): Type | undefined => {
 					if (typeof key === 'string')
@@ -1550,23 +1555,29 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 					const e = key.computed, path = e.type === 'identifier' || e.type === 'member' ? pathKey(e) : undefined;
 					return e.type === 'literal' && (typeof e.value === 'string' || typeof e.value === 'number') ? Literal(e.value) : path ? { type: 'typeof', name: path } : undefined;
 				};
-				const objectKeys = (t: Type, scope: Scope, depth: number): Type[] | undefined => {
-					if (depth >= 0) {
-						if (t.type === 'object')
-							return t.members.flatMap(m => (m.type === 'property' || m.type === 'method') ? keyType(m.key) ?? [] : []);
-						if (t.type === 'intersection' || t.type === 'union') {
-							const parts = t.types.map(p => objectKeys(resolve(scope, p, depth - 1), scope, depth - 1));
-							if (parts.every(p => !!p)) {
-								const keyed = parts.map(p => new Map(p.map(k => [typeKey(k), k])));
-								return t.type === 'intersection' ? [...new Map(keyed.flatMap(m => [...m])).values()] : [...keyed[0]].filter(([k]) => keyed.every(m => m.has(k))).map(([, v]) => v);
-							}
-						}
+				// TS's key sets: a mapped type's is its constraint (`keyof Record<string, T>` is `string`); an object's are its property
+				// keys and index key types, a string index admitting numbers too; a union has the keys ALL members have, an intersection ANY part's.
+				// Aliases are peeled, not resolved: resolving turns a mapped type over `string` into an index object.
+				const keysOf = (raw: Type, depth: number): Type | undefined => {
+					if (depth < 0)
+						return undefined;
+					const peeled	= peelAliases(raw, scope, depth);
+					const t			= peeled.type === 'mapped' || peeled.type === 'union' || peeled.type === 'intersection' ? peeled : resolve(scope, peeled, depth - 1);
+					if (t.type === 'mapped')
+						return t.constraint;
+					if (t.type === 'object')
+						return combineTypes(t.members.flatMap(m => m.type === 'property' || m.type === 'method' ? isPublicMember(m) && keyType(m.key) || []
+							: m.type === 'index' ? isRef(m.paramType, 'string') ? [m.paramType, NUMBER] : [m.paramType] : []));
+					if (t.type === 'intersection' || t.type === 'union') {
+						const parts = t.types.map(p => keysOf(p, depth - 1));
+						if (parts.every(p => !!p))
+							return t.type === 'intersection' ? combineTypes(parts) : intersectTypes(parts);
 					}
 					return undefined;
 				};
-				const keys = objectKeys(arg, scope, depth - 1);
+				const keys = keysOf(t.argument, depth - 1);
 				if (keys)
-					return resolve(scope, combineTypes(keys), depth - 1, stopAtRef);
+					return resolve(scope, keys, depth - 1, stopAtRef);
 				break;
 			}
 			case 'conditional': {
@@ -1871,6 +1882,11 @@ export function arrayUnionAsArray(t: Type, scope: Scope): TS.ArrayType | undefin
 // The `property`/`method` member (the only kinds carrying `modifiers`) named `key` in `members`, if any.
 function findTypeMember(members: TS.TypeMember[], key: string): TS.TypeMember & { modifiers?: string[] } | undefined {
 	return members.find(m => (m.type === 'property' || m.type === 'method') && memberKey(m.key) === key);
+}
+
+// What `keyof` sees: neither a `private`/`protected` member nor a `#name`.
+function isPublicMember(m: { modifiers?: string[]; key: unknown }) {
+	return !m.modifiers?.some(x => x === 'private' || x === 'protected') && !(typeof m.key === 'string' && m.key.startsWith('#'));
 }
 
 type IndexMember = Extract<TS.TypeMember, { type: 'index' }>;
