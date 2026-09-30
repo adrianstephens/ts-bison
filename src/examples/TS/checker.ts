@@ -1396,11 +1396,11 @@ function checkExcessProps(lit: Expr, target: Type, pos: Location, targetScope: S
 	if (targets.length !== (r.type === 'intersection' ? r.types.length : 1) || targets.some(t => t.members.some(m => m.type === 'index')))
 		return;		// partially-unknown target or index signature: anything goes
 
-	if (lit.properties.some(p => p.type === 'spread' || typeof p.key !== 'string'))
+	if (lit.properties.some(p => p.type === 'spread' || typeof p.key === 'object'))
 		return;		// spread/computed keys: shape is open
 
 	for (const p of lit.properties)
-		if (p.type !== 'spread' && typeof p.key === 'string' && !targets.some(t => t.members.some(m => (m.type === 'property' || m.type === 'method') && m.key === p.key)))
+		if (p.type !== 'spread' && typeof p.key !== 'object' && !targets.some(t => t.members.some(m => (m.type === 'property' || m.type === 'method') && JS.keyName(m.key) === JS.keyName(p.key))))
 			err(SEVERITY.ERROR, pos)` Object literal may only specify known properties, and '${show().memberKey(p.key)}' does not exist in type '${show().type(target)}'`;
 }
 
@@ -1644,10 +1644,10 @@ function discriminateContext(t: Type, lit: Expr & { type: 'object' }, scope: Sco
 	// TS's discriminateContextualTypeByObjectMembers: a written unit (a literal, or `undefined`), and a discriminant the literal leaves
 	// out, which reads as `undefined` -- so `{cb}` against `{disc: true; ...} | {disc?: false; ...}` is the second member's.
 	const UNDEFINED = Symbol('undefined');
-	const written = new Map<string, unknown>(lit.properties.flatMap((p): [string, unknown][] => p.type !== 'field' || typeof p.key !== 'string' ? []
-		: p.value?.type === 'literal' && !Array.isArray(p.value.value) ? [[p.key, p.value.value]]
-		: p.value?.type === 'identifier' && p.value.name === 'undefined' ? [[p.key, UNDEFINED]] : []));
-	const present = new Set(lit.properties.flatMap(p => p.type !== 'spread' && typeof p.key === 'string' ? [p.key] : []));
+	const written = new Map<string, unknown>(lit.properties.flatMap((p): [string, unknown][] => p.type !== 'field' || typeof p.key === 'object' ? []
+		: p.value?.type === 'literal' && !Array.isArray(p.value.value) ? [[String(p.key), p.value.value]]
+		: p.value?.type === 'identifier' && p.value.name === 'undefined' ? [[String(p.key), UNDEFINED]] : []));
+	const present = new Set(lit.properties.flatMap(p => p.type !== 'spread' ? JS.keyName(p.key) ?? [] : []));
 	// A key's unit values in `m`, or undefined when it is no discriminant there (some non-unit type, or absent).
 	const unitsOf = (m: Type, key: string) => {
 		const pt = T.lookupMember(m, key, scope);
@@ -1656,7 +1656,7 @@ function discriminateContext(t: Type, lit: Expr & { type: 'object' }, scope: Sco
 			? [...units.map(u => u.type === 'literal' ? u.value : UNDEFINED), ...T.memberOptional(m, key, scope) ? [UNDEFINED] : []] : undefined;
 	};
 	const omitted = [...new Set(members.flatMap(m => { const r = T.resolveMembers(m, scope); return r.type === 'object' ? r.members : []; })
-		.flatMap(m => m.type === 'property' && typeof m.key === 'string' && hasMod(m, 'optional') && !present.has(m.key) ? [m.key] : []))];
+		.flatMap(m => { const k = m.type === 'property' && hasMod(m, 'optional') ? JS.keyName(m.key) : undefined; return k !== undefined && !present.has(k) ? [k] : []; }))];
 	const tests = [...written, ...omitted.map(k => [k, UNDEFINED] as const)];
 	const kept = members.filter(m => tests.every(([key, value]) => { const units = unitsOf(m, key); return !units || units.some(u => u === value); }));
 	return kept.length && kept.length < members.length ? T.combineTypes(kept) : t;
@@ -1722,9 +1722,10 @@ function bindPattern(scope: Scope, target: JS.BindingTarget, t: Type, source?: E
 			bindPattern(scope, target.rest, TS.ArrayType(T.combineTypes(members.map(restOf))), undefined, false, err);
 	} else {
 		for (const p of target.properties) {
-			const sub	= typeof p.key === 'string' && source ? { type: 'member', object: source, property: p.key } as Expr : undefined;
+			const key	= JS.keyName(p.key);
+			const sub	= key !== undefined && source ? { type: 'member', object: source, property: key } as Expr : undefined;
 			const m		= narrowed(sub)
-				?? (typeof p.key === 'string' ? T.optional(T.lookupMember(r, p.key, scope) ?? T.ANY, T.memberOptional(r, p.key, scope)) : T.ANY);
+				?? (key !== undefined ? T.optional(T.lookupMember(r, key, scope) ?? T.ANY, T.memberOptional(r, key, scope)) : T.ANY);
 			bindPattern(scope, p.value, withDefault(m, p.default), sub, constant, err);
 			if (correlate && sub && typeof p.value === 'string' && !p.default)
 				scope.addSource(p.value, sub);

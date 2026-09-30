@@ -33,7 +33,9 @@ export const JSBinary		= Binary<Expr, binaryOps>;
 
 export interface TemplatePart<T> { str: string; exp?: T; }
 
-export type Key<T = any>	= string | { computed: Expr<T> };
+export type Key<T = any>	= string | number | { computed: Expr<T> };
+// The property a key names: a numeric one the name its value prints as (`0x20` is "32"); a computed one none known here.
+export const keyName = (k: Key): string | undefined => typeof k === 'object' ? undefined : String(k);
 export type BindingTarget	= string | ObjectPattern | ArrayPattern;
 
 export interface ObjectPatternProperty		{ key: Key; value: BindingTarget; default?: Expr; }
@@ -524,17 +526,17 @@ const array_literal = Rules(
 // IDENT back on top; safe there). NOT reused directly by `property_assignment`'s own STRING/NUMBER `key:
 // value` rules below -- relies on LALR(1)'s per-state lookaheads to disambiguate the shared states; SLR(1)
 // (`lalr: false`) would need `property_assignment` to go back to its own direct STRING/NUMBER matches.
-const property_name_quoted = Rules(
+const property_name_quoted = Rules<string | number>(
 	Rule([STR], $ => unquoteString($[0])),
 	Rule([NUM], $ => numberKey($[0])),
 );
-export const property_name = Rules(
+export const property_name = Rules<string | number>(
 	Rule([IDENT]),
 	Rule([STR], $ => unquoteString($[0])),
 	Rule([NUM], $ => numberKey($[0])),
 );
 // Like `property_name`, but also allows a computed key (`[expr]`).
-export const property_name_computed = Rules<string | { computed: Expr<any> }>(
+export const property_name_computed = Rules<Key>(
 	property_name,
 	Rule(['[', fwd_assignment_expression, ']'], $ => ({ computed: $[1] } as const)),
 	// `get`/`set` (both `class_member_body`'s and `property_assignment`'s) name their accessor via this
@@ -633,8 +635,8 @@ const template_literal_part = Rules<TemplatePart<Expr>>(
 );
 const template_literal_parts = List(template_literal_part);
 
-// A numeric key names the property its value prints as: `0x20` is "32".
-export const numberKey = (text: string) => String(numberValue(text));
+// A numeric key is its value (`0x20` is 32): it names the property its value prints as, but `keyof` sees a number.
+export const numberKey = (text: string) => Number(numberValue(text));
 export function numberValue(text: string): number | bigint {
 	if (text.endsWith('n'))
 		return BigInt(text.slice(0, -1).replace(/_/g, ''));
@@ -1090,7 +1092,7 @@ export const named_imports = Rules(
 // Import attributes (`import x from "y" with { type: "json" }`, ES2025 -- supersedes the older `assert {...}` form,
 // syntactically identical here so both are accepted under the same `'with'` keyword). Key is `property_name` (IDENT or STR), matching real syntax allowing either `type: "json"` or `"type": "json"`.
 const import_attribute = Rules<{ key: string; value: string }>(
-	Rule([property_name, ':', STR], $ => ({ key: $[0], value: unquoteString($[2]) } as const)),
+	Rule([property_name, ':', STR], $ => ({ key: String($[0]), value: unquoteString($[2]) } as const)),
 );
 const import_attributes = Rules<{ key: string; value: string }[]>(
 	Rule(['with', '{', '}'], 									_ => []),

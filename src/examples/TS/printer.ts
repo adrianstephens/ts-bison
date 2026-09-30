@@ -137,9 +137,9 @@ export function quoteString(s: string): string {
 }
 
 function typeMemberName(key: JS.Key<Type>): string {
-	return typeof key === 'string'
-		? (isValidIdentifier(key) ? key : quoteString(key))
-		: '[' + JS.ExprToDottedName(key.computed) + ']';
+	return typeof key === 'object' ? '[' + JS.ExprToDottedName(key.computed) + ']'
+		: typeof key === 'number' ? String(key)
+		: isValidIdentifier(key) ? key : quoteString(key);
 }
 
 export function printer(opts1: Options = {}) {
@@ -608,9 +608,9 @@ export function printer(opts1: Options = {}) {
 	}
 
 	function memberKey(key: JS.Key<any>): string {
-		return typeof key === 'string'
-			? isValidIdentifier(key) ? key : quoteString(key)
-			: '[' + expression(key.computed, 2) + ']';
+		return typeof key === 'object' ? '[' + expression(key.computed, 2) + ']'
+			: typeof key === 'number' ? String(key)
+			: isValidIdentifier(key) ? key : quoteString(key);
 	}
 	// ===================================================================
 	//  Expressions

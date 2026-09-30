@@ -889,7 +889,7 @@ function collectFreeVars(bound: Set<string>, body: Stmt[] | Expr, free: Set<stri
 			}
 			if (e.type === 'object') {
 				for (const p of e.properties) {
-					if (p.type !== 'spread' && typeof p.key !== 'string')
+					if (p.type !== 'spread' && typeof p.key === 'object')
 						collectFreeVars(bound, p.key.computed, free);
 					if (p.type === 'spread') {
 						collectFreeVars(bound, p.operand, free);
@@ -921,7 +921,7 @@ const usesThis = (fn: { body?: Stmt[] }) => walkerB(undefined, (x, process) => x
 function ctorNeedsEarlyThis(decl: TS.Class): boolean {
 	const mentionsThis	= (x: Expr) => walkerB(undefined, (y, process) => y.type === 'this' || process(y)).expression(x);
 	const fields		= decl.body.filter((m): m is JS.Field<Type> => m.type === 'field' && !m.modifiers?.includes('static'));
-	const dataFields	= new Set(fields.flatMap(f => typeof f.key === 'string' ? [f.key] : []));
+	const dataFields	= new Set(fields.flatMap(f => typeof f.key !== 'object' ? [String(f.key)] : []));
 	const check			= () => walkerB(undefined, (x, process) =>
 			x.type === 'arrow' || x.type === 'function'		? mentionsThis(x)
 		:	x.type === 'member' && x.object.type === 'this'	? !(typeof x.property === 'string' && dataFields.has(x.property))
@@ -931,7 +931,7 @@ function ctorNeedsEarlyThis(decl: TS.Class): boolean {
 	const ctor = decl.body.find((m): m is MethodMember => m.type === 'method' && m.key === 'constructor' && !!m.body);
 	if (!ctor)
 		return false;
-	const remaining = new Set(fields.filter(f => !f.value && typeof f.key === 'string' && !f.modifiers?.includes('optional')).map(f => f.key as string));
+	const remaining = new Set(fields.filter(f => !f.value && typeof f.key !== 'object' && !f.modifiers?.includes('optional')).map(f => String(f.key)));
 	for (const p of ctor.params) {
 		if (T.isParamProperty(p) && typeof p.key === 'string') {
 			remaining.delete(p.key);
@@ -1107,7 +1107,7 @@ function objectAssignCall(e: Expr): { target: Expr; writes: { key: string; value
 	if (objectIntrinsic(e) !== 'assign' || e.type !== 'call' || !e.arguments[0])
 		return undefined;
 	const props: (JS.ObjectProperty<Type> | undefined)[] = e.arguments.slice(1).flatMap(s => s.type === 'object' ? [...s.properties] : [undefined]);
-	const writes = props.flatMap(p => p?.type === 'field' && typeof p.key === 'string' && p.value ? [{ key: p.key, value: p.value }] : []);
+	const writes = props.flatMap(p => p?.type === 'field' && typeof p.key !== 'object' && p.value ? [{ key: String(p.key), value: p.value }] : []);
 	return writes.length === props.length ? { target: e.arguments[0], writes } : undefined;
 }
 
@@ -1282,8 +1282,8 @@ function collectOpenShapes(
 			return s.types.filter(m => T.isAssignable(checkerTypeOf(value, scope, false, m), m, scope)).forEach(m => noteSlot(m, value, scope, depth, false, id));
 		if (value.type === 'object' && s.type === 'object') {
 			for (const f of value.properties) {
-				if (f.type === 'field' && typeof f.key === 'string' && f.value)
-					noteSlot(T.lookupMember(s, f.key, scope), f.value, scope, depth - 1);
+				if (f.type === 'field' && typeof f.key !== 'object' && f.value)
+					noteSlot(T.lookupMember(s, String(f.key), scope), f.value, scope, depth - 1);
 				// A SPREAD fills the same fields a written one does, from whatever its operand may be: each key of each member.
 				if (f.type === 'spread')
 					for (const m of T.unionMembers(checkerTypeOf(unwrapAs(f.operand), scope), scope))
@@ -1646,8 +1646,8 @@ function collectExpandoFields(
 				} else if (e.type === 'object') {
 					// A literal's own accessor: the shape it is built as -- where it flows, else its own type -- gets the key's companions.
 					for (const q of e.properties)
-						if ((q.type === 'get' || q.type === 'set') && typeof q.key === 'string')
-							noteType(flowSlotOf(e)?.type ?? checkerTypeOf(e, scope), q.key, scope, true);
+						if ((q.type === 'get' || q.type === 'set') && typeof q.key !== 'object')
+							noteType(flowSlotOf(e)?.type ?? checkerTypeOf(e, scope), String(q.key), scope, true);
 				} else if (isDefinePropertyCall(e) && e.arguments[0]) {
 					const desc = e.arguments[2];
 					note(e.arguments[0], e.arguments[1]?.type === 'literal' && typeof e.arguments[1].value === 'string' ? e.arguments[1].value : undefined, scope,
@@ -2069,7 +2069,7 @@ function isReemittableDefault(e: Expr, earlierNames?: ReadonlySet<string>): bool
 		|| closureDefaultIsSelfContained(e, earlierNames)
 		|| (e.type === 'array' && e.elements.every(el => el !== undefined && el.type !== 'spread' && isReemittableDefault(el, earlierNames)))
 		// Same reasoning as the array case, and `{}` -- an all-defaults options bag -- is the common one.
-		|| (e.type === 'object' && e.properties.every(pr => pr.type === 'field' && typeof pr.key === 'string' && !!pr.value && isReemittableDefault(pr.value, earlierNames)))
+		|| (e.type === 'object' && e.properties.every(pr => pr.type === 'field' && typeof pr.key !== 'object' && !!pr.value && isReemittableDefault(pr.value, earlierNames)))
 		|| (e.type === 'identifier' && !!earlierNames?.has(e.name))
 		|| (e.type === 'member' && !e.optional && isReemittableDefault(e.object, earlierNames))
 		// An OPERATOR over things already re-emittable (`b = a * 2`, `n = -1`, `x = a ? 1 : 2`) adds no new name to resolve at the call site,
@@ -3166,9 +3166,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (target.rest)
 			throw "a rest property ('...') in an object destructuring pattern is not supported";
 		for (const prop of target.properties) {
-			if (typeof prop.key !== 'string')
+			if (typeof prop.key === 'object')
 				throw "a computed key ('[expr]') in an object destructuring pattern is not supported";
-			const propExpr = JS.Member(tmp, prop.key);
+			const propExpr = JS.Member(tmp, String(prop.key));
 			emitPatternBinding(kind, prop.value, prop.default ? Binary('??', propExpr, prop.default) : propExpr, undefined, ctx);
 		}
 	}
@@ -3230,7 +3230,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// does, so this is the same `ref.test` cascade every other `any` dispatch is, in `ensureAnySpreadClone`.
 	function emitAnySpreadClone(e: JS.ObjectExpr<Type>, ctx: FunctionContext): W.Type | undefined {
 		const spreads	= e.properties.flatMap(p => p.type === 'spread' ? [p] : []);
-		const written	= e.properties.flatMap(p => p.type === 'field' && typeof p.key === 'string' && p.value ? [{ key: p.key, value: p.value }] : []);
+		const written	= e.properties.flatMap(p => p.type === 'field' && typeof p.key !== 'object' && p.value ? [{ key: String(p.key), value: p.value }] : []);
 		// The PHYSICAL type decides, not the written one: a genuinely `any` operand and one whose shape is OPEN
 		// (`openShapes` -- it holds more than one layout, so it is stored as `any` too) are the same value here, and in
 		// both the runtime class is the only thing that knows what to rebuild.
@@ -3245,7 +3245,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				emitAs(p.value, ctx, W.REF_ANY_NULLABLE);
 		}
 		// The arguments are on the stack in written order; the dispatcher declares them in that same order.
-		ctx.emit(I.call(ensureAnySpreadClone(e.properties.map(p => p.type === 'spread' ? undefined : p.type === 'field' && typeof p.key === 'string' ? p.key : undefined)).funcIndex));
+		ctx.emit(I.call(ensureAnySpreadClone(e.properties.map(p => p.type === 'spread' ? undefined : p.type === 'field' && typeof p.key !== 'object' ? String(p.key) : undefined)).funcIndex));
 		return W.REF_ANY;
 	}
 
@@ -3338,7 +3338,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					build: buildArm(k),
 				}]), openAt >= 0 ? buildArm(openAt) : undefined);
 			}
-			if (p.type === 'field' && p.value && typeof p.key === 'string') {
+			if (p.type === 'field' && p.value && typeof p.key !== 'object') {
 				// Unwidened: the question is which LITERALS it can hold (`narrowedTypeOf` widens, for physical representation).
 				const precise	= ctx.typeAt(unwrapAs(p.value), false);
 				const values	= T.unionMembers(T.resolve(ctx.scope, precise), ctx.scope).map(m => T.resolveOwn(m, ctx.scope));
@@ -3364,7 +3364,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// `{ ...t, returnType: r }`: a spread operand with ONE known shape that already has every key the literal provides
 	// IS the literal's shape, as in TS. Every key, the other spreads' too: `{ ...m, ...extra }` is not `extra`'s shape.
 	function spreadOwner(e: JS.ObjectExpr<Type>, ctx: FunctionContext): ClassInfo | undefined {
-		const provided = e.properties.flatMap(p => p.type === 'spread' ? spreadKeys(p.operand, ctx) ?? [undefined] : [typeof p.key === 'string' ? p.key : undefined]);
+		const provided = e.properties.flatMap(p => p.type === 'spread' ? spreadKeys(p.operand, ctx) ?? [undefined] : [JS.keyName(p.key)]);
 		return e.properties.flatMap(p => p.type === 'spread' ? [ownerOf(p.operand, ctx)] : [])
 			.find(cls => cls && cls.typeIndex !== -1 && provided.every(k => k !== undefined && cls.fieldIndex.has(k)));
 	}
@@ -3401,10 +3401,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					props.set(k, p.operand);
 				continue;
 			}
-			if (p.type !== 'field' || typeof p.key !== 'string' || !p.value)
+			if (p.type !== 'field' || typeof p.key === 'object' || !p.value)
 				return undefined;
-			props.set(p.key, p.value);
-			explicit.add(p.key);
+			props.set(String(p.key), p.value);
+			explicit.add(String(p.key));
 		}
 		// A candidate names every key given, leaves no required field unfilled, and its field types accept the values: a written one is built in its
 		// field's context, a spread's already has a layout the field must hold. `new Set`: one class may be reachable under two keys.
@@ -3467,9 +3467,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	function findObjectShapeByType(t: TS.ObjectType, orElse: () => ClassInfo | undefined): ClassInfo | undefined {
 		const props = new Map<string, Type>();
 		for (const m of t.members) {
-			if (m.type !== 'property' || typeof m.key !== 'string')
+			if (m.type !== 'property' || typeof m.key === 'object')
 				return undefined;
-			props.set(m.key, m.typeAnnotation);
+			props.set(String(m.key), m.typeAnnotation);
 		}
 		// See `matchObjectShape`'s own comment -- same optional-field-omission tolerance and the same `new Set` reason.
 		// The field TYPES must agree too, not just their names: `NodeMap<Obj>`'s `values` is a mapper `(x: number[]) =>
@@ -3821,8 +3821,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return undefined;
 		// Only where the context accounts for every key WRITTEN here: a literal carrying more than it declares (`{...}` into a
 		// wider member, `Other` into `Sig`) is the shape that has them, not the context's. A spread's keys are its operand's.
-		const declares = new Set(shape.members.flatMap(m => (m.type === 'property' || m.type === 'method') && typeof m.key === 'string' ? [m.key] : []));
-		if (e.properties.some(p => p.type === 'spread' || typeof p.key !== 'string' || !declares.has(p.key)))
+		const declares = new Set(shape.members.flatMap(m => m.type === 'property' || m.type === 'method' ? JS.keyName(m.key) ?? [] : []));
+		if (e.properties.some(p => p.type === 'spread' || typeof p.key === 'object' || !declares.has(String(p.key))))
 			return undefined;
 		// Its OWN shape where several declared ones share these field names: the context is anonymous, so that is what it says.
 		return matchObjectShapeByType(shape) ?? ensureAnonObjectShape(shape);
@@ -3847,9 +3847,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			// A spread is never excess-checked (as in TS): only the fields written out must fit and discriminate.
 			if (p.type === 'spread')
 				continue;
-			if (p.type !== 'field' || typeof p.key !== 'string' || !p.value)
+			if (p.type !== 'field' || typeof p.key === 'object' || !p.value)
 				return undefined;
-			props.set(p.key, p.value);
+			props.set(String(p.key), p.value);
 		}
 		// ...but it does supply required fields. Unknown keys may supply any: the context can't make `{ modifiers }` a `Method`.
 		const spreads	= e.properties.flatMap(p => p.type === 'spread' ? [spreadKeys(p.operand, ctx)] : []);
@@ -3859,7 +3859,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		if (!props.size && !supplied && shapes.length !== 1)
 			return undefined;
 		const matches = shapes.filter(({ objT }) => {
-			const fieldNames = new Set(objT.members.filter((m): m is TS.TypeMember & { type: 'property'; key: string } => m.type === 'property' && typeof m.key === 'string').map(m => m.key));
+			const fieldNames = new Set(objT.members.flatMap(m => m.type === 'property' ? JS.keyName(m.key) ?? [] : []));
 			// Excess-property style: the literal names no field this member doesn't declare, and a declared discriminant admits its value.
 			const required = objT.members.flatMap(m => m.type === 'property' && !hasMod(m, 'optional') ? [T.memberKey(m.key)] : []);
 			return [...props.keys()].every(k => fieldNames.has(k)) && (!supplied || required.every(k => supplied.has(k)))
@@ -4565,7 +4565,7 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 			return Identifier(name);
 		};
 		const before = e.properties.slice(0, at).map(p => p.type === 'spread' ? { ...p, operand: temp(p.operand) }
-			: p.type === 'field' && p.value ? { ...p, key: typeof p.key === 'string' ? p.key : { computed: temp(p.key.computed) }, value: temp(p.value) }
+			: p.type === 'field' && p.value ? { ...p, key: typeof p.key === 'object' ? { computed: temp(p.key.computed) } : p.key, value: temp(p.value) }
 			: p);
 		const [yes, no] = arms.map(props => ({ ...e, properties: [...before, ...props, ...e.properties.slice(at + 1)] }));
 		return Conditional<Expr>(test, yes, no);
@@ -6494,9 +6494,9 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					emitCallArgs(`${owner.name}'s constructor`, ctor.params, ctor.defaults, !!ctor.hasRest, [], ctx, ctor.resolvedParams);
 					ctx.emit(I.call(ctor.funcIndex));
 					const entry = (p: (typeof e.properties)[number]): Expr[] => {
-						if (p.type !== 'field' || typeof p.key !== 'string' || !p.value)
+						if (p.type !== 'field' || typeof p.key === 'object' || !p.value)
 							throw `object literal for '${owner.name}' can only have plain 'key: value' properties (no methods or computed keys)`;
-						return [Literal(p.key), p.value];
+						return [Literal(String(p.key)), p.value];
 					};
 					if (!e.properties.some(p => p.type === 'spread')) {
 						for (const p of e.properties)
@@ -6597,10 +6597,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 						continue;
 					}
 					const src: FieldSource | undefined = p.type === 'field' ? p.value && { expr: p.value } : { method: p };
-					if (typeof p.key !== 'string' || !src)
+					if (typeof p.key === 'object' || !src)
 						throw `object literal for '${owner.name}' can only have plain 'key: value' properties, methods, accessors or a spread (no computed keys)`;
 					// An accessor is a closure in the key's `#get:`/`#set:` companion, which every read and write of the key consults.
-					const slot = p.type === 'get' || p.type === 'set' ? `#${p.type}:${p.key}` : p.key;
+					const slot = p.type === 'get' || p.type === 'set' ? `#${p.type}:${p.key}` : String(p.key);
 					if (!owner.fieldIndex.has(slot))
 						throw `object literal for '${owner.name}' has unknown property '${p.key}'`;
 					addSource(slot, src);
@@ -8826,8 +8826,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 	// expando fields (and `#ext`) are part of its layout, so they are repeated in place, or a base gaining one stops being the supertype.
 	function membersOverBase(members: TS.TypeMember[], base: ClassInfo): TS.TypeMember[] {
 		const basePos	= new Map(base.fields.map((f, i) => [f.name, i]));
-		const at		= (m: TS.TypeMember) => ('key' in m && typeof m.key === 'string' ? basePos.get(m.key) : undefined) ?? Infinity;
-		const declared	= new Set(members.flatMap(m => 'key' in m && typeof m.key === 'string' ? [m.key] : []));
+		const at		= (m: TS.TypeMember) => ('key' in m && typeof m.key !== 'object' ? basePos.get(String(m.key)) : undefined) ?? Infinity;
+		const declared	= new Set(members.flatMap(m => 'key' in m && typeof m.key !== 'object' ? [String(m.key)] : []));
 		const inherited	= base.fields.filter(f => !declared.has(f.name)).map(f => TS.TypeProperty(f.name, hiddenFieldType(f.name), ['optional']));
 		return [...members, ...inherited].sort((a, b) => at(a) - at(b));
 	}
@@ -9084,15 +9084,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		for (const m of decl.body as TS.ClassMember[]) {
 			try {
 				if (m.type === 'field'/* && !hasMod(m, 'static')*/) {
-					if (typeof m.key !== 'string')
+					if (typeof m.key === 'object')
 						throw `computed field names in '${name}' are not supported`;
 					if (isAsm(m.value))
-						inlineDecls.push({ key: m.key, value: m.value! });
+						inlineDecls.push({ key: String(m.key), value: m.value! });
 					// A `declare` over an INHERITED field only re-narrows its type (`declare superClass?: ClassInfo`); the slot is the base's.
-					else if (!m.modifiers?.includes('static') && !(hasMod(m, 'declare') && info.superClass?.fieldIndex.has(m.key)))
+					else if (!m.modifiers?.includes('static') && !(hasMod(m, 'declare') && info.superClass?.fieldIndex.has(String(m.key))))
 						// Neither an annotation nor an initializer (`opts;`): the type lives only in the constructor's `this.opts = ...`,
 						// which `classShapes` already infers -- ask the checker for the member rather than re-deriving it from the AST here.
-						addField(info, m.key, (t => t && openedAs(m, t))(m.typeAnnotation ?? (m.value ? checkerTypeOf(m.value, homeScope) : T.lookupMember(info.thisTsType, m.key, homeScope))), !m.value && (hasMod(m, 'optional') || hasMod(m, 'declare')));
+						addField(info, String(m.key), (t => t && openedAs(m, t))(m.typeAnnotation ?? (m.value ? checkerTypeOf(m.value, homeScope) : T.lookupMember(info.thisTsType, String(m.key), homeScope))), !m.value && (hasMod(m, 'optional') || hasMod(m, 'declare')));
 
 				} else if (m.type === 'method') {
 					// A computed name with a static spelling (`[Symbol.iterator]`, via `T.memberKey`) is registered under it:
@@ -9118,15 +9118,15 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 					}
 
 				} else if (m.type === 'get' || m.type === 'set') {
-					if (typeof m.key === 'string') {
-						const key = accessorKey(m.type, m.key);
+					if (typeof m.key !== 'object') {
+						const key = accessorKey(m.type, String(m.key));
 						const value = isAsmMethod(m);
 						if (value) {
 							inlineDecls.push({ key, value});
 						} else {
 							addMethod(key, m);
 						}
-						(m.type === 'get' ? (info.getterNames ??= new Set()) : (info.setterNames ??= new Set())).add(m.key);
+						(m.type === 'get' ? (info.getterNames ??= new Set()) : (info.setterNames ??= new Set())).add(String(m.key));
 					}
 
 				} else if (m.type !== 'index_signature') {

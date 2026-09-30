@@ -68,9 +68,9 @@ export function TypeSetter(key: Key, t: Type): TypeMember { return TypeProperty(
 // stays two. Mutates `members`.
 export function mergeAccessors(members: TypeMember[]): TypeMember[] {
 	type Property = Extract<TypeMember, { type: 'property' }>;
-	const named = (m: TypeMember, setter: boolean): m is Property => m.type === 'property' && !!m.writeType === setter && typeof m.key === 'string';
+	const named = (m: TypeMember, setter: boolean): m is Property => m.type === 'property' && !!m.writeType === setter && typeof m.key !== 'object';
 	for (const set of members.filter((m): m is Property => named(m, true))) {
-		const get = members.find((g): g is Property => named(g, false) && g.key === set.key);
+		const get = members.find((g): g is Property => named(g, false) && JS.keyName(g.key) === JS.keyName(set.key));
 		if (get) {
 			get.writeType = set.writeType;
 			members.splice(members.indexOf(set), 1);

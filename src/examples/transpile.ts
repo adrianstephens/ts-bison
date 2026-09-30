@@ -78,8 +78,8 @@ function TS2PY(ts: Module<TS.Stmt>) {
 	const base		= () => Identifier(superName ?? pyUnsupported('`super` outside a derived class'));
 
 	const bindName	= (b: JS.BindingTarget): string 	=> typeof b === 'string' ? b : pyUnsupported('destructuring');
-	const keyExpr	= (k: JS.Key): PY.Expr				=> typeof k === 'string' ? Literal(k) : expr(k.computed);
-	const keyName	= (k: JS.Key): string				=> typeof k !== 'string' ? pyUnsupported('computed member name') : k === 'constructor' ? '__init__' : k;
+	const keyExpr	= (k: JS.Key): PY.Expr				=> typeof k === 'object' ? expr(k.computed) : Literal(k);
+	const keyName	= (k: JS.Key): string				=> typeof k === 'object' ? pyUnsupported('computed member name') : k === 'constructor' ? '__init__' : String(k);
 	const param		= (p: JS.Param<TS.Type>): PY.Param	=> ({ name: bindName(p.key), default: p.default && expr(p.default) });
 
 	// [=] bodyOf is what makes this one line instead of a block/single-statement branch
@@ -1125,7 +1125,7 @@ function TS2CPP(ts: Module<TS.Stmt>) {
 	}
 
 	function keyName(k: JS.Key): string {
-		return typeof k === 'string' ? k : cppUnsupported('computed member name');
+		return JS.keyName(k) ?? cppUnsupported('computed member name');
 	}
 	function param(p: JS.Param<TS.Type>): CPP.ParamDecl {
 		if (typeof p.key !== 'string')

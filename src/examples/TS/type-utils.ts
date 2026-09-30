@@ -248,7 +248,7 @@ export function patternType(target: JS.BindingTarget): Type {
 		return ANY;
 	return target.type === 'array_pattern'
 		? { type: 'tuple', elements: target.elements.map(el => el?.default ? { type: 'optional', element: implied(el.target, el.default) } : el ? implied(el.target) : ANY) }
-		: TS.ObjectType(target.properties.flatMap(p => typeof p.key === 'string' ? [TS.TypeProperty(p.key, implied(p.value, p.default), p.default ? ['optional'] : undefined)] : []));
+		: TS.ObjectType(target.properties.flatMap(p => typeof p.key !== 'object' ? [TS.TypeProperty(p.key, implied(p.value, p.default), p.default ? ['optional'] : undefined)] : []));
 }
 
 // JS.ParamList to TS.ParamList; a defaulted parameter counts as optional

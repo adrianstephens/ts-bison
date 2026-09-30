@@ -800,7 +800,7 @@ export class TSBuilder extends VSDGBuilder<Expr, Stmt, Type> implements SwitchSy
 							connectValue(this.getExprNode(prop.operand), 0, node, index);
 							break;
 						case 'method': case 'get': case 'set':
-							if (typeof prop.key !== 'string')
+							if (typeof prop.key === 'object')
 								console.log(`not handling computed object key`);
 							else if (!prop.body)
 								console.log(`not handling object property ${prop.type} with no body`);
@@ -808,7 +808,7 @@ export class TSBuilder extends VSDGBuilder<Expr, Stmt, Type> implements SwitchSy
 								members[index] = { entryNodeId: this.buildFunctionBody(recurse, paramSlots(prop, recurse), prop.body).id };
 							break;
 						case 'field':
-							if (typeof prop.key !== 'string') {
+							if (typeof prop.key === 'object') {
 								console.log(`not handling computed object key`);
 							} else {
 								recurse.expression(prop.value);
@@ -875,7 +875,7 @@ export class TSBuilder extends VSDGBuilder<Expr, Stmt, Type> implements SwitchSy
 				// wired into `anchor` at the next free port -- same reasoning as buildClass's own
 				// comment above (a phantom, edge-less reference would look unused).
 				let keyNodeId;
-				if ('key' in m && typeof m.key !== 'string') {
+				if ('key' in m && typeof m.key === 'object') {
 					const expr = m.key.computed;
 					recurse.expression(expr);
 					const node = this.getExprNode(expr);
@@ -1103,7 +1103,7 @@ export class TSEmitter extends Emitter<Expr, Stmt, Type> {
 				const mi = node.classInfo?.members[i];
 				if (mi?.entryNodeId)
 					return { ...prop, body: this.rebuildFunctionBody(this.graph.getNode(mi.entryNodeId) as NOf<'function'>) as JS.Stmt<Type>[] };
-				return prop.type === 'field' && typeof prop.key === 'string' ? { ...prop, value: this.resolveOperand(node.id, i) } : prop;
+				return prop.type === 'field' && typeof prop.key !== 'object' ? { ...prop, value: this.resolveOperand(node.id, i) } : prop;
 			}),
 		};
 	}

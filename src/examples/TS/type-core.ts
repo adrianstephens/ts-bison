@@ -136,8 +136,8 @@ export function pathKey(e: Expr): string | undefined {
 // A member key's static name: a string key as written, a literal computed key as its value, and one naming an entity
 // (`[Symbol.iterator]`) by that path, spelled as TS prints it. Any other computed key has no static name.
 export function memberKey(key: JS.Key<Type>): string | undefined {
-	if (typeof key === 'string')
-		return key;
+	if (typeof key !== 'object')
+		return String(key);
 	const e = key.computed;
 	if (e.type === 'literal' && (typeof e.value === 'string' || typeof e.value === 'number'))
 		return String(e.value);
@@ -617,12 +617,13 @@ export function mergeIntersection(t: Type): Type {
 	for (const part of flatParts([t], 'intersection')) {
 		if (part.type === 'object') {
 			for (const m of part.members) {
-				if (m.type === 'property' && typeof m.key === 'string') {
-					const entry = byKey.get(m.key) ?? { types: [], optional: true, readonly: false };
+				const name = m.type === 'property' ? JS.keyName(m.key) : undefined;
+				if (m.type === 'property' && name !== undefined) {
+					const entry = byKey.get(name) ?? { types: [], optional: true, readonly: false };
 					entry.types.push(m.typeAnnotation);
 					entry.optional &&= hasMod(m, 'optional');
 					entry.readonly ||= hasMod(m, 'readonly');
-					byKey.set(m.key, entry);
+					byKey.set(name, entry);
 				} else {
 					otherMembers.push(m);
 				}
@@ -1271,8 +1272,8 @@ function reduceIntersection(t: TS.IntersectionType, scope: Scope, depth: number)
 		const declared = new Map<string, number>();
 		for (const o of objects)
 			for (const m of o.members)
-				if (m.type === 'property' && typeof m.key === 'string')
-					declared.set(m.key, (declared.get(m.key) ?? 0) + 1);
+				if (m.type === 'property' && typeof m.key !== 'object')
+					declared.set(String(m.key), (declared.get(String(m.key)) ?? 0) + 1);
 		const written = (a: Type): Unit[] | undefined => {
 			const vals: Unit[] = [];
 			for (const m of a.type === 'union' ? a.types : [a]) {
@@ -1286,16 +1287,17 @@ function reduceIntersection(t: TS.IntersectionType, scope: Scope, depth: number)
 		const shared = new Map<string, Unit[]>();
 		for (const o of objects) {
 			for (const m of o.members) {
-				if (m.type !== 'property' || typeof m.key !== 'string' || declared.get(m.key)! < 2 || m.modifiers?.includes('optional'))
+				const key = m.type === 'property' ? JS.keyName(m.key) : undefined;
+				if (m.type !== 'property' || key === undefined || declared.get(key)! < 2 || m.modifiers?.includes('optional'))
 					continue;
 				const vals = written(m.typeAnnotation);
 				if (!vals)
 					continue;
-				const prev	= shared.get(m.key);
+				const prev	= shared.get(key);
 				const both	= prev ? prev.filter(v => vals.includes(v)) : vals;
 				if (!both.length)
 					return NEVER;
-				shared.set(m.key, both);
+				shared.set(key, both);
 			}
 		}
 	}
@@ -1456,10 +1458,10 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 						return { type: 'tuple', elements: src.elements.map((el, i) => tupleElementType(el) ? atKey(Literal(i)) : el) };
 					// Over an object TS maps its MEMBERS, not `keyof`'s union, where a string index absorbs every literal key.
 					const shape = resolveObjectType(src, scope);
-					if (shape?.members.every(m => m.type !== 'property' && m.type !== 'method' || typeof m.key === 'string'))
+					if (shape?.members.every(m => m.type !== 'property' && m.type !== 'method' || typeof m.key !== 'object'))
 						return resolve(scope, TS.ObjectType(shape.members.flatMap(m => m.type === 'index'
 							? [TS.TypeIndex(m.paramName, m.paramType, substituteType(t.valueType, new Map([[t.keyName, m.paramType]])), mapMemberModifiers(m.modifiers, t.modifiers))]
-							: (m.type === 'property' || m.type === 'method') && typeof m.key === 'string' && isPublicMember(m) ? [property(m.key)] : [])), depth - 1, stopAtRef);
+							: (m.type === 'property' || m.type === 'method') && typeof m.key !== 'object' && isPublicMember(m) ? [property(String(m.key))] : [])), depth - 1, stopAtRef);
 				}
 				const resolvedParts	= constraintParts.map(m => resolve(scope, m, depth - 1));
 				const constraint	= resolvedParts.find(m => literalKeys(m)) ?? resolvedParts[0];
@@ -1575,7 +1577,7 @@ export function resolve(scope: Scope, t: Type, depth = 10, stopAtRef = false): T
 					return TS.UnionType([TS.RefType('string'), TS.RefType('number'), TS.RefType('symbol')]);
 				// A computed key's type is its expression's: `[G.H]` is `typeof G.H`, the enum member.
 				const keyType = (key: JS.Key<Type>): Type | undefined => {
-					if (typeof key === 'string')
+					if (typeof key !== 'object')
 						return Literal(key);
 					const e = key.computed, path = e.type === 'identifier' || e.type === 'member' ? pathKey(e) : undefined;
 					return e.type === 'literal' && (typeof e.value === 'string' || typeof e.value === 'number') ? Literal(e.value) : path ? { type: 'typeof', name: path } : undefined;
@@ -1779,9 +1781,9 @@ export function unionShapes(a: Type, b: Type, scope: Scope): TS.ObjectType | und
 	const ra = resolveObjectType(a, scope), rb = resolveObjectType(b, scope);
 	if (!ra || !rb)
 		return undefined;
-	const other = new Map(rb.members.flatMap(m => m.type === 'property' && typeof m.key === 'string' ? [[m.key, m.typeAnnotation] as const] : []));
-	return TS.ObjectType(ra.members.map(m => m.type === 'property' && typeof m.key === 'string' && other.has(m.key)
-		? { ...m, typeAnnotation: combineTypes([m.typeAnnotation, other.get(m.key)!]) }
+	const other = new Map(rb.members.flatMap(m => m.type === 'property' && JS.keyName(m.key) !== undefined ? [[JS.keyName(m.key)!, m.typeAnnotation] as const] : []));
+	return TS.ObjectType(ra.members.map(m => m.type === 'property' && other.has(JS.keyName(m.key)!)
+		? { ...m, typeAnnotation: combineTypes([m.typeAnnotation, other.get(JS.keyName(m.key)!)!]) }
 		: m));
 }
 
@@ -2167,7 +2169,7 @@ function memberOptionalState(t: Type, prop: string, scope: Scope, depth: number)
 // A member keyed by a symbol held in a VALUE (`[observable]`, a `unique symbol`, unmodelled) has no path to compare with another
 // computed key, so a type declaring one may have the member a computed key names: its absence by path proves nothing.
 function valueKeyed(t: Type, scope: Scope): boolean {
-	return collectMembers(t, scope).some(p => (p.type === 'property' || p.type === 'method') && typeof p.key !== 'string' && !memberKey(p.key)?.startsWith('[Symbol.'));
+	return collectMembers(t, scope).some(p => (p.type === 'property' || p.type === 'method') && typeof p.key === 'object' && !memberKey(p.key)?.startsWith('[Symbol.'));
 }
 
 export function sealed(t: Type, scope: Scope, depth = 6): boolean {
@@ -2440,7 +2442,7 @@ function splitDiscriminants(src: TS.ObjectType | Extract<Type, { type: 'tuple' }
 	// A tuple's positions are its properties (`["a" | "b", 1]` against `["a", number] | ["b", number]`).
 	const slots: [key: string, t: Type | undefined][] = src.type === 'tuple'
 		? src.elements.map((el, i) => [String(i), el.type === 'spread' ? undefined : tupleElementType(el)])
-		: src.members.map(m => [m.type === 'property' && typeof m.key === 'string' ? m.key : '', m.type === 'property' ? m.typeAnnotation : undefined]);
+		: src.members.map(m => [m.type === 'property' ? JS.keyName(m.key) ?? '' : '', m.type === 'property' ? m.typeAnnotation : undefined]);
 	const splits: { i: number; units: Type[] }[] = [];
 	slots.forEach(([key, t], i) => {
 		const units = t && key && isDiscriminant(key) ? constituents(t, scope) : [];
@@ -2782,9 +2784,9 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 				// A function's apparent type is the global `Function` interface, then `Object`'s -- which `lookupMember` already
 				// routes to -- so a lambda satisfies `Function` and an interface extending it, and anything else is truly missing.
 				return dst.members.every(m => {
-					if ((m.type !== 'property' && m.type !== 'method') || hasMod(m, 'optional') || typeof m.key !== 'string')
+					if ((m.type !== 'property' && m.type !== 'method') || hasMod(m, 'optional') || typeof m.key === 'object')
 						return true;
-					const got = lookupMember(src, m.key, scope);
+					const got = lookupMember(src, String(m.key), scope);
 					return !!got && (m.type === 'method' || recurse(got, m.typeAnnotation, depth - 1));
 				});
 			if (src.type === 'object' || src.type === 'intersection' || src.type === 'tuple')
@@ -2803,7 +2805,7 @@ export function isAssignable(src: Type, dst: Type, scope: Scope, dstScope: Scope
 					// An optional property also accepts undefined. A missing required one is an error even when its type admits
 					// `undefined` (TS: "Property is missing") -- absence only counts against a sealed source.
 					return got ? recurse(got, hasMod(m, 'optional') ? TS.UnionType([want, UNDEFINED]) : want, depth - 1)
-						: hasMod(m, 'optional') || !sealed(src, scope) || (typeof m.key !== 'string' && valueKeyed(src, scope));
+						: hasMod(m, 'optional') || !sealed(src, scope) || (typeof m.key === 'object' && valueKeyed(src, scope));
 				});
 			return false;
 		}
@@ -3013,7 +3015,7 @@ function matchInfer(pattern: Type, actual: Type, scope: Scope, out: Map<string, 
 					return false;
 				continue;
 			}
-			if ((m.type !== 'property' && m.type !== 'method') || typeof m.key !== 'string')
+			if ((m.type !== 'property' && m.type !== 'method') || typeof m.key === 'object')
 				continue;
 			// A method is its function type, as `lookupMember` gives it; a required member the actual lacks is a confident miss, `infer` or not.
 			const want	= m.type === 'property' ? m.typeAnnotation : TS.FunctionType({ params: m.params, rest: m.rest, returnType: m.returnType ?? ANY, typeParams: m.typeParams });
@@ -3025,7 +3027,7 @@ function matchInfer(pattern: Type, actual: Type, scope: Scope, out: Map<string, 
 				return a.type === 'function' || a.type === 'constructor' ? (hasMod(m, 'optional') ? undefined : false) : undefined;
 			}
 			// `lookupMember` gets its own fresh budget, not `matchInfer`'s remaining `depth` -- unrelated recursions.
-			const t = lookupMember(a.type === 'literal' || a.type === 'range' ? widenLiterals(a, false, true) : a, m.key, scope);
+			const t = lookupMember(a.type === 'literal' || a.type === 'range' ? widenLiterals(a, false, true) : a, String(m.key), scope);
 			if (!t)
 				return hasMod(m, 'optional') ? undefined : false;
 			if (infers && matchInfer(want, t, scope, out, depth - 1) === false)

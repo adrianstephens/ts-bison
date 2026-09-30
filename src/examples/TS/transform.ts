@@ -456,9 +456,10 @@ export function patternBindings(kind: JS.DeclarationKind, target: BindingTarget,
 		throw "a rest property ('...') in an object destructuring pattern is not supported -- unlike array rest (a plain '.slice()'), this needs a genuinely new object type holding an arbitrary 'all fields except these' shape, which isn't modeled yet";
 	
 	return target.properties.flatMap(prop => {
-		if (typeof prop.key !== 'string')
+		const key = JS.keyName(prop.key);
+		if (key === undefined)
 			throw "a computed key ('[expr]') in an object destructuring pattern is not supported";
-		const propExpr: Expr = JS.Member(valueExpr, prop.key);
+		const propExpr: Expr = JS.Member(valueExpr, key);
 		return patternBindings(kind, prop.value, prop.default ? Binary('??', propExpr, prop.default) : propExpr);
 	});
 }
@@ -1132,7 +1133,7 @@ export function TStoDecl(program: Module<Stmt>, opts?: Partial<typeof OutputOpti
 	}
 
 	const stripClassDecl = (stmt: JS.ClassDecl<any>): JS.Declaration<any> => {
-		const setKeys	= new Set(stmt.body.map(m => m.type === 'set' && typeof m.key === 'string' ? m.key : undefined).filter(m => m !== undefined));
+		const setKeys	= new Set(stmt.body.flatMap(m => m.type === 'set' ? JS.keyName(m.key) ?? [] : []));
 		const seen		= new Set<string>();
 //		const extra:	TS.ClassMember[] = [];
 
@@ -1154,20 +1155,18 @@ export function TStoDecl(program: Module<Stmt>, opts?: Partial<typeof OutputOpti
 						return [JS.Field(m.key, undefined, m.typeAnnotation ?? (m.value && inferType(m.value, false)) ?? T.ANY)];
 
 					case 'get':
-						if (typeof m.key === 'string') {
-							if (seen.has(m.key))
+					case 'set': {
+						// An accessor pair is one field, read-only without a setter.
+						const name = JS.keyName(m.key);
+						if (name !== undefined) {
+							if (seen.has(name))
 								return [];
-							seen.add(m.key);
+							seen.add(name);
 						}
-						return [JS.Field(m.key, undefined, m.returnType ?? T.ANY, typeof m.key === 'string' && !setKeys.has(m.key) ? ['readonly'] : undefined)];
-
-					case 'set':
-						if (typeof m.key === 'string') {
-							if (seen.has(m.key))
-								return [];
-							seen.add(m.key);
-						}
-						return [JS.Field(m.key, undefined, m.params[0]?.typeAnnotation ?? T.ANY)];
+						return m.type === 'get'
+							? [JS.Field(m.key, undefined, m.returnType ?? T.ANY, name !== undefined && !setKeys.has(name) ? ['readonly'] : undefined)]
+							: [JS.Field(m.key, undefined, m.params[0]?.typeAnnotation ?? T.ANY)];
+					}
 
 					case 'method': {
 						const extra:	TS.ClassMember[] = [];

@@ -112,7 +112,7 @@ export function walker(
 	const mapTypeU		= (type: any): any => mapType(type as Type);
 
 	const mapKey = (key: JS.Key): JS.Key =>
-		typeof key === 'string' ? key : { computed: mapExpressionA(key.computed) };
+		typeof key === 'object' ? { computed: mapExpressionA(key.computed) } : key;
 
 	const mapBindingTarget = (t: JS.BindingTarget): JS.BindingTarget => {
 		if (typeof t === 'string')
@@ -476,7 +476,7 @@ export function walkerB(
 	onTypeMember?:	OnASTB<TS.TypeMember|TS.ClassMember>,
 ): WalkerB {
 
-	const walkKey = (key: JS.Key) => typeof key !== 'string' && walkExpression(key.computed);
+	const walkKey = (key: JS.Key) => typeof key === 'object' && walkExpression(key.computed);
 
 	const walkBindingTarget = (t: JS.BindingTarget): boolean => {
 		return typeof t === 'string' ? false
