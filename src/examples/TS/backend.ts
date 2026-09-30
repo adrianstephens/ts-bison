@@ -8053,7 +8053,10 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 		const typeParams	= decl.typeParams!;
 		if (!checked)
 			throw `internal: a call of a generic has no resolution`;
-		const { sig, typeArgs } = checked;
+		const { sig, lifted } = checked;
+		// A lifted parameter makes the call's result a generic function VALUE: one physical closure, at its constraints (as `emitClosureLiteral`).
+		const erased		= lifted && T.constraintMap(lifted, T.ANY);
+		const typeArgs		= erased && checked.typeArgs ? new Map([...checked.typeArgs].map(([k, t]) => [k, T.substituteType(t, erased)])) : checked.typeArgs;
 		const scope			= ctx.scope;
 		const inst			= typeArgs ? T.instantiateSig(sig, typeArgs) : sig;
 		const map			= templateOf(sig.origin) === templateOf(decl)

@@ -1289,7 +1289,8 @@ export const flowSlotOf = (e: Expr): FlowSlot | undefined => (e as { flowSlot?: 
 // The type the check pass gave `e`, precise (unwidened) and narrowed where it stands; `??=`, so the first real check wins.
 export const checkedTypeOf = (e: Expr): Type | undefined => (e as { checkedType?: Type }).checkedType;
 // The signature a call or `new` resolved to -- the chosen overload as declared -- and the type arguments it was instantiated with.
-export interface CheckedCall { sig: TS.CallSig; typeArgs?: Map<string, Type> }
+// `lifted`: the parameters higher-order inference made the result's own (`liftGeneric`), which `typeArgs` may name.
+export interface CheckedCall { sig: TS.CallSig; typeArgs?: Map<string, Type>; lifted?: TS.TypeParam[] }
 // A class declaration codegen copied for one instantiation of a generic class is stamped with that instance's type.
 export const instanceOfClass = (c: TS.Class): Type | undefined => (c as { instanceOf?: Type }).instanceOf;
 export const checkedCallOf = (e: Expr): CheckedCall | undefined => (e as { checkedCall?: CheckedCall }).checkedCall;
@@ -2568,7 +2569,7 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					const restKnown	= e.arguments.every((a, i) => a.type !== 'spread' || !!spreads[i]);
 
 					const inst = instantiate(sig, argTs, typeArgs, scope, pos, restArgs, expected, trial ? undefined : err, inference);
-					return { ...inst, returnType: withLifted(inst.returnType, lifted, scope) ?? inst.returnType, declScope, argTs, restArgs, restKnown };
+					return { ...inst, returnType: withLifted(inst.returnType, lifted, scope) ?? inst.returnType, lifted, declScope, argTs, restArgs, restKnown };
 				};
 
 				// Overload resolution, TS's two passes. Every candidate is first tried with its context-sensitive callbacks untyped (which
@@ -2594,11 +2595,11 @@ export function typeOf(e: Expr, scope: Scope, widen = true, expected?: Type, yie
 					err(SEVERITY.WARNING, pos)`No overload of '${show().expression(e.callee)}' matches this call; arguments left unchecked`;
 
 				if (sig) {
-					const { declScope, argTs, params, rest, returnType, restArgs, restKnown, typeArgs: inferred } = settle(sig, false);
+					const { declScope, argTs, params, rest, returnType, restArgs, restKnown, typeArgs: inferred, lifted } = settle(sig, false);
 					// Not gated on `stamp`: a resolution changes no scope, the real check reaches a source call first (`??=`), and a
 					// codegen query is what resolves a call codegen synthesized. A loop head's quiet walk sees types still widening.
 					if (!narrowing && !trying && !scope.isQuiet())
-						(e as { checkedCall?: CheckedCall }).checkedCall ??= { sig, typeArgs: inferred };
+						(e as { checkedCall?: CheckedCall }).checkedCall ??= { sig, typeArgs: inferred, lifted: lifted.length ? lifted : undefined };
 					const firstSpread = e.arguments.findIndex(a => a.type === 'spread');
 
 					// TBD: check if callee if pure

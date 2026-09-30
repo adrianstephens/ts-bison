@@ -688,13 +688,8 @@ export function stampScope<T extends Type>(t: T, scope: Scope, exclude?: Set<str
 			return process(x);
 		}),
 		searchOnce((m: TS.TypeMember | TS.ClassMember, process: (x: TS.TypeMember | TS.ClassMember) => boolean) => {
-			if (m.type === 'method' || m.type === 'call' || m.type === 'construct') {
+			if (m.type === 'method' || m.type === 'call' || m.type === 'construct')
 				m.declScope ??= scope;
-				if (m.typeParams?.length) {
-					stampSig(m, scope, exclude);
-					return false;
-				}
-			}
 			return process(m);
 		})
 	).type(t);

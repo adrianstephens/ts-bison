@@ -1615,6 +1615,20 @@ async function main() {
 	}
 
 	{
+		// A generic function value passed to a generic call returning a function: the checker lifts its type parameter into the
+		// result (TS's higher-order inference); codegen compiles that one closure at the parameter's constraint.
+		const { liftedCount } = await compile(`
+			function mapCount<T>(map: (x: T) => T | undefined) {
+				return (x: readonly T[]): number => { let n = 0; for (const v of x) if (map(v) !== undefined) n++; return n; };
+			}
+			type W = { type: <T extends number>(x: T) => T | undefined };
+			const w: W = { type: x => x > 1 ? x : undefined };
+			export function liftedCount(): number { return mapCount(w.type)([1, 2, 3]); }
+		`);
+		check("liftedCount() (a lifted type parameter compiles at its constraint)", liftedCount(), 2);
+	}
+
+	{
 		// An empty literal whose context names no layout (`any`, `unknown`, `{}`, `object`, none) is a dynamic object: its keys come later, at run time.
 		const { emptyAny, emptyNested, emptyContexts } = await compile(`
 			function insert(root: any, key: string, v: any) { const old = root[key]; root[key] = v; return old; }
