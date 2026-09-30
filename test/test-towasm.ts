@@ -1615,6 +1615,29 @@ async function main() {
 	}
 
 	{
+		// An empty literal whose context names no layout (`any`, `unknown`, `{}`, `object`, none) is a dynamic object: its keys come later, at run time.
+		const { emptyAny, emptyNested, emptyContexts } = await compile(`
+			function insert(root: any, key: string, v: any) { const old = root[key]; root[key] = v; return old; }
+			export function emptyAny(): number { const r: any = {}; insert(r, 'x', 3); insert(r, 'y', 4); return r.x + r.y; }
+			export function emptyNested(): number { const r: any = {}; const n = r['a'] ??= {}; n['b'] = 5; return r.a.b; }
+			function put(o: object, k: string, v: number) { (o as any)[k] = v; }
+			interface Opt { a?: number }
+			export function emptyContexts(): number {
+				const o: object = {}; put(o, 'x', 1);
+				const e: {} = {}; (e as any).y = 2;
+				const u: unknown = {}; (u as any).z = 3;
+				const n = {}; (n as any).w = 4;
+				const a: any[] = []; a.push({}); a[0].q = 5;
+				const s: Opt = {}; s.a = 6;
+				return (o as any).x + (e as any)['y'] + (u as any).z + (n as any).w + a[0].q + s.a;
+			}
+		`);
+		check("emptyAny() ({} in an any context gains keys through any)", emptyAny(), 7);
+		check("emptyNested() (r['a'] ??= {} nests dynamic objects)", emptyNested(), 5);
+		check("emptyContexts() (object/{}/unknown/none/any[] contexts; a declared shape keeps its struct)", emptyContexts(), 21);
+	}
+
+	{
 		// A compound assignment is its operator over the old value: `+=` concatenates onto a string, and `**=` works on any target.
 		const { strCompound, powCompound } = await compile(`
 			export function strCompound(): number { let s = 'a'; s += 1; s += 'b'; const o = { t: 'x' }; o.t += 2; return s === 'a1b' && o.t === 'x2' ? 1 : 0; }

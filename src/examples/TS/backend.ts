@@ -1594,7 +1594,7 @@ function collectExpandoFields(
 	const annots = new Map<string, Type>();
 	// Every member of a union gets the slot: the write lands on whichever one it turns out to be at runtime. A generic instantiation shares its shape's one struct, keyed by the bare name (`ensureObjectShape`); an array is `Array`'s.
 	// A structural shape (an interface, an alias, an inline object type) by its member names -- `shapeKey`, the identity `layoutTwin` merges by, so a named shape and its anonymous twin keep one layout; a class by name.
-	// A shape with no name (an inline object type) or a type parameter has nowhere to put one.
+	// A shape with no name (an inline object type) or a type parameter has nowhere to put one; nor has `{}`, whose empty literal is a dynamic object.
 	const noteType = (raw: Type, key: string | undefined, scope: Scope, accessor = false) => {
 		for (const member of T.unionMembers(raw, scope)) {
 			const part = member.type === 'array' || member.type === 'tuple' ? TS.RefType('Array') : member;
@@ -1602,7 +1602,7 @@ function collectExpandoFields(
 				continue;
 			const isClass	= part.type === 'ref' && (T.isClassRef(part, scope) || LIB_DECL_MAP.get(part.name)?.type === 'class_decl');
 			const shape		= part.type === 'object' ? part : part.type === 'ref' && !isClass ? T.resolveObjectType(part, scope) : undefined;
-			const name		= shape ? shapeKey(shape.members) : part.type === 'ref' ? classIdentity(stmtHomeModule, part, scope) : undefined;
+			const name		= shape ? shape.members.length ? shapeKey(shape.members) : undefined : part.type === 'ref' ? classIdentity(stmtHomeModule, part, scope) : undefined;
 			if (!name)
 				continue;
 			if (accessor && key !== undefined)
@@ -3830,11 +3830,13 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 
 	// A literal whose CONTEXT is an index-signature type is the dynamic object `typeOf` routes one to (`DynamicObject<V>`). Read through
 	// the context, not `want`: an optional parameter's `Record<...> | undefined` boxes to `any`, which names no shape at all.
-	function contextualDynamicOwner(ctx: FunctionContext): ClassInfo | undefined {
-		const target	= ctx.contextualReturn && T.nonNullable(ctx.contextualReturn, ctx.scope);
-		const value		= target && indexSignatureValueType(T.resolve(global, target));
+	// So is an empty literal whose context names no layout (`any`, `unknown`, `{}`, `object`, none): any key it gets is added later.
+	function contextualDynamicOwner(e: JS.ObjectExpr<Type>, ctx: FunctionContext): ClassInfo | undefined {
+		const target	= ctx.contextualReturn && T.resolve(global, T.nonNullable(ctx.contextualReturn, ctx.scope));
+		const value		= target && indexSignatureValueType(target) || (!e.properties.length && (!target || namesNoLayout(target)) ? T.ANY : undefined);
 		return value ? ensureClass('DynamicObject', [value]) : undefined;
 	}
+	const namesNoLayout = (t: Type) => T.isAny(t) || t.type === 'ref' && t.name === 'object' || t.type === 'object' && !t.members.length;
 
 	// The declared union member (`ctx.contextualReturn`) the literal's written discriminants pick, before any structural guess.
 	function matchContextualUnionMember(e: JS.ObjectExpr<Type>, ctx: FunctionContext): ClassInfo | undefined {
@@ -6466,8 +6468,8 @@ export function TStoWasm(ast: Module, modules?: Map<string, Module>, namedImport
 				if (split)
 					return emitExpr(split, ctx, want);
 				const declared = (W.isRef(want) ? ensureClass(want.ref) : undefined)
+					?? contextualDynamicOwner(e, ctx)
 					?? matchContextualUnionMember(e, ctx)
-					?? contextualDynamicOwner(ctx)
 					?? contextualShapeOwner(e, ctx)
 					?? spreadOwner(e, ctx)
 					?? matchObjectShape(e, ctx, false);
