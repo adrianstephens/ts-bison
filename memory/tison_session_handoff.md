@@ -10,7 +10,31 @@ metadata:
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest (2026-09-29, late)
+## Latest (2026-09-29, night)
+
+**DONE `1295278`: dynamic-object step 2.** An EMPTY literal whose context names no layout (`any`/`unknown`/`{}`/`object`/none) is
+`DynamicObject<any>` (`contextualDynamicOwner`, now ahead of the union-member match); `collectExpandoFields` puts no expando on a
+member-less shape (it had been one program-wide struct for every `{}`).
+**DONE `2d786a5`+`b84847a`: the `EnumValue<EnumType>` row.** Root: `keyof (A | B)` was `never` and `(A|B)[K]` never distributed.
+Now TS's key sets (`keysOf` in resolve's `keyof`: aliases PEELED not resolved, so `keyof Record<string,T>` stays `string`; a
+string index adds `number`; union = intersect, intersection = union; private/#members dropped), union-object and union-key
+indexed access, a homomorphic mapped type over an object maps its MEMBERS (index signatures kept), `{[K in never]: X}` is `{}`.
+**Backed out (`b84847a`): `isAbstract(keyof P)`.** Correct per TS, but a deferred conditional RESOLVES to the union of its
+branches (`deferredBranches`), and on wasm.ts's TreeBuilder chain that OOMs 6 GB (probe 41 s -> OOM). Proper fix = TS's own
+deferral (keep a generic conditional as a conditional, relate through its constraint) -- **a design change, not asked yet.**
+Exposed and unfixed (corpus vs `1295278`: ERROR +2, GAP -8; 5 FPs fixed, 7 exposed): `Exclude<keyof P, X>` over a type param
+decides `never` (4); a numeric property name (`0:`) is the STRING key "0", so `Extract<keyof {0: f}, number>` is `never` (3) --
+the fix is the AST key representation (`Key = string | {computed}`, ~90 sites).
+**Survey at `b84847a`** (SURVEY_HEAP_MB=6144; banner-marked only for the user's scad_parser.ts): 314/403, 107 failures / 35
+causes. backend.ts is MEASURED again (its worker had crashed), so +62 probeable. Top rows:
+- **60, backend.ts + wasm-codegen.ts: `Invalid string length`** -- `resolvePlace`'s "is indexed but is not an array" message
+  prints `T.typeKey` of makeAsm's `I` (the TreeBuilder fluent type, exponential to print) and overflows. Two bugs: the MESSAGE
+  (needs a bounded printer), and the REAL cause, `I[type]` (wasm-codegen.ts ~938): an object indexed by a union of literal
+  keys (`type` is a scalar-name union), which `resolvePlace` only handles for arrays. `probe-decl.ts` takes `STACK_DEPTH=80`.
+- **6, wasm.ts: `unknown method 'as'`** on `bin.as(SLEB128, ...)` (top-level `const S32`, wasm.ts:47) -- `bin` read as an object
+  whose type lacks `as` (star re-export via `export * from './types'`). A 3-module repro of the same shape compiled fine.
+
+## Earlier (2026-09-29, late)
 
 **DONE `302be07`: type parameters are opaque, as TS's** (the user chose TS's model before dynamic-object step 2). `resolve`
 keeps a type parameter as itself; unconstrained is `unknown` (`{}` without strictNullChecks); `unknown` is a top type only
@@ -31,8 +55,8 @@ lib.esnext.full exactly as test-checker does; `probe-decl.ts` prints a throw's s
 **Dynamic objects (TreeBuilder in binary-libs wasm.ts), four steps, the user chose option 2:**
 1. DONE `68e9cb5`: `{[k: string]: V}` is the lib's `DynamicObject<V>` (map.ts); `dynamicObjectArms` in every erased cascade.
    The spread clone (`ensureAnySpreadClone`) has NO arm yet.
-2. NEXT: route `{}` to it -- a literal in an `any`/`{}`/`object` context writing out no fields. Repros `assistant/tb/a.ts`, `b.ts`.
-3. A callable object gaining run-time-keyed properties (`Object.assign(anyFn, anyObj)`, `tb/c.ts`).
+2. DONE `1295278` (above).
+3. NEXT: a callable object gaining run-time-keyed properties (`Object.assign(anyFn, anyObj)`, `tb/c.ts`).
 4. Undecided: the built dynamic object read statically as `T`; `this as never` across instantiations (`tb/d.ts`).
 
 ## Before (2026-09-28, evening)
