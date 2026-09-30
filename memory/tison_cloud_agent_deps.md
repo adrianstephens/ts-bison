@@ -10,9 +10,8 @@ metadata:
 
 `tison/package.json` has no `devDependencies` (no `typescript`, `ts-node`, `eslint`, `typescript-eslint`,
 `@types/node`) — this is **deliberate**, per the user: tison relies on these being hoisted from the
-parent `/Volumes/DevSSD/dev/packages` monorepo's `node_modules` during local dev. Its only real dependency
-is `@isopodlabs/binary_libs` (published on npm, `^1.10.0`), resolved locally via an `npm link`-style
-symlink to the sibling `../binary-libs` checkout but also installable from the registry standalone.
+parent `/Volumes/DevSSD/dev/packages` monorepo's `node_modules` during local dev. It has no runtime dependencies at all since the compiler split (2026-09-30).
+`@isopodlabs/compiler` depends on it, via a symlink at `packages/node_modules/@isopodlabs/tison`.
 
 tison's own git remote is `https://github.com/adrianstephens/ts-bison` — it is **not** a tracked submodule
 of the parent `packages` repo (not in `.gitmodules`, not in `git ls-files --stage`), just a sibling

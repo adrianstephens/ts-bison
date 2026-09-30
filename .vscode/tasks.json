@@ -17,13 +17,6 @@
 			"isBackground": true
 		},
 		{
-			"type": "npm",
-			"script": "examples",
-			"group": "build",
-			"problemMatcher": "$tsc",
-			"label": "build examples",
-		},
-		{
 			// What a test run needs: the suites import `dist`, so make it current before launching. `build:emit`
 			// emits even while src has type errors (its own problem matcher still reports them here).
 			"type": "npm",

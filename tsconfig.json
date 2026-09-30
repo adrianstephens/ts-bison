@@ -12,10 +12,7 @@
 		"sourceMap": true,
 		"outDir": "./dist",
 		"rootDir": "./src",
-		"types": ["node"],
-		"paths": {
-			"@isopodlabs/binary_libs/wasm": ["../binary-libs/dist/wasm"]
-		}
+		"types": ["node"]
 	},
 	"include": [
 		"src/*.ts"
