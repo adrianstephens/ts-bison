@@ -10,7 +10,7 @@ metadata:
 **Read this first, and usually instead of [[tison-towasm-self-hosting-plan]]** (2233 lines — open it only for the
 history of a specific row). This file is live state: **rewrite it wholesale, do not append.** Target ~120 lines.
 
-## Latest (2026-09-29, night)
+## Latest (2026-09-30)
 
 **DONE `1295278`: dynamic-object step 2.** An EMPTY literal whose context names no layout (`any`/`unknown`/`{}`/`object`/none) is
 `DynamicObject<any>` (`contextualDynamicOwner`, now ahead of the union-member match); `collectExpandoFields` puts no expando on a
@@ -19,12 +19,17 @@ member-less shape (it had been one program-wide struct for every `{}`).
 Now TS's key sets (`keysOf` in resolve's `keyof`: aliases PEELED not resolved, so `keyof Record<string,T>` stays `string`; a
 string index adds `number`; union = intersect, intersection = union; private/#members dropped), union-object and union-key
 indexed access, a homomorphic mapped type over an object maps its MEMBERS (index signatures kept), `{[K in never]: X}` is `{}`.
-**Backed out (`b84847a`): `isAbstract(keyof P)`.** Correct per TS, but a deferred conditional RESOLVES to the union of its
-branches (`deferredBranches`), and on wasm.ts's TreeBuilder chain that OOMs 6 GB (probe 41 s -> OOM). Proper fix = TS's own
-deferral (keep a generic conditional as a conditional, relate through its constraint) -- **a design change, not asked yet.**
-Exposed and unfixed (corpus vs `1295278`: ERROR +2, GAP -8; 5 FPs fixed, 7 exposed): `Exclude<keyof P, X>` over a type param
-decides `never` (4); a numeric property name (`0:`) is the STRING key "0", so `Extract<keyof {0: f}, number>` is `never` (3) --
-the fix is the AST key representation (`Key = string | {computed}`, ~90 sites).
+**DONE `ce614e6` (user approved 2026-09-30): a generic conditional stays DEFERRED, as TS's** (`deferred` in type-core): kept as a
+conditional unless definitely true (strict) or TS's `T extends U ? T : never` simplification; an `any` check still takes both
+branches. Relations: conditional source through `deferredBranches`, conditional target = fits both branches. `isAbstract(keyof P)`
+is back. Exposed + fixed in the same commit: a generic TARGET signature binds its type params (both sides; `inProgress` shared,
+no depth spent); `stampScope` stamped a nested generic signature's own `T` with the outer scope; `instantiateInContextOf` passed
+scopes swapped; an arrow adopts a generic context's type params; **TS 3.4 higher-order inference** (`liftGeneric`/`withLifted` in
+checker: generic-function args deferred, instantiated where the context is determined, else lifted fresh into their own scope).
+wasm.ts probe 42 s / 2.2 GB. Known gap: an UNDECLARED name relates to anything, even strict.
+**DONE `274886b` (user approved): numeric keys.** `JS.Key = string | number | {computed}`; `numberKey` returns the number; only
+`keyof` reads it, everything else names via `JS.keyName`/`String`. Noted: `0 | 16` is held as a numeric RANGE (prints `number`).
+Corpus since dd64ba2: ERROR 1005 -> 999; every new error in between was checked against real tsc.
 **Survey at `b84847a`** (SURVEY_HEAP_MB=6144; banner-marked only for the user's scad_parser.ts): 314/403, 107 failures / 35
 causes. backend.ts is MEASURED again (its worker had crashed), so +62 probeable. Top rows:
 - **60, backend.ts + wasm-codegen.ts: `Invalid string length`** -- `resolvePlace`'s "is indexed but is not an array" message
