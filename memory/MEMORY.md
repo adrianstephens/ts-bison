@@ -13,3 +13,4 @@ self-hosting work — moved to `../compiler` (2026-09-30); its memories are in `
 - [PEG back end](tison_peg_backend.md) — src/peg.ts over the same GrammarSpec; design limits, and why reusing an LR grammar as a PEG is a real porting job
 - [Manual() terminal primitive](tison_manual_terminal_primitive.md) — hand-parsed-island escape hatch + `Parser.parsePrefix()`
 - [precedence resolution](tison_precedence_resolution.md) — rule-vs-rule prec, the object-vs-named bug fixed at `87a809b`, and the **OneOf default-shift defect still open** (don't fix it with termOneOf)
+- [SCAD port](tison_scad_port.md) — OpenSCAD parser.y → `scad_parser.ts` (now removed from tison; see note): its entry point, the three tison traps it hit (inline-action numbering, `precedence:` levels or a silent GLR fork, a commented-out `/* empty */`), and the OpenSCAD lexer facts verified against lexer.l
