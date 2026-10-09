@@ -69,6 +69,8 @@ export type TerminalCallback<T = any, C = any> = (lexctx: LexContext, ctx: C) =>
 
 export class Terminal<T = any> {
 	_ignore = false;
+	// Text in which whitespace is meaningful (a template's): where this terminal is expected, no skip terminal is tried.
+	verbatim = false;
 	pattern?: RegExp;
 	constructor(public name: string, pattern?: RegExp, public callback?: TerminalCallback<T>) {
 		if (pattern)
@@ -83,6 +85,11 @@ export function termOneOf<const T extends string>(names: readonly T[]) {
 
 export function terminal(name: string, pattern?: RegExp, lex?: TerminalCallback) {
 	return new Terminal<string>(name, pattern, lex);
+}
+// A terminal whose text keeps its whitespace (see `Terminal.verbatim`): the skip is not tried where it may come next.
+export function verbatim<T extends Terminal>(term: T): T {
+	term.verbatim = true;
+	return term;
 }
 
 // A hand-parsed "island": `trigger` only decides *whether* this terminal fires at a position (kept small and
@@ -493,7 +500,10 @@ export function nextToken(allowed: Map<Terminal, ActionEntry>, input: string, st
 	while (state.offset < input.length) {
 		const pos = getTextPos(state);
 		const candidates: { term: Terminal; len: number }[] = [];
+		const verbatimHere = [...allowed.keys()].some(t => t.verbatim);
 		for (const term of allowed.keys()) {
+			if (verbatimHere && allowed.get(term)?.kind === 'ignore')
+				continue;
 			const re = term.pattern;
 			if (re) {
 				re.lastIndex = state.offset;
