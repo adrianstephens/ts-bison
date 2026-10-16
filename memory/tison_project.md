@@ -34,7 +34,7 @@ engine `src/tison.ts`; PEG back end `src/peg.ts` (see [[tison-peg-backend]]). Th
   the same thing" convergence rather than the usual "one branch dies downstream".
 - Build is just `npm run build` (`tsc`). The language front ends, the VSDG/wasm back ends and their build/test-run
   conventions (tests import the BUILT `dist/`, `copylib`, `build:emit`) moved to `../compiler` -- see its
-  `memory/compiler_build_and_tests.md`.
+  `memory/instruments.md`.
 
 **Verification recipe for grammar restructuring (reuse it):** capture `tables.conflicts` kind +
 per-terminal-auto multiset before/after (states and rule ids renumber, multisets don't lie); load
