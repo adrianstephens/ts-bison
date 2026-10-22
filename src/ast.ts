@@ -30,14 +30,22 @@ export function mergeMods(a?: string[], b?: string[]): string[] | undefined {
 
 export interface Location { line: number, col: number }
 
-export function stampPos<T>(t: T, $: {pos: Location}): T {
+export function stampPos<T>(t: T, $: {pos: Location, start: Location}): T {
+	const at = (l: Location) => ({ line: l.line, col: l.col });
 	return typeof t === 'object' && t !== null
-		? Object.defineProperty(t, 'pos', {value: {line: $.pos.line, col: $.pos.col}, enumerable: false, configurable: true, writable: false })
+		? Object.defineProperties(t, {
+			pos:	{ value: at($.pos), enumerable: false, configurable: true, writable: false },
+			start:	{ value: at($.start), enumerable: false, configurable: true, writable: false },
+		})
 		: t;
 }
 
+// `pos`: the LR back ends' following token; `start`: the node's own first token, which is where a diagnostic about it belongs.
 export function getPos(node: unknown): Location | undefined {
 	return (node as {pos?: Location})?.pos;
+}
+export function getStart(node: unknown): Location | undefined {
+	return (node as {start?: Location})?.start;
 }
 
 // ===================================================================
@@ -151,7 +159,9 @@ export interface Labeled<B>			{ type: 'labeled'; label: string; body: B }
 export interface Handler<S, P = unknown>	{ param?: P; body: S[] }
 export interface Try<S, P = unknown>		{ type: 'try'; body: S[]; handlers: Handler<S, P>[]; finalizer?: S[] }
 
-export interface Module<S> 			{ type: 'module'; body: S[]; scope?: unknown; filename?: string }
+// `target`: the first line after the comment that holds code, which the directive covers.
+export interface CommentDirective	{ kind: 'ignore' | 'expect-error'; line: number; target: number }
+export interface Module<S> 			{ type: 'module'; body: S[]; scope?: unknown; filename?: string; directives?: CommentDirective[] }
 
 // ===================================================================
 //  Body access

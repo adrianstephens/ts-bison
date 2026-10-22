@@ -393,7 +393,7 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 
 			const mid = anon.get(sym);
 			return mid
-				? { value: mid.action(Object.assign(values.slice(values.length - (mid.peek ?? 0)), { pos: getTextPos(pos) }), ctx), pos, start: getTextPos(pos) }
+				? { value: mid.action(Object.assign(values.slice(values.length - (mid.peek ?? 0)), { pos: getTextPos(pos), start: getTextPos(pos) }), ctx), pos, start: getTextPos(pos) }
 				: matchNonTerminal(sym, pos, minPrec);
 		}
 
@@ -417,7 +417,7 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 				cur = m.pos;
 			}
 			start ??= getTextPos(pos);
-			return { value: r.action(Object.assign(values, { pos: start }), ctx), pos: cur, start };
+			return { value: r.action(Object.assign(values, { pos: start, start }), ctx), pos: cur, start };
 		}
 
 		function matchNonTerminal(nt: NonTerminal, pos: Pos, minPrec: number): Match | undefined {

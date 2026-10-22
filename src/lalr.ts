@@ -41,7 +41,7 @@ export interface RecoveryLexPosition extends LexPosition {
 
 export type RecoveryCallback = (lex: RecoveryLexPosition, row: Map<Terminal, ActionEntry>) => Token | Terminal | string | RegExp | undefined;
 
-interface StackEntry { state: number; value: unknown; }
+interface StackEntry { state: number; value: unknown; start?: TextPos; }
 type InternalRecoveryCallback = (stream: Lexer, row: Map<Terminal, ActionEntry>, failing: Terminal) => Token | undefined;
 
 // Thrown by `runParser` in `prefixMode` when the stack has already fully reduced to `start` (the current state would accept a real `$end` right now)
@@ -683,7 +683,7 @@ function runParser(tables: ParseTables, stream: Lexer, ctx: any, recover: Intern
 			realTok = stream.next(tables.action[stack[stack.length - 1].state]);
 
 		} else if (entry.kind === 'shift') {
-			stack.push({ state: entry.state, value: tok.value });
+			stack.push({ state: entry.state, value: tok.value, start: tok.pos });
 			if (tok === realTok) {
 				stream.prev = realTok;
 				realTok = stream.next(tables.action[entry.state]);
@@ -695,17 +695,17 @@ function runParser(tables: ParseTables, stream: Lexer, ctx: any, recover: Intern
 			const rule		= tables.rules[entry.rule];
 			const rhsLen	= rule.rhs.length;
 			const peek		= rule.peek ?? 0;
-			const vals		= Object.assign([
-				...(peek ? stack.slice(stack.length - rhsLen - peek, stack.length - rhsLen).map(e => e.value) : []),
-				...stack.splice(stack.length - rhsLen, rhsLen).map(e => e.value)
-			], {pos: tok.pos});
+			const peeked	= peek ? stack.slice(stack.length - rhsLen - peek, stack.length - rhsLen).map(e => e.value) : [];
+			const popped	= stack.splice(stack.length - rhsLen, rhsLen);
+			const start		= popped[0]?.start ?? tok.pos;
+			const vals		= Object.assign([...peeked, ...popped.map(e => e.value)], {pos: tok.pos, start});
 
 			const topState	= stack[stack.length - 1].state;
 			const state		= tables.goto[topState].get(rule.lhs);
 			if (state === undefined)
 				throw new Error(`No GOTO entry for state ${topState}, non-terminal '${rule.lhs.name}'`);
 
-			stack.push({ state, value: rule.action(vals, ctx) });
+			stack.push({ state, value: rule.action(vals, ctx), start });
 
 		} else if (entry.kind === 'accept') {
 			// Reached via a synthetic `$end` (the real lookahead is something else) -- report the boundary
@@ -741,16 +741,16 @@ function runGlrFork(tables: ParseTables, stream: Lexer, tok: Token, ctx: any, re
 	let accepted		= false;
 	let acceptedValue: unknown;
 
-	const makeFrame		= (parent: StackFrame | null, state: number, value: unknown, pathCtx: any) => ({ id: frameIdCounter++, parent, state, value, ctx: pathCtx });
+	const makeFrame		= (parent: StackFrame | null, state: number, value: unknown, pathCtx: any, start?: TextPos): StackFrame => ({ id: frameIdCounter++, parent, state, value, ctx: pathCtx, start });
 	const convergeKey	= (top: StackFrame) => `${top.state}:${top.parent ? top.parent.id : -1}`;
 	// Converging paths may carry different ctx clones; the already-registered path's ctx wins.
 	const mergeInto		= (into: StackFrame, incoming: StackFrame, ruleId?: number) =>
-		makeFrame(into.parent, into.state, ((ruleId !== undefined ? tables.rules[ruleId].merge : undefined) ?? merge)(into.value, incoming.value), into.ctx);
+		makeFrame(into.parent, into.state, ((ruleId !== undefined ? tables.rules[ruleId].merge : undefined) ?? merge)(into.value, incoming.value), into.ctx, into.start);
 
 	// Flat stack -> frame chain
 	let frame = makeFrame(null, stack[0].state, undefined, ctx);
 	for (let i = 1; i < stack.length; i++)
-		frame = makeFrame(frame, stack[i].state, stack[i].value, ctx);
+		frame = makeFrame(frame, stack[i].state, stack[i].value, ctx, stack[i].start);
 
 	let active = new Map([[convergeKey(frame), frame]]);
 
@@ -778,7 +778,7 @@ function runGlrFork(tables: ParseTables, stream: Lexer, tok: Token, ctx: any, re
 
 		const applyAction = (path: StackFrame, entry: ActionEntry, actionTok: Token, stayAtSamePosition: boolean, pathCtx: any) => {
 			if (entry.kind === 'shift') {
-				const top = makeFrame(path, entry.state, actionTok.value, pathCtx);
+				const top = makeFrame(path, entry.state, actionTok.value, pathCtx, actionTok.pos);
 				if (stayAtSamePosition)
 					registerAtPosition(top);
 				else
@@ -789,9 +789,10 @@ function runGlrFork(tables: ParseTables, stream: Lexer, tok: Token, ctx: any, re
 				const	peek	= rule.peek ?? 0;
 				let		top		= path;
 				let		n		= rule.rhs.length;
-				const	vals	= Object.assign(new Array<unknown>(n + peek), {pos: actionTok.pos});
+				const	vals	= Object.assign(new Array<unknown>(n + peek), {pos: actionTok.pos, start: actionTok.pos});
 				while (n--) {
 					vals[peek + n]	= top.value;
+					vals.start		= top.start ?? vals.start;
 					top				= top.parent!;
 				}
 				let peekFrame = top;
@@ -802,7 +803,7 @@ function runGlrFork(tables: ParseTables, stream: Lexer, tok: Token, ctx: any, re
 				const reducedValue	= rule.action(vals, pathCtx);
 				const nextState		= tables.goto[top.state]?.get(rule.lhs);
 				if (nextState !== undefined)
-					registerAtPosition(makeFrame(top, nextState, reducedValue, pathCtx), entry.rule);
+					registerAtPosition(makeFrame(top, nextState, reducedValue, pathCtx, vals.start), entry.rule);
 
 			} else {//if (entry.kind === 'accept') {
 				acceptedValue = path.value;
@@ -882,7 +883,7 @@ function runGlrFork(tables: ParseTables, stream: Lexer, tok: Token, ctx: any, re
 			const [winner] = active.values();
 			const frames: StackEntry[] = [];
 			for (let frame: StackFrame | null = winner; frame; frame = frame.parent)
-				frames.push({ state: frame.state, value: frame.value });
+				frames.push({ state: frame.state, value: frame.value, start: frame.start });
 			stack.length = 0;
 			for (let i = frames.length - 1; i >= 0; i--)
 				stack.push(frames[i]);

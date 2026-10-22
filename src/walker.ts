@@ -52,9 +52,11 @@ export function mapObject<N extends Record<string, any>>(node: N, fields: NodeMa
 	}
 	
 	//transfer source location
-	const pos = (node as any).pos;
-	if (pos)
-		Object.defineProperty(r, 'pos', {value: pos, enumerable: false, configurable: true, writable: false });
+	for (const key of ['pos', 'start']) {
+		const loc = (node as any)[key];
+		if (loc)
+			Object.defineProperty(r, key, {value: loc, enumerable: false, configurable: true, writable: false });
+	}
 	return r;
 }
 

@@ -37,7 +37,8 @@ export function Forward<T>(ref: () => any) {
 export interface TextPos {
 	offset: number; line: number; col: number;
 }
-export type WithTextPos<T> = T & {pos: TextPos};
+// `start`: where the reduced text begins (the first symbol's token, or the lookahead for an empty rule) in every back end. `pos` is the LR back end's FOLLOWING token, the PEG back end's start.
+export type WithTextPos<T> = T & {pos: TextPos; start: TextPos};
 
 export interface Token<T = string> {
 	type:	Terminal<T>;
