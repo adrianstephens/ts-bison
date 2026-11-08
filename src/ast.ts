@@ -161,7 +161,8 @@ export interface Try<S, P = unknown>		{ type: 'try'; body: S[]; handlers: Handle
 
 // `target`: the first line after the comment that holds code, which the directive covers.
 export interface CommentDirective	{ kind: 'ignore' | 'expect-error'; line: number; target: number }
-export interface Module<S> 			{ type: 'module'; body: S[]; scope?: unknown; filename?: string; directives?: CommentDirective[] }
+// `scope`: a checker's own stamp, of whatever type that checker keeps.
+export interface Module<S, Sc = unknown>	{ type: 'module'; body: S[]; scope?: Sc; filename?: string; directives?: CommentDirective[] }
 
 // ===================================================================
 //  Body access
