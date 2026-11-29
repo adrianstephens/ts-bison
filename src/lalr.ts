@@ -632,7 +632,7 @@ export function grammarDigest(g: GrammarBuilder): number {
 // ===================================================================
 //  Parser
 // ===================================================================
-function runParser(tables: ParseTables, stream: Lexer, ctx: any, recover: InternalRecoveryCallback, merge: MergeValues, forkCtx: (ctx: any) => any, prefixMode?: boolean) {
+function runParser<T>(tables: ParseTables, stream: Lexer, ctx: any, recover: InternalRecoveryCallback, merge: MergeValues, forkCtx: (ctx: any) => any, prefixMode?: boolean): T {
 	const stack: StackEntry[] = [{ state: 0, value: undefined }];
 
 	let realTok		= stream.next(tables.action[0]);
@@ -678,7 +678,7 @@ function runParser(tables: ParseTables, stream: Lexer, ctx: any, recover: Intern
 		if (entry.kind === 'conflict') {
 			const result = runGlrFork(tables, stream, tok, ctx, recover, stack, merge, forkCtx);
 			if (result.accepted)
-				return result.value as any;
+				return result.value as T;
 			ctx = stream.ctx = result.ctx;
 			realTok = stream.next(tables.action[stack[stack.length - 1].state]);
 
@@ -712,7 +712,7 @@ function runParser(tables: ParseTables, stream: Lexer, ctx: any, recover: Intern
 			// instead of pretending the rest of `stream` doesn't exist.
 			if (prefixMode && realTok.type !== EOF)
 				throw new PrefixAccepted(stack[stack.length - 1].value, realTok.pos.offset);
-			return stack[stack.length - 1].value;
+			return stack[stack.length - 1].value as T;
 
 		} else {
 			// 'error' is filtered out above; 'ignore' tokens are never returned by the lexer.
@@ -972,14 +972,14 @@ export function makeParser<T>(spec: GrammarSpec<T>, options: LALROptions = {}): 
 
 	return {
 		tables,
-		parse: (input, ctx) => runParser(tables, makeLexer(input, ctx), ctx, recover, merge, forkCtx),
+		parse: (input, ctx) => runParser<T>(tables, makeLexer(input, ctx), ctx, recover, merge, forkCtx),
 		parsePrefix: (input, ctx) => {
 			try {
 				const stream = makeLexer(input, ctx);
-				return { value: runParser(tables, stream, ctx, recover, merge, forkCtx, true), consumed: stream.offset };
+				return { value: runParser<T>(tables, stream, ctx, recover, merge, forkCtx, true), consumed: stream.offset };
 			} catch (e) {
 				if (e instanceof PrefixAccepted)
-					return { value: e.value, consumed: e.consumed };
+					return { value: e.value as T, consumed: e.consumed };
 				throw e;
 			}
 		}
