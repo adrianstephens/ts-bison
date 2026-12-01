@@ -31,11 +31,10 @@ export function mergeMods(a?: string[], b?: string[]): string[] | undefined {
 export interface Location { line: number, col: number }
 
 export function stampPos<T>(t: T, $: {pos: Location, start: Location}): T {
-	const at = (l: Location) => ({ line: l.line, col: l.col });
 	return typeof t === 'object' && t !== null
 		? Object.defineProperties(t, {
-			pos:	{ value: at($.pos), enumerable: false, configurable: true, writable: false },
-			start:	{ value: at($.start), enumerable: false, configurable: true, writable: false },
+			pos:	{ value: $.pos, enumerable: false, configurable: true, writable: false },
+			start:	{ value: $.start, enumerable: false, configurable: true, writable: false },
 		})
 		: t;
 }

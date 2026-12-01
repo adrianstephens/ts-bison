@@ -134,6 +134,18 @@ abandoned has already run its actions, so an action must not mutate anything but
 `recover`, `merge`, `forkCtx`, `lalr` and `optimize` are LR-only and ignored.
 
 
+## Source positions
+
+`parse` and `parsePrefix` take a `string` or a `Source`. A `Source` is the text of one file (plus an optional
+`name` and `tabWidth`, default 4); a string is wrapped in an anonymous one.
+
+A `TextPos` is `{source, offset}`; `line` and `col` (both 1-based) are computed from the offset on demand
+(a tab moves the column to the next multiple of `tabWidth`), and `describe()` gives `"line 2, col 3"`. Tokens,
+`$.pos`/`$.start` in actions and the lexer-callback and `recover` contexts all carry one. Because every
+position knows its `Source`, positions from different files can share one AST. `offset` is in UTF-16 code
+units, like the string.
+
+
 ## Examples
 
 The package itself ships just the library -- these live in the [repository](https://github.com/adrianstephens/ts-bison)'s `test/` folder, not in the npm package, in increasing order of size:

@@ -22,8 +22,8 @@
 //   - `$.pos` is the *start* of the matched text, not the LR back end's following-token position.
 
 import {
-	GrammarBuilder, NonTerminal, InternalPredicate, Terminal, EOF, ERROR, nextToken, getTextPos,
-	type ActionEntry, type GrammarSpec, type InternalRule, type InternalSym, type TextPos, type Token, type Parser,
+	GrammarBuilder, NonTerminal, InternalPredicate, Terminal, EOF, ERROR, nextToken, asSource, Source, TextPos,
+	type ActionEntry, type GrammarSpec, type InternalRule, type InternalSym, type Token, type Parser,
 } from './core';
 
 // ===================================================================
@@ -241,8 +241,9 @@ export interface PegParser<T, C = any> extends Parser<T, C> {
 
 // A position in the input, plus the last token consumed to reach it (`Terminal.lex` callbacks read it as
 // `lex.prev`). Positions are values here, never mutated -- backtracking is just keeping the older one.
-interface Pos extends TextPos {
-	prev?: Token;
+interface Pos {
+	offset:	number;
+	prev?:	Token;
 }
 interface Match {
 	value:	unknown;
@@ -315,7 +316,9 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 			: undefined;
 	}
 
-	function run(input: string, ctx: any, prefix: boolean): Match {
+	function run(text: string | Source, ctx: any, prefix: boolean): Match {
+		const source	= asSource(text);
+		const at		= (offset: number) => new TextPos(source, offset);
 		// Two derivations reaching the same offset can still lex differently from there if a `Terminal.lex`
 		// callback reads `lex.prev`, so the preceding token is part of every memo key, not just the offset.
 		const prevKey	= (p: Pos) => p.prev ? `${p.prev.type.name}@${p.prev.pos.offset}` : '';
@@ -323,7 +326,7 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 		const memo		= new Map<string, Match | undefined>();
 		const active	= new Set<string>();
 		let failOffset	= -1;
-		let failPos: TextPos = { offset: 0, line: 1, col: 1 };
+		let failPos		= at(0);
 		let expected	= new Set<string>();
 		let depth		= 0;
 
@@ -342,11 +345,11 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 		const lex = (allowed: Map<Terminal, ActionEntry>, pos: Pos, key: string) => {
 			let hit = tokens.get(key);
 			if (!hit) {
-				const state	= { offset: pos.offset, line: pos.line, col: pos.col, prev: pos.prev };
-				const tok	= nextToken(allowed, input, state, ctx, resolveSym);
+				const state	= { offset: pos.offset, prev: pos.prev };
+				const tok	= nextToken(allowed, source, state, ctx, resolveSym);
 				hit = {
 					tok,
-					after: { ...getTextPos(state), prev: tok.type === EOF || tok.type === ERROR ? pos.prev : tok },
+					after: { offset: state.offset, prev: tok.type === EOF || tok.type === ERROR ? pos.prev : tok },
 				};
 				tokens.set(key, hit);
 			}
@@ -386,14 +389,14 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 				failPos		= savePos;
 				expected	= saveExpected;
 				if (!m)
-					return { value: undefined, pos, start: getTextPos(pos) };
+					return { value: undefined, pos, start: at(pos.offset) };
 				recordFail(m.start, sym.name);
 				return;
 			}
 
 			const mid = anon.get(sym);
 			return mid
-				? { value: mid.action(Object.assign(values.slice(values.length - (mid.peek ?? 0)), { pos: getTextPos(pos), start: getTextPos(pos) }), ctx), pos, start: getTextPos(pos) }
+				? { value: mid.action(Object.assign(values.slice(values.length - (mid.peek ?? 0)), { pos: at(pos.offset), start: at(pos.offset) }), ctx), pos, start: at(pos.offset) }
 				: matchNonTerminal(sym, pos, minPrec);
 		}
 
@@ -416,7 +419,7 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 				values.push(m.value);
 				cur = m.pos;
 			}
-			start ??= getTextPos(pos);
+			start ??= at(pos.offset);
 			return { value: r.action(Object.assign(values, { pos: start, start }), ctx), pos: cur, start };
 		}
 
@@ -431,7 +434,7 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 				throw new Error(`Unsupported left recursion re-entering '${nt.name}' at offset ${pos.offset}`);
 			if (++depth > maxDepth) {
 				depth = 0;
-				throw new Error(`PEG recursion depth exceeded ${maxDepth} at line ${pos.line}, col ${pos.col} (raise PegOptions.maxDepth, or look for a rule that recurses without consuming input)`);
+				throw new Error(`PEG recursion depth exceeded ${maxDepth} at ${at(pos.offset).describe()} (raise PegOptions.maxDepth, or look for a rule that recurses without consuming input)`);
 			}
 			active.add(key);
 			try {
@@ -494,7 +497,7 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 			return seed;
 		}
 
-		const m = matchNonTerminal(g.startSymbol, { offset: 0, line: 1, col: 1 }, 0);
+		const m = matchNonTerminal(g.startSymbol, { offset: 0 }, 0);
 
 		if (m && !prefix) {
 			const { tok } = lex(skipOnly, m.pos, `$${m.pos.offset}|${prevKey(m.pos)}`);
@@ -508,8 +511,8 @@ export function makePegParser<T, C = any>(spec: GrammarSpec<T>, options: PegOpti
 		function fail(): never {
 			const names = [...expected];
 			throw new SyntaxError(
-				`Unexpected ${failPos.offset >= input.length ? 'end of input' : `character '${input[failPos.offset]}'`}`
-				+ ` at line ${failPos.line}, col ${failPos.col}. `
+				`Unexpected ${failPos.offset >= source.text.length ? 'end of input' : `character '${source.text[failPos.offset]}'`}`
+				+ ` at ${failPos.describe()}. `
 				+ `Expected: ${names.length ? names.join(', ') : '(nothing)'}`
 			);
 		}

@@ -34,8 +34,59 @@ export function Ref<T>(ref: string): Ref<T> {
 export function Forward<T>(ref: () => any) {
 	return ref as (() => Rules<T>);
 }
-export interface TextPos {
-	offset: number; line: number; col: number;
+// One parsed text. Lines and columns are derived from offsets on demand, never tracked while lexing.
+export class Source {
+	private starts?: number[];
+	constructor(readonly text: string, readonly name?: string, readonly tabWidth = 4) {}
+
+	private lineStarts() {
+		if (!this.starts) {
+			this.starts = [0];
+			for (let i = this.text.indexOf('\n'); i >= 0; i = this.text.indexOf('\n', i + 1))
+				this.starts.push(i + 1);
+		}
+		return this.starts;
+	}
+	private lineIndex(offset: number) {
+		const starts = this.lineStarts();
+		let lo = 0, hi = starts.length - 1;
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >> 1;
+			if (starts[mid] <= offset)
+				lo = mid;
+			else
+				hi = mid - 1;
+		}
+		return lo;
+	}
+	lineOf(offset: number) {
+		return this.lineIndex(offset) + 1;
+	}
+	// A tab moves the column to the next multiple of `tabWidth`, counted from the column after the tab itself.
+	colOf(offset: number) {
+		const w = this.tabWidth;
+		let col = 1;
+		for (let i = this.lineStarts()[this.lineIndex(offset)]; i < offset; i++) {
+			col++;
+			if (this.text[i] === '\t')
+				col = Math.floor((col + w - 1) / w) * w;
+		}
+		return col;
+	}
+}
+
+export class TextPos {
+	constructor(readonly source: Source, readonly offset: number) {}
+	get line()	{ return this.source.lineOf(this.offset); }
+	get col()	{ return this.source.colOf(this.offset); }
+	describe()	{ return `line ${this.line}, col ${this.col}`; }
+}
+
+export const asSource = (input: string | Source) => typeof input === 'string' ? new Source(input) : input;
+
+/** @internal a `TextPos` carrying extra fields (the lexer-callback and recovery contexts) */
+export function posWith<E extends object>(source: Source, offset: number, extra: E): TextPos & E {
+	return Object.assign(new TextPos(source, offset), extra);
 }
 // `start`: where the reduced text begins (the first symbol's token, or the lookahead for an empty rule) in every back end. `pos` is the LR back end's FOLLOWING token, the PEG back end's start.
 export type WithTextPos<T> = T & {pos: TextPos; start: TextPos};
@@ -246,11 +297,11 @@ export interface GrammarSpec<T = any> {
 }
 
 export interface Parser<T, C = any> {
-	parse(input: string, ctx?: C): T;
+	parse(input: string | Source, ctx?: C): T;
 	// Like `parse`, but succeeds on a leading prefix of `input` that forms one complete derivation of
 	// `start`, instead of requiring the rest of `input` to be consumed too -- for a sub-parser invoked from
 	// inside a `Manual()` island that only wants "the next one of these", not "the rest of the file".
-	parsePrefix(input: string, ctx?: C): { value: T; consumed: number };
+	parsePrefix(input: string | Source, ctx?: C): { value: T; consumed: number };
 }
 
 // ===================================================================
@@ -475,31 +526,10 @@ export class GrammarBuilder {
 // ===================================================================
 
 /** @internal */
-export function getTextPos(x: TextPos) {
-	return {offset: x.offset, line: x.line, col: x.col };
-}
-
-/** @internal */
-export function advancePos(state: TextPos, text: string) {
-	for (const ch of text) {
-		if (ch === '\n') {
-			state.line++;
-			state.col = 1;
-		} else {
-			state.col++;
-			if (ch === '\t')
-				state.col = Math.floor((state.col + 3) / 4) * 4;
-		}
-	}
-	state.offset += text.length;
-	return state;
-}
-
-/** @internal */
-export function nextToken(allowed: Map<Terminal, ActionEntry>, input: string, state: TextPos & { prev?: Token }, ctx: any, resolveSym: (sym: Token<any>|Terminal|string|RegExp|undefined) => Token<any>|Terminal|undefined): Token<any> {
-
+export function nextToken(allowed: Map<Terminal, ActionEntry>, source: Source, state: { offset: number; prev?: Token }, ctx: any, resolveSym: (sym: Token<any>|Terminal|string|RegExp|undefined) => Token<any>|Terminal|undefined): Token<any> {
+	const input = source.text;
 	while (state.offset < input.length) {
-		const pos = getTextPos(state);
+		const pos = new TextPos(source, state.offset);
 		const candidates: { term: Terminal; len: number }[] = [];
 		const verbatimHere = [...allowed.keys()].some(t => t.verbatim);
 		for (const term of allowed.keys()) {
@@ -521,20 +551,20 @@ export function nextToken(allowed: Map<Terminal, ActionEntry>, input: string, st
 			const match = input.slice(state.offset, state.offset + len);
 
 			if (!term.callback) {
-				advancePos(state, match);
+				state.offset += len;
 				if (allowed.get(term)?.kind !== 'ignore')
 					return { type: term, value: match, pos };
 				chosen = true;
 				break;
 
 			} else {
-				const after		= advancePos({...state}, match);
-				const result 	= resolveSym(term.callback({
-					...state,
+				const after		= { ...state, offset: state.offset + len };
+				const result 	= resolveSym(term.callback(posWith(source, state.offset, {
+					prev:		state.prev,
 					match,
 					remaining:	input.substring(after.offset),
-					next: 		() => nextToken(allowed, input, after, ctx, resolveSym),
-				}, ctx));
+					next: 		() => nextToken(allowed, source, after, ctx, resolveSym),
+				}), ctx));
 
 				if (result) {
 					// A callback returning a `Token` with `.consumed` set has hand-parsed past its own trigger
@@ -542,7 +572,7 @@ export function nextToken(allowed: Map<Terminal, ActionEntry>, input: string, st
 					// just `match`, so the next real token is lexed from where the callback actually left off.
 					const extra = !(result instanceof Terminal) && result.consumed
 						? input.slice(after.offset, after.offset + result.consumed) : '';
-					advancePos(state, match + extra);
+					state.offset += len + extra.length;
 					// `result` is the callback's *returned* terminal (e.g. a contextual keyword like GET
 					// downgrading itself to IDENT) -- using `term` (the originally-matched terminal) here
 					// instead would silently discard that reclassification and always keep the keyword type.
@@ -558,5 +588,5 @@ export function nextToken(allowed: Map<Terminal, ActionEntry>, input: string, st
 		if (!chosen)
 			return { type: ERROR, value: input.substring(state.offset), pos};
 	}
-	return { type: EOF, value: '', pos: getTextPos(state)};
+	return { type: EOF, value: '', pos: new TextPos(source, state.offset)};
 }

@@ -3,8 +3,8 @@
 // ===================================================================
 
 import {
-	GrammarBuilder, NonTerminal, InternalPredicate, Terminal, EOF, ERROR, ACCEPT, identityAction, nextToken, getTextPos,
-	type ActionEntry, type GrammarSpec, type InternalRule, type InternalSym, type TextPos, type Token, type Parser, type MergeValues, type PrecEntry, type LexPosition,
+	GrammarBuilder, NonTerminal, InternalPredicate, Terminal, EOF, ERROR, ACCEPT, identityAction, nextToken, asSource, Source, TextPos, posWith,
+	type ActionEntry, type GrammarSpec, type InternalRule, type InternalSym, type Token, type Parser, type MergeValues, type PrecEntry, type LexPosition,
 } from './core';
 
 export interface ConflictReport {
@@ -25,7 +25,10 @@ export interface LALRParser<T, C = any> extends Parser<T, C> {
 	tables: ParseTables;
 }
 
-interface Lexer extends TextPos {
+interface Lexer {
+	source:		Source;
+	offset:		number;
+	at():		TextPos;
 	prev?:		Token<any>;
 	ctx:		any;			// reassigned when a GLR fork settles on a branch's cloned ctx
 	next(allowed: Map<Terminal, ActionEntry>): 	Token<any>;
@@ -670,7 +673,7 @@ function runParser<T>(tables: ParseTables, stream: Lexer, ctx: any, recover: Int
 			const expected	= [...row].filter(([k, v]) => k !== EOF && v.kind !== 'error' && v.kind !== 'ignore').map(([k]) => k.name);
 			throw new SyntaxError(
 				(realTok.type !== ERROR ? `Unexpected token '${realTok.type.name}'` : `Unexpected character '${stream.peekText()[0] ?? ''}'`)
-				+ ` at line ${stream.line}, col ${stream.col}. `
+				+ ` at ${stream.at().describe()}. `
 				+ `Expected: ${expected.length ? expected.join(', ') : '(nothing)'}`
 			);
 		}
@@ -820,7 +823,7 @@ function runGlrFork(tables: ParseTables, stream: Lexer, tok: Token, ctx: any, re
 		while (worklist.length > 0 && !accepted) {
 			if (++totalWork > MAX_TOTAL_WORK) {
 				throw new SyntaxError(
-					`GLR fork exceeded ${MAX_TOTAL_WORK} total steps resolving ambiguity at line ${stream.line}, col ${stream.col} `
+					`GLR fork exceeded ${MAX_TOTAL_WORK} total steps resolving ambiguity at ${stream.at().describe()} `
 					+ `-- likely runaway path explosion, not genuine ambiguity (this is a parser/grammar bug, not just invalid input).`
 				);
 			}
@@ -855,7 +858,7 @@ function runGlrFork(tables: ParseTables, stream: Lexer, tok: Token, ctx: any, re
 			return { accepted: true, value: acceptedValue };
 
 		if (tok.type === EOF)
-			throw new SyntaxError(`Unexpected end of input at line ${stream.line}, col ${stream.col} -- input ended before any active derivation reached an accepting state (likely truncated or missing a closing token, e.g. an unclosed tag/bracket).`);
+			throw new SyntaxError(`Unexpected end of input at ${stream.at().describe()} -- input ended before any active derivation reached an accepting state (likely truncated or missing a closing token, e.g. an unclosed tag/bracket).`);
 
 		if (tok.type !== ERROR)
 			stream.prev = tok;
@@ -863,12 +866,12 @@ function runGlrFork(tables: ParseTables, stream: Lexer, tok: Token, ctx: any, re
 		// Merge converging paths landing on i + 1 (same derivation reached by separate shifts).
 		if (!shifted.length) {
 			if (tok.type === ERROR)
-				throw new SyntaxError(`Unexpected character '${stream.peekText()[0] ?? ''}' at line ${stream.line}, col ${stream.col}.`);
+				throw new SyntaxError(`Unexpected character '${stream.peekText()[0] ?? ''}' at ${stream.at().describe()}.`);
 			// Genuinely ambiguous phrasing on purpose: every forked derivation dying here can mean a real grammar
 			// gap, but empirically (see tison_official_ts_test_suite memory) is at least as often just invalid
 			// input no derivation could ever have accepted (a mismatched/unclosed tag, a malformed attribute) --
 			// unlike the ERROR-token case above, there's no cheap way to tell those apart from here.
-			throw new SyntaxError(`No active GLR fork paths survived to token ${i + 1} (at line ${stream.line}, col ${stream.col}, near '${tok.type.name}') -- every forked derivation died out here, from either a parser/grammar gap or input no derivation could accept.`);
+			throw new SyntaxError(`No active GLR fork paths survived to token ${i + 1} (at ${stream.at().describe()}, near '${tok.type.name}') -- every forked derivation died out here, from either a parser/grammar gap or input no derivation could accept.`);
 		}
 
 		active = new Map<string, StackFrame>();
@@ -944,20 +947,23 @@ export function makeParser<T>(spec: GrammarSpec<T>, options: LALROptions = {}): 
 		: sym instanceof RegExp		? g.terminalsByName.get(sym.source)
 		: sym;
 
-	const makeLexer = (input: string, ctx: any) => ({
-		offset:	0,
-		line:	1,
-		col:	1,
-		ctx,
-		next(allowed: Map<Terminal, ActionEntry>) { return nextToken(allowed, input, this, this.ctx, resolveSym); },
-		peekText() { return input.substring(this.offset); }
-	});
+	const makeLexer = (input: string | Source, ctx: any): Lexer => {
+		const source = asSource(input);
+		return {
+			source,
+			offset:	0,
+			ctx,
+			at() { return new TextPos(source, this.offset); },
+			next(allowed) { return nextToken(allowed, source, this, this.ctx, resolveSym); },
+			peekText() { return source.text.substring(this.offset); }
+		};
+	};
 
 	const recover: InternalRecoveryCallback = options.recover
 		? (stream, row, failing) => {
-			const result = resolveSym(options.recover!({...getTextPos(stream), remaining: stream.peekText(), prev: stream.prev, token: failing}, row));
+			const result = resolveSym(options.recover!(posWith(stream.source, stream.offset, {remaining: stream.peekText(), prev: stream.prev, token: failing}), row));
 			if (result)
-				return result instanceof Terminal ? {type: result, value: '', pos: getTextPos(stream)} : result;
+				return result instanceof Terminal ? {type: result, value: '', pos: stream.at()} : result;
 			return undefined;
 		}
 		: (_stream, _row) => undefined;
