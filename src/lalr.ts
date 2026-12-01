@@ -3,8 +3,8 @@
 // ===================================================================
 
 import {
-	GrammarBuilder, NonTerminal, InternalPredicate, Terminal, EOF, ERROR, ACCEPT, identityAction, nextToken, asSource, Source, TextPos, posWith,
-	type ActionEntry, type GrammarSpec, type InternalRule, type InternalSym, type Token, type Parser, type MergeValues, type PrecEntry, type LexPosition,
+	GrammarBuilder, NonTerminal, InternalPredicate, Terminal, EOF, ERROR, ACCEPT, identityAction, nextToken, asSource, Source, TextPos,
+	type ActionEntry, type GrammarSpec, type InternalRule, type InternalSym, type Token, type Parser, type MergeValues, type PrecEntry, LexPosition,
 } from './core';
 
 export interface ConflictReport {
@@ -38,8 +38,10 @@ interface Lexer {
 // The token recovery is being asked to substitute for -- NOT reflected in `remaining`, since a real
 // (already-lexed) token has already advanced the lexer's position past its own text by the time recovery
 // runs. A callback checking "is the failing token itself `}`" needs this, not `remaining`.
-export interface RecoveryLexPosition extends LexPosition {
-    token: Terminal;
+export class RecoveryLexPosition extends LexPosition {
+	constructor(source: Source, offset: number, remaining: string, prev: Token | undefined, public token: Terminal) {
+		super(source, offset, remaining, prev);
+	}
 }
 
 export type RecoveryCallback = (lex: RecoveryLexPosition, row: Map<Terminal, ActionEntry>) => Token | Terminal | string | RegExp | undefined;
@@ -961,7 +963,7 @@ export function makeParser<T>(spec: GrammarSpec<T>, options: LALROptions = {}): 
 
 	const recover: InternalRecoveryCallback = options.recover
 		? (stream, row, failing) => {
-			const result = resolveSym(options.recover!(posWith(stream.source, stream.offset, {remaining: stream.peekText(), prev: stream.prev, token: failing}), row));
+			const result = resolveSym(options.recover!(new RecoveryLexPosition(stream.source, stream.offset, stream.peekText(), stream.prev, failing), row));
 			if (result)
 				return result instanceof Terminal ? {type: result, value: '', pos: stream.at()} : result;
 			return undefined;

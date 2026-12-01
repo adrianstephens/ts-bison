@@ -84,10 +84,6 @@ export class TextPos {
 
 export const asSource = (input: string | Source) => typeof input === 'string' ? new Source(input) : input;
 
-/** @internal a `TextPos` carrying extra fields (the lexer-callback and recovery contexts) */
-export function posWith<E extends object>(source: Source, offset: number, extra: E): TextPos & E {
-	return Object.assign(new TextPos(source, offset), extra);
-}
 // `start`: where the reduced text begins (the first symbol's token, or the lookahead for an empty rule) in every back end. `pos` is the LR back end's FOLLOWING token, the PEG back end's start.
 export type WithTextPos<T> = T & {pos: TextPos; start: TextPos};
 
@@ -101,19 +97,22 @@ export interface Token<T = string> {
 	consumed?: number;
 }
 
-export interface LexPosition extends TextPos {
-	prev?:		Token;	// the most recently shifted token
-	remaining:	string;	// raw remaining input from this position onward
+// `remaining`: raw remaining input from this position onward; `prev`: the most recently shifted token.
+export class LexPosition extends TextPos {
+	constructor(source: Source, offset: number, public remaining: string, public prev?: Token) {
+		super(source, offset);
+	}
 }
 
 // Context given to a terminal's `lex` callback once its pattern has matched at the current position.
 //   - return undefined to reject the match (it won't compete this round, so a shorter match from a different terminal can win instead)
 //   - return the terminal itself to accept it normally
 //   - return a different terminal to reclassify the match as that instead
-// `next` looks past this match non-destructively, for terminals (like whitespace) that need to know what's coming to decide how to classify themselves
-export interface LexContext extends LexPosition {
-	match:		string;	// the text this terminal just matched
-	next(): 	Token | undefined;
+// `match` is the text this terminal just matched; `next` looks past it non-destructively, for terminals (like whitespace) that need to know what's coming to decide how to classify themselves
+export class LexContext extends LexPosition {
+	constructor(source: Source, offset: number, remaining: string, prev: Token | undefined, public match: string, public next: () => Token | undefined) {
+		super(source, offset, remaining, prev);
+	}
 }
 
 
@@ -559,12 +558,8 @@ export function nextToken(allowed: Map<Terminal, ActionEntry>, source: Source, s
 
 			} else {
 				const after		= { ...state, offset: state.offset + len };
-				const result 	= resolveSym(term.callback(posWith(source, state.offset, {
-					prev:		state.prev,
-					match,
-					remaining:	input.substring(after.offset),
-					next: 		() => nextToken(allowed, source, after, ctx, resolveSym),
-				}), ctx));
+				const result 	= resolveSym(term.callback(new LexContext(source, state.offset, input.substring(after.offset), state.prev, match,
+					() => nextToken(allowed, source, after, ctx, resolveSym)), ctx));
 
 				if (result) {
 					// A callback returning a `Token` with `.consumed` set has hand-parsed past its own trigger
