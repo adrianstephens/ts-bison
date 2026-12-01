@@ -9,14 +9,13 @@ metadata:
 
 **Status (2026-09-30):** the user removed `scad_parser.ts` (was `src/examples/`) from tison's tree (the parser now lives in their
 vscode extension, which depends on tison alone via `@isopodlabs/tison/ast`). Until that deletion is committed it is in
-tison's git history; `test/test-scad-parser.ts` still imports the old `dist/examples/scad_parser` and is dangling. The
+tison's git history; its dangling `test/test-scad-parser.ts` was deleted. The
 tison traps below stay valid for any grammar.
 
 
 `scad_parser.ts` (was `src/examples/`) is a port of OpenSCAD's `parser.y`; the reference grammar is checked in
 beside it as `src/examples/openscad.y` (2011-era, `%expect 0`), the design doc is
-`assistant/scad-tison-blueprint.md`, and `test/test-scad-parser.ts` is the acceptance test (run it with
-`npx ts-node -T` from the workspace root). Instruments: `assistant/scad-conflicts.ts` (the blueprint's
+`assistant/scad-tison-blueprint.md` (its acceptance test was deleted with the parser). Instruments: `assistant/scad-conflicts.ts` (the blueprint's
 `%expect 0` gate — prints `parser.tables.conflicts`) and `assistant/scad-snippets.ts` (one-line snippets →
 the shape the rules produced).
 
