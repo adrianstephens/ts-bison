@@ -360,10 +360,11 @@ export class GrammarBuilder {
 	/** @internal */ readonly startSymbol: NonTerminal;
 
 	constructor(spec: GrammarSpec<any>) {
-		const rules = [
+		// a start that is also one of the named rules is listed once, or its alternatives would be added twice (reduce-reduce on every one)
+		const rules = [...new Set([
 			...(spec.start ? [spec.start] : []),
 			...(spec.rules ? Object.values(spec.rules): [])
-		];
+		])];
 		if (!rules.length)
 			throw new Error('No rules defined in grammar spec');
 

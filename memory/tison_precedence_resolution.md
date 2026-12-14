@@ -49,3 +49,9 @@ wrong answers from `?:`. Worth remembering as a method: a second front-end exerc
 differently from the test suite, which had no case pinning cross-operator precedence.
 
 Related: [[tison-project]], [[tison-debugging-technique]].
+
+## Start also listed in `rules` (fixed 2026-12-11, uncommitted)
+
+`GrammarBuilder` built its rule list as `[spec.start, ...Object.values(spec.rules)]` without de-duplicating, so a Rules
+passed as `start` AND in `rules` had every alternative added twice: a reduce-reduce conflict on every rule, "earlier rule
+wins", no error. Found by the bitmaps extension's Cura expression grammar; now a `Set`.

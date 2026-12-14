@@ -5,6 +5,7 @@
 		"module": "commonjs",
 		"strict": true,
 		"declaration": true,
+		"declarationMap": true,
 		"stripInternal": true,
 		"esModuleInterop": true,
 		"skipLibCheck": true,
